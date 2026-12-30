@@ -13,7 +13,9 @@ export const requestServices = {
   transport: 'QyTransportRequisition',
   maintenance: 'QyFuelMaintenanceRequests',
   transferOrder: 'QyTransferOrderHeader',
+  workTickets: 'QyWorkTickets',
   gatePass: 'QyGatePass',
+  assetTransfer: 'QyAssetTransfer',
   leave: 'QyHRLeaveApplications',
   overtime: 'QyHRLeaveApplications',
   travel: 'QyTransportRequisition',
@@ -35,7 +37,9 @@ const moduleLabels: Record<PortalModuleKey, string> = {
   transport: 'Transport Requisition',
   maintenance: 'Maintenance Request',
   transferOrder: 'Transfer Orders',
+  workTickets: 'Work Tickets / Flight Booking',
   gatePass: 'Gate Pass',
+  assetTransfer: 'Asset Transfer',
   leave: 'Leave Requisition',
   overtime: 'Overtime Request',
   travel: 'Travel Request',
@@ -135,8 +139,20 @@ export function resolveSalaryAdvancePercentage(line: ODataRecord, header?: OData
   return header ? num(header, SALARY_ADVANCE_PERCENTAGE_KEYS, 0) : 0
 }
 
-/** Resolve salary advance amount from BC line/header fields, with percentage fallback. */
+/** Resolve salary advance amount from percentage × salary base when both are known. */
 export function resolveSalaryAdvanceAmount(line: ODataRecord, header?: ODataRecord) {
+  const percentage = resolveSalaryAdvancePercentage(line, header)
+  const salaryBase =
+    positiveSalaryBase(line, header) ||
+    discoverPositiveNumericField(line, /salary|basic|gross|wage|pay/i, /percentage|advance/i) ||
+    (header
+      ? discoverPositiveNumericField(header, /salary|basic|gross|wage|pay/i, /percentage|advance/i)
+      : 0)
+
+  if (percentage > 0 && salaryBase > 0) {
+    return Math.round(((salaryBase * percentage) / 100) * 100) / 100
+  }
+
   const direct = num(line, SALARY_ADVANCE_AMOUNT_KEYS, 0)
   if (direct > 0) return direct
 
@@ -148,30 +164,18 @@ export function resolveSalaryAdvanceAmount(line: ODataRecord, header?: ODataReco
     if (headerAmount > 0) return headerAmount
   }
 
-  const percentage = resolveSalaryAdvancePercentage(line, header)
-  if (percentage <= 0) return 0
-
-  const salaryBase =
-    positiveSalaryBase(line, header) ||
-    discoverPositiveNumericField(line, /salary|basic|gross|wage|pay/i, /percentage|advance/i) ||
-    (header
-      ? discoverPositiveNumericField(header, /salary|basic|gross|wage|pay/i, /percentage|advance/i)
-      : 0)
-
-  if (salaryBase <= 0) return 0
-  return Math.round(((salaryBase * percentage) / 100) * 100) / 100
+  return 0
 }
 
 export function injectSalaryAdvanceSalaryHint(header: ODataRecord, salaryBase: number) {
   if (salaryBase <= 0) return header
-  const existing = positiveSalaryBase(header)
-  const base = existing > 0 ? existing : salaryBase
   return {
     ...header,
-    BasicSalary: base,
-    Basic_Salary: base,
-    MonthlySalary: base,
-    Monthly_Salary: base,
+    monthlySalaryBase: salaryBase,
+    BasicSalary: salaryBase,
+    Basic_Salary: salaryBase,
+    MonthlySalary: salaryBase,
+    Monthly_Salary: salaryBase,
   }
 }
 
@@ -207,10 +211,22 @@ export function statusFromBc(raw: string) {
   return raw.trim() || 'Open'
 }
 
-/** ESS transfer orders use ApprovalStatus; leave uses the same when Status stays Open. */
+/**
+ * Transfer orders keep their workflow state on ApprovalStatus.
+ * Leave Status is the document state (Open / Pending Approval / Approved).
+ * The separate leave "Approval Status" option is only Open/Approved/Posted and
+ * must not hide Pending Approval.
+ */
 export function documentStatusFromBc(row: ODataRecord, requestType: PortalModuleKey) {
-  if (requestType === 'transferOrder' || requestType === 'leave') {
+  if (requestType === 'transferOrder') {
     return text(row, ['ApprovalStatus', 'Approval_Status', 'Status', 'DocumentStatus'])
+  }
+  if (requestType === 'leave') {
+    const approvalStatus = text(row, ['ApprovalStatus', 'Approval_Status']).trim().toLowerCase()
+    if (approvalStatus === 'pending approval' || approvalStatus === 'pending') {
+      return text(row, ['ApprovalStatus', 'Approval_Status'])
+    }
+    return text(row, ['Status', 'DocumentStatus', 'ApprovalStatus', 'Approval_Status'])
   }
   return text(row, ['Status', 'DocumentStatus', 'ApprovalStatus'])
 }
@@ -223,6 +239,15 @@ const OPEN_APPROVAL_WORKFLOW_MODULES = new Set<PortalModuleKey>([
   'fuelRequest',
   'maintenance',
   'gatePass',
+  'assetTransfer',
+  'workTickets',
+  // Finance headers can stay Open/Draft while QyApprovalEntry is already pending —
+  // promote so SSP and ERP status stay aligned after Request*Approval.
+  'imprest',
+  'imprestSurrender',
+  'staffClaim',
+  'pettyCash',
+  'pettyCashReplenishment',
 ])
 
 function approvalEntryStatus(entry: ODataRecord) {
@@ -261,8 +286,10 @@ export function resolveModuleRequestStatus(
   approvalEntries: ODataRecord[] = [],
 ) {
   const base = statusFromBc(documentStatusFromBc(row, requestType))
-  if (!OPEN_APPROVAL_WORKFLOW_MODULES.has(requestType)) return base
 
+  // A BC workflow rejection can set the source header to Cancelled even though
+  // the Approval Entry correctly says Rejected. The approval decision is the
+  // authoritative terminal status and must be visible to Finance requesters.
   if (approvalEntries.some((entry) => approvalEntryStatus(entry) === 'rejected') || base === 'Rejected') {
     return 'Rejected'
   }
@@ -273,6 +300,12 @@ export function resolveModuleRequestStatus(
   ) {
     return 'Approved'
   }
+
+  // Finance headers can be Pending before approval is requested. Only the
+  // modules below use Open/Pending approval-entry signals to promote a header
+  // into Pending Approval; terminal decisions above apply to every module.
+  if (!OPEN_APPROVAL_WORKFLOW_MODULES.has(requestType)) return base
+
   if (
     base === 'Pending Approval' ||
     hasActiveApprovalEntries(approvalEntries) ||
@@ -292,10 +325,191 @@ export function leaveSentForApproval(row: ODataRecord) {
   return Boolean(sentAt && !sentAt.startsWith('0001-01-01'))
 }
 
+/** True once the employee (or BC) has sent this leave into the approval workflow. */
+export function leaveHasEnteredApprovalWorkflow(row: ODataRecord) {
+  const approvalStatus = text(row, ['ApprovalStatus', 'Approval_Status']).trim().toLowerCase()
+  if (approvalStatus === 'pending approval' || approvalStatus === 'pending') return true
+  if (leaveSentForApproval(row)) return true
+  if (leaveSentForApprovalFlag(row)) return true
+  return false
+}
+
+/** Open/Draft leave that has not been sent for approval must stay a draft in the portal. */
+export function leaveDraftNotYetSubmitted(row: ODataRecord) {
+  const headerStatus = text(row, ['Status', 'DocumentStatus']).trim().toLowerCase()
+  const approvalStatus = text(row, ['ApprovalStatus', 'Approval_Status']).trim().toLowerCase()
+
+  if (
+    headerStatus.includes('approved') ||
+    headerStatus.includes('cancel') ||
+    headerStatus.includes('reject')
+  ) {
+    return false
+  }
+
+  // BC keeps Status=Open until the employee clicks Request Approval, then sets ApprovalStatus.
+  if (headerStatus === 'open' || headerStatus === 'draft' || headerStatus === '') {
+    return approvalStatus !== 'pending approval' && approvalStatus !== 'pending'
+  }
+
+  return false
+}
+
 function leaveApprovalEntryIsActive(entry: ODataRecord) {
   const rawStatus = text(entry, ['Status']).trim().toLowerCase()
   if (rawStatus === 'open' || rawStatus === 'pending' || rawStatus === 'created') return true
   return rawStatus.includes('pending')
+}
+
+function leaveApprovalEntryNumber(entry: ODataRecord) {
+  const parsed = Number(text(entry, ['EntryNo', 'Entry_No']))
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function normalizedLeaveDocumentKey(value: unknown) {
+  const normalized = String(value ?? '').trim().toUpperCase()
+  if (!normalized) return ''
+  const withoutPrefix = normalized.replace(/^LV/, '')
+  return withoutPrefix.replace(/^0+/, '') || withoutPrefix
+}
+
+function validDateTimestamp(value: unknown) {
+  const raw = String(value ?? '').trim()
+  if (!raw || raw.startsWith('0001-01-01')) return null
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+/**
+ * A reused/reset BC number series can leave historical Approval Entry rows with
+ * the same document number as a newly-created leave. Keep only leave-table entries
+ * for the exact document whose sent/created timestamp is on or after this application date.
+ */
+export function currentLeaveApplicationApprovalEntries(
+  row: ODataRecord,
+  entries: ODataRecord[],
+) {
+  const applicationCode = text(row, ['ApplicationCode', 'Application_Code', 'No'])
+  const applicationKey = normalizedLeaveDocumentKey(applicationCode)
+  const applicationTimestamp = validDateTimestamp(
+    text(row, [
+      'ApplicationDate',
+      'Application_Date',
+      'CreatedDateTime',
+      'Created_Date_Time',
+      'SystemCreatedAt',
+    ]),
+  )
+
+  return entries.filter((entry) => {
+    const tableIdRaw = entry.TableID ?? entry.TableId
+    if (tableIdRaw !== undefined && tableIdRaw !== null && String(tableIdRaw).trim() !== '') {
+      const tableId = Number(tableIdRaw)
+      if (Number.isFinite(tableId) && tableId !== 50532) return false
+    }
+
+    const entryDocumentKey = normalizedLeaveDocumentKey(
+      text(entry, ['DocumentNo', 'Document_No', 'No']),
+    )
+    if (applicationKey && entryDocumentKey && applicationKey !== entryDocumentKey) return false
+
+    if (applicationTimestamp !== null) {
+      const entryTimestamp = validDateTimestamp(
+        text(entry, [
+          'DateTimeSentforApproval',
+          'Date_Time_Sent_for_Approval',
+          'DateTimeSentForApproval',
+          'CreatedDateTime',
+          'Created_Date_Time',
+          'SystemCreatedAt',
+          'Date',
+        ]),
+      )
+      if (entryTimestamp !== null && entryTimestamp < applicationTimestamp) return false
+    }
+
+    return true
+  })
+}
+
+/**
+ * Approval Entry retains every submission/cancellation cycle for a document.
+ * Use only the newest cycle when resolving the current leave state.
+ */
+function leaveApprovalEntrySequence(entry: ODataRecord) {
+  const parsed = Number(text(entry, ['SequenceNo', 'Sequence_No']))
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+function leaveApprovalEntryClosedCycle(entry: ODataRecord) {
+  const status = text(entry, ['Status']).trim().toLowerCase()
+  return (
+    status === 'canceled' ||
+    status === 'cancelled' ||
+    status === 'rejected' ||
+    status === 'approved'
+  )
+}
+
+/**
+ * Approval Entry keeps every send/cancel cycle, and BC does not stamp the same
+ * DateTime Sent for Approval on every sequence. Keep the whole current workflow
+ * (every approver in the hierarchy). Drop only a previous cycle.
+ */
+export function latestLeaveApprovalCycleEntries(entries: ODataRecord[]) {
+  if (entries.length <= 1) return [...entries]
+
+  const ordered = [...entries].sort((left, right) => {
+    const leftNo = leaveApprovalEntryNumber(left)
+    const rightNo = leaveApprovalEntryNumber(right)
+    if (leftNo === null && rightNo === null) return 0
+    if (leftNo === null) return 1
+    if (rightNo === null) return -1
+    return leftNo - rightNo
+  })
+
+  let cycleStart = 0
+  for (let index = 1; index < ordered.length; index += 1) {
+    const previous = ordered[index - 1]!
+    const current = ordered[index]!
+    const previousSequence = leaveApprovalEntrySequence(previous)
+    const sequence = leaveApprovalEntrySequence(current)
+    if (
+      sequence === 1 &&
+      previousSequence !== null &&
+      (previousSequence > 1 || leaveApprovalEntryClosedCycle(previous))
+    ) {
+      cycleStart = index
+    }
+  }
+
+  const currentCycle = ordered.slice(cycleStart)
+  return currentCycle.length > 0 ? currentCycle : [...entries]
+}
+
+function leaveApprovalCycleStatus(entries: ODataRecord[]) {
+  const current = latestLeaveApprovalCycleEntries(entries)
+  if (current.length === 0) return ''
+  const statuses = current.map((entry) => statusFromBc(text(entry, ['Status'], 'Open')))
+  if (statuses.some((status) => status === 'Pending Approval' || status === 'Submitted')) {
+    return 'Pending Approval'
+  }
+  if (statuses.some((status) => status === 'Rejected')) return 'Rejected'
+  if (statuses.some((status) => status === 'Cancelled')) return 'Cancelled'
+  if (statuses.every((status) => status === 'Approved')) return 'Approved'
+  return ''
+}
+
+function leaveHeaderTerminalStatus(row: ODataRecord) {
+  const documentStatus = statusFromBc(text(row, ['Status', 'DocumentStatus']))
+  // Pending Approval on the leave header wins. The other Approval Status
+  // option can already say Approved while the direct approver has not acted.
+  if (documentStatus === 'Pending Approval') return ''
+  if (documentStatus === 'Posted') return 'Approved'
+  if (documentStatus === 'Approved' || documentStatus === 'Rejected' || documentStatus === 'Cancelled') {
+    return documentStatus
+  }
+  return ''
 }
 
 function leaveSentForApprovalFlag(row: ODataRecord) {
@@ -336,6 +550,28 @@ function leaveHeaderSignalsPending(row: ODataRecord) {
  * approval entries). BC is the single source of truth — nothing is stored locally.
  */
 export function resolveLeaveStatus(row: ODataRecord, approvalEntries: ODataRecord[] = []) {
+  const documentStatus = statusFromBc(text(row, ['Status', 'DocumentStatus']))
+  // The employee has sent the leave and it is waiting. Do not show Approved
+  // just because an approval entry or the Approval Status option says so.
+  if (documentStatus === 'Pending Approval') return 'Pending Approval'
+
+  const headerTerminal = leaveHeaderTerminalStatus(row)
+  if (headerTerminal) return headerTerminal
+
+  if (leaveDraftNotYetSubmitted(row)) {
+    return statusFromBc(documentStatusFromBc(row, 'leave'))
+  }
+
+  const applicationApprovalEntries = currentLeaveApplicationApprovalEntries(row, approvalEntries)
+  const cycleStatus = leaveApprovalCycleStatus(applicationApprovalEntries)
+  if (
+    cycleStatus === 'Approved' ||
+    cycleStatus === 'Rejected' ||
+    cycleStatus === 'Cancelled'
+  ) {
+    return cycleStatus
+  }
+
   const approvalStatus = text(row, ['ApprovalStatus', 'Approval_Status']).trim().toLowerCase()
   if (approvalStatus === 'pending approval' || approvalStatus === 'pending') {
     return 'Pending Approval'
@@ -345,23 +581,20 @@ export function resolveLeaveStatus(row: ODataRecord, approvalEntries: ODataRecor
 
   if (leaveSentForApprovalFlag(row)) return 'Pending Approval'
 
-  if (approvalEntries.some(leaveApprovalEntryIsActive)) {
+  const currentApprovalEntries = latestLeaveApprovalCycleEntries(applicationApprovalEntries)
+  if (cycleStatus === 'Pending Approval' || currentApprovalEntries.some(leaveApprovalEntryIsActive)) {
     return 'Pending Approval'
   }
 
   const mapped = statusFromBc(documentStatusFromBc(row, 'leave'))
-  if (mapped === 'Approved' || mapped === 'Rejected' || mapped === 'Cancelled') {
-    return mapped
-  }
   if (mapped !== 'Open' && mapped !== 'Draft') return mapped
 
-  // Only promote Open/Draft → Pending below; terminal states already returned.
   if (leaveHeaderSignalsPending(row)) return 'Pending Approval'
 
   if (
-    approvalEntries.some((entry) => {
+    currentApprovalEntries.some((entry) => {
       const stepStatus = statusFromBc(text(entry, ['Status'], 'Open'))
-      return ['Pending Approval', 'Submitted', 'Approved', 'Rejected'].includes(stepStatus)
+      return ['Pending Approval', 'Submitted'].includes(stepStatus)
     })
   ) {
     return 'Pending Approval'
@@ -381,7 +614,17 @@ export function mapEmployee(row: ODataRecord) {
   const middleName = text(row, ['MiddleName', 'Middle_Name'])
   const lastName = text(row, ['LastName', 'Last_Name'])
   const displayName = text(row, ['FullName', 'Name', 'EmployeeName'], [firstName, middleName, lastName].filter(Boolean).join(' '))
-  const departmentCode = text(row, ['GlobalDimension1Code', 'DepartmentCode', 'Department_Code'])
+  const departmentCode = text(
+    row,
+    [
+      'GlobalDimension1Code',
+      'ShortcutDimension2Code',
+      'DepartmentCode',
+      'Department_Code',
+      'Department',
+    ],
+    text(row, ['GlobalDimension2Code']),
+  )
 
   return {
     id: employeeNo || crypto.randomUUID(),
@@ -389,8 +632,12 @@ export function mapEmployee(row: ODataRecord) {
     displayName,
     email: text(row, ['Email', 'CompanyEMail', 'CompanyEmail', 'E_Mail']),
     departmentCode,
-    departmentName: text(row, ['DepartmentName', 'Department_Name'], departmentCode),
-    branchCode: text(row, ['GlobalDimension2Code', 'BranchCode', 'Branch_Code'], 'HO'),
+    departmentName: text(
+      row,
+      ['DepartmentName', 'Department_Name'],
+      departmentCode,
+    ),
+    branchCode: text(row, ['BranchCode', 'Branch_Code', 'GlobalDimension3Code', 'ShortcutDimension3Code'], 'HO'),
     branchName: text(row, ['BranchName', 'Branch_Name'], 'Head Office'),
     jobTitle: text(row, ['JobTitle', 'Job_Title']),
     jobGrade: text(row, ['JobGrade', 'Grade']),
@@ -441,6 +688,16 @@ export function mapRequest(row: ODataRecord, requestType: PortalModuleKey) {
     'Application_Code',
     'No',
     'ApplicationNo',
+  ] : requestType === 'transport' ? [
+    // QyTransportRequisition also exposes a generic `No` that contains the
+    // employee/application number (for example A00052). The transport document
+    // key is Transport_Requisition_No (for example TR0023), and must win in both
+    // list labels and the View route.
+    'Transport_Requisition_No',
+    'TransportRequisitionNo',
+    'RequisitionNo',
+    'Requisition_No',
+    'No',
   ] : [
     'No',
     'ApplicationCode',
@@ -453,9 +710,17 @@ export function mapRequest(row: ODataRecord, requestType: PortalModuleKey) {
     'GatePassNo',
     'InterBankTransferNo',
   ])
-  const makerEmployeeNo = text(row, ['EmployeeNo', 'StaffNo', 'RequesterID', 'Requested_By', 'UserID'])
-  const title = text(row, ['Purpose', 'Description', 'PostingDescription', 'RequestDescription', 'Narration', 'Reason', 'Linkto'], moduleLabels[requestType])
-  const createdAt = text(row, ['CreatedAt', 'DateCreated', 'Date', 'Requestdate', 'ApplicationDate', 'DocumentDate', 'OrderDate', 'SurrenderDate'], new Date().toISOString())
+  const makerEmployeeNo = text(row, [
+    'EmployeeNo',
+    'StaffNo',
+    'RequesterID',
+    'Requested_By',
+    'UserID',
+    'RaisedBy',
+    'Raised_By',
+  ])
+  const title = text(row, ['Purpose', 'Purpose_of_Trip', 'PurposeOfTrip', 'Description', 'PostingDescription', 'PaymentNarration', 'Payment_Narration', 'RequestDescription', 'Narration', 'Reason', 'Linkto'], moduleLabels[requestType])
+  const createdAt = text(row, ['CreatedAt', 'DateCreated', 'Date_of_Request', 'DateOfRequest', 'Date', 'Requestdate', 'ApplicationDate', 'DocumentDate', 'OrderDate', 'SurrenderDate'], new Date().toISOString())
 
   return {
     id: `${requestType}-${requestNo || crypto.randomUUID()}`,
@@ -464,12 +729,25 @@ export function mapRequest(row: ODataRecord, requestType: PortalModuleKey) {
     title,
     status: statusFromBc(documentStatusFromBc(row, requestType)),
     makerEmployeeNo,
-    makerName: text(row, ['EmployeeName', 'StaffName', 'RequesterName'], makerEmployeeNo),
-    departmentCode: text(row, ['Department', 'DepartmentCode', 'GlobalDimension1Code', 'DistrictDepartmentCode']),
-    departmentName: text(row, ['DepartmentName', 'Department_Name', 'DistrictDepartmentName']),
+    makerName: text(row, ['EmployeeName', 'Employee_Name', 'StaffName', 'RequesterName'], makerEmployeeNo),
+    departmentCode: text(row, [
+      'DepartmentCode',
+      'Department_Code',
+      'Department',
+      'DistrictDepartmentCode',
+      'District_Department_Code',
+    ]),
+    departmentName: text(row, [
+      'DepartmentName',
+      'Department_Name',
+      'DistrictDepartmentName',
+      'District_Department_Name',
+    ]),
     responsibleCenter: text(row, ['ResponsibilityCenter', 'Responsibility_Center']),
     amount:
-      requestType === 'salaryAdvance'
+      requestType === 'leave'
+        ? num(row, ['DaysApplied', 'Days_Applied', 'NoofDays', 'No_of_Days'], 0)
+        : requestType === 'salaryAdvance'
         ? resolveSalaryAdvanceAmount(
             {
               PercentageofSalary: num(row, SALARY_ADVANCE_PERCENTAGE_KEYS, 0),
@@ -482,6 +760,8 @@ export function mapRequest(row: ODataRecord, requestType: PortalModuleKey) {
             row,
             requestType === 'pettyCashReplenishment'
               ? ['Amount_2', 'Source_Amount', 'SourceAmount', 'Receiving_Amount', 'ReceivingAmount', 'Amount']
+              : requestType === 'pettyCash'
+                ? ['TotalNetAmount', 'Total_Net_Amount', 'TotalPaymentAmount', 'Total_Payment_Amount', 'Amount', 'NetAmount']
               : ['Amount', 'TotalAmount', 'NetAmount', 'TotalNetAmount', 'Total_Net_Amount', 'Quantity'],
             0,
           ),

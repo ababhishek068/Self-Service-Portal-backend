@@ -24,6 +24,8 @@ import {
   fetchEmployeeRecordFast,
   fetchEmployeeSalaryBaseFast,
   fetchMergedEmployeeRecord,
+  isHeadOfficeEmployee,
+  isHeadOfficeFromEmployeeRecord,
   probeEmployeeSalarySources,
   resolveEmployeeJobTitleByNo,
   resolveEmployeeMonthlySalaryBase,
@@ -79,7 +81,16 @@ import {
   imprestSurrenderLineCashReceiptAmount,
   imprestSurrenderLineOutstanding,
 } from './imprestSurrenderLines.js'
-import { employeeAnnualLeaveBalance } from './leaveBalance.js'
+import {
+  employeeAnnualLeaveBalance,
+  employeeLeaveMetrics,
+  resolveBcLeaveBalance,
+} from './leaveBalance.js'
+import {
+  leaveTypeIsAnnual,
+  leaveTypeMatchesGender,
+  normalizeEmployeeGender,
+} from './staff.js'
 import {
   assertNoDuplicateAssetHandover,
   cancelPortalModuleRequest,
@@ -120,6 +131,8 @@ import {
 import {
   cancelHrServiceLetterRequest,
   createHrServiceLetterRequest,
+  getEmployeeWorkExperienceLetterPdf,
+  listEmployeeWorkExperienceLetters,
   listHrServiceLetterRequests,
   REQUESTABLE_HR_SERVICE_LETTER_TYPES,
   type RequestableHrServiceLetterType,
@@ -356,7 +369,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.211 — 2026-08-09 (Finance HB: imprest travel back-date block; header destination only; duration/district/daily rate; surrender Actual Spent UX; petty cash create/approve/details; AL 1.0.5.173)'
+  'v1.0.3.330 — 2026-12-30 (HO/HQ Saturday half-day leave & attendance detection aligned with BC AL; Profile Experience Letters, full approval history)'
 
 interface LookupSpec {
   service: string
@@ -1110,6 +1123,17 @@ function parseRequestId(id: string) {
  * belongs to this employee so the same person matches their entries across ALL
  * modules (list, count, dashboard, open and decide).
  */
+export function userSetupIdentityCandidates(rows: ODataRecord[]): string[] {
+  const ids = new Set<string>()
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const userId = text(row, ['UserID', 'User_ID']).trim()
+    const salesperson = text(row, ['SalespersonCode', 'Salespers_Purch_Code', 'SalespersPurchCode']).trim()
+    if (userId) ids.add(userId)
+    if (salesperson) ids.add(salesperson)
+  }
+  return [...ids]
+}
+
 const approverIdCandidateCache = new Map<string, { ids: string[]; at: number }>()
 
 async function approverIdCandidates(authUser: AuthUser): Promise<string[]> {
@@ -1133,9 +1157,30 @@ async function approverIdCandidates(authUser: AuthUser): Promise<string[]> {
       $filter: `EmployeeNo eq '${odataString(authUser.employeeNo)}'`,
       $top: 50,
     }).catch(() => [])) as ODataRecord[] | null
-    for (const row of Array.isArray(rows) ? rows : []) {
-      add(text(row, ['UserID', 'User_ID']))
-      add(text(row, ['SalespersonCode', 'Salespers_Purch_Code', 'SalespersPurchCode', 'ApproverID']))
+    for (const candidate of userSetupIdentityCandidates(Array.isArray(rows) ? rows : [])) {
+      add(candidate)
+    }
+  }
+
+  // Fallback when User Setup omits EmployeeNo or stores DOMAIN\UserID:
+  // also include stripped userID/employeeNo variants and scan QyUserSetup for matching accounts.
+  const stripDomain = (v: string) => (v.includes('\\') ? v.split('\\').pop() ?? v : v).trim().toUpperCase()
+  const baseTokens = new Set([...ids].map(stripDomain).filter(Boolean))
+  for (const token of baseTokens) add(token)
+  if (baseTokens.size > 0) {
+    const setupRows = (await fetchOData('QyUserSetup', { $top: 500 }).catch(() => [])) as ODataRecord[] | null
+    for (const row of Array.isArray(setupRows) ? setupRows : []) {
+      const uid = text(row, ['UserID', 'User_ID']).trim()
+      const emp = text(row, ['EmployeeNo', 'Employee_No']).trim()
+      const sp = text(row, ['SalespersonCode', 'Salespers_Purch_Code', 'SalespersPurchCode']).trim()
+      const matchesUser =
+        (emp && authUser.employeeNo && emp.toUpperCase() === authUser.employeeNo.trim().toUpperCase()) ||
+        (uid && baseTokens.has(stripDomain(uid))) ||
+        (sp && baseTokens.has(stripDomain(sp)))
+      if (matchesUser) {
+        if (uid) add(uid)
+        if (sp) add(sp)
+      }
     }
   }
 
@@ -2286,7 +2331,7 @@ async function mappedModuleRows(
         ''
       const enriched = await enrichSalaryAdvanceLines(row, rawLines, {
         employeeNo:
-          text(row, ['StaffNo', 'Staff_No', 'EmployeeNo', 'Employee_No']) ||
+          text(row, ['StaffID', 'Staff_ID', 'StaffNo', 'Staff_No', 'EmployeeNo', 'Employee_No']) ||
           authUser.employeeNo,
         customerNo,
         docNo: no,
@@ -2825,7 +2870,9 @@ async function requestDetail(
       Array.isArray(lines) ? (lines as Record<string, unknown>[]) : [],
     )
     payloadRow = headerForMapping
-    if (module === 'pettyCashReplenishment') {
+    // Inactive until 'pettyCashReplenishment' is added to FINANCE_DETAIL_MODULES
+    // (the suite copy already has it; this root copy does not yet).
+    if ((module as string) === 'pettyCashReplenishment') {
       const departmentLimit = await getPortalPettyCashDepartmentLimit(authUser)
       payloadRow = {
         ...payloadRow,
@@ -2836,25 +2883,116 @@ async function requestDetail(
     }
   }
   if (module === 'salaryAdvance') {
-    const staffNo =
-      text(row, ['StaffNo', 'Staff_No', 'EmployeeNo', 'Employee_No']) || authUser.employeeNo
+    const rawStaffNo = text(row, ['StaffID', 'Staff_ID', 'StaffNo', 'Staff_No', 'EmployeeNo', 'Employee_No'])
+    const staffNo = rawStaffNo || (options.forApproval ? '' : authUser.employeeNo)
+    const isSelf =
+      Boolean(staffNo) &&
+      staffNo.trim().toUpperCase() === String(authUser.employeeNo ?? '').trim().toUpperCase()
     const customerNo =
-      text(row, ['CustomerNo', 'Customer_No']) ||
-      authUser.imprestNo ||
-      authUser.accountNumber ||
-      ''
+      text(row, ['CustomerNo', 'Customer_No', 'AccountNo', 'Account_No']) ||
+      (isSelf ? authUser.imprestNo || authUser.accountNumber || '' : '')
+
+    // Look up the requester's HR-Employee card so approvers see full identity & org info
+    // (not just a raw User ID like SEMIRA.ALI).
+    let requesterEmp: ODataRecord | null = null
+    if (staffNo) {
+      const empRows = (await fetchOData('QyHREmployee', {
+        $filter: `No eq '${odataString(staffNo)}'`,
+        $top: 1,
+      }).catch(() => [])) as ODataRecord[] | null
+      requesterEmp = Array.isArray(empRows) && empRows.length > 0 ? empRows[0]! : null
+    }
+    if (!requesterEmp && customerNo) {
+      const byCust = (await fetchOData('QyHREmployee', {
+        $filter: `CustomerNo eq '${odataString(customerNo)}'`,
+        $top: 1,
+      }).catch(() => [])) as ODataRecord[] | null
+      requesterEmp = Array.isArray(byCust) && byCust.length > 0 ? byCust[0]! : null
+    }
+    const resolvedStaffNo =
+      staffNo || (requesterEmp ? text(requesterEmp, ['No', 'EmployeeNo', 'Employee_No']) : '')
     const rawLines = Array.isArray(lines) ? lines : []
     const enriched = await enrichSalaryAdvanceLines(row, rawLines, {
-      employeeNo: staffNo,
+      employeeNo: resolvedStaffNo,
       customerNo,
       docNo: no,
-      monthlySalaryBase: authUser.monthlySalaryBase,
+      monthlySalaryBase: isSelf ? authUser.monthlySalaryBase : undefined,
       fast: true,
       skipSoap: true,
     })
     headerForMapping = enriched.header
     mappedLines = enriched.lines
     enrichedSalaryBase = enriched.salaryBase
+
+    if (requesterEmp) {
+      const empName =
+        text(requesterEmp, ['FullName', 'Full_Name']) ||
+        employeeDisplayName(requesterEmp) ||
+        resolvedStaffNo
+      const empOrg = await resolveEmployeeOrgDisplayFields(requesterEmp, {
+        departmentName: text(requesterEmp, ['DepartmentName', 'Department_Name', 'GlobalDimension2Name']),
+        branchCode: text(requesterEmp, ['GlobalDimension3Code']),
+        branchName: text(requesterEmp, ['Branch_Name', 'BranchName', 'GlobalDimension3Name']),
+        placeOfDuty: text(requesterEmp, ['PlaceOfDuty', 'Place_Of_Duty']),
+        responsibleCenter: text(requesterEmp, ['ResponsibilityCenter', 'Responsibility_Center']),
+      }).catch(() => ({
+        departmentCode: text(requesterEmp!, ['GlobalDimension2Code', 'GlobalDimension1Code']),
+        departmentName: text(requesterEmp!, ['DepartmentName', 'GlobalDimension2Name']),
+        district: text(requesterEmp!, ['District']),
+        branchCode: text(requesterEmp!, ['GlobalDimension3Code']),
+        branchName: text(requesterEmp!, ['Branch_Name', 'BranchName']),
+        division: text(requesterEmp!, ['DivisionName', 'Division']),
+      }))
+      const jobTitle = text(requesterEmp, ['JobTitle', 'Job_Title', 'CurrentJobTitle'])
+      const jobGrade = text(requesterEmp, ['JobGrade', 'Job_Group', 'Job_Grade'])
+      const deptName =
+        empOrg.departmentName ||
+        empOrg.district ||
+        text(requesterEmp, ['DepartmentName', 'GlobalDimension2Name', 'GlobalDimension2Code'])
+      const respCenter = text(requesterEmp, ['ResponsibilityCenter', 'Responsibility_Center'])
+      const branchName =
+        empOrg.branchName || text(requesterEmp, ['Branch_Name', 'BranchName', 'GlobalDimension3Name', 'GlobalDimension3Code'])
+      const divisionName =
+        text(requesterEmp, ['DivisionName', 'Division_Name', 'Division']) || ''
+      const email = text(requesterEmp, ['EMail', 'E_Mail', 'Email'])
+      const phone = text(requesterEmp, ['CellPhoneNumber', 'WorkPhoneNumber', 'PhoneNo'])
+      const placeOfDuty = text(requesterEmp, ['PlaceOfDuty', 'Place_Of_Duty'])
+
+      headerForMapping = {
+        ...headerForMapping,
+        StaffID: resolvedStaffNo,
+        EmployeeNo: resolvedStaffNo,
+        EmployeeName: empName,
+        DepartmentName: deptName,
+        ResponsibilityCenter: respCenter,
+      }
+      payloadRow = {
+        ...payloadRow,
+        StaffID: resolvedStaffNo,
+        EmployeeNo: resolvedStaffNo,
+        EmployeeName: empName,
+        EmployeeUserID: text(requesterEmp, ['UserID', 'User_ID']),
+        JobTitle: jobTitle,
+        JobGrade: jobGrade,
+        DepartmentName: deptName,
+        DepartmentCode: empOrg.departmentCode || text(requesterEmp, ['GlobalDimension2Code', 'GlobalDimension1Code']),
+        DivisionName: divisionName,
+        BranchName: branchName,
+        District: empOrg.district || text(requesterEmp, ['District']),
+        ResponsibilityCenter: respCenter,
+        PlaceOfDuty: placeOfDuty,
+        Email: email,
+        PhoneNumber: phone,
+        CustomerNo: customerNo || text(requesterEmp, ['CustomerNo', 'Customer_No']),
+      }
+    } else if (resolvedStaffNo) {
+      payloadRow = { ...payloadRow, StaffID: resolvedStaffNo, EmployeeNo: resolvedStaffNo }
+    }
+    const firstLine = (Array.isArray(mappedLines) ? mappedLines[0] : null) as ODataRecord | null
+    const pct = firstLine
+      ? number(firstLine, ['PercentageofSalary', 'PercentageOfSalary', 'Percentage_of_Salary'])
+      : 0
+    if (pct > 0) payloadRow = { ...payloadRow, PercentageOfSalary: pct }
     if (enriched.salaryBase > 0) {
       payloadRow = { ...payloadRow, monthlySalaryBase: enriched.salaryBase }
     }
@@ -2903,6 +3041,14 @@ async function requestDetail(
     ...(storeRequesterName ? { makerName: storeRequesterName } : {}),
     status: resolvedStatus,
     ...(displayAmount > 0 ? { amount: displayAmount } : {}),
+    ...(module === 'salaryAdvance' && text(payloadRow, ['EmployeeName'])
+      ? {
+          makerName: text(payloadRow, ['EmployeeName']),
+          makerEmployeeNo: text(payloadRow, ['EmployeeNo', 'StaffID']) || mapped.makerEmployeeNo,
+          departmentName: text(payloadRow, ['DepartmentName']) || mapped.departmentName,
+          responsibleCenter: text(payloadRow, ['ResponsibilityCenter']) || mapped.responsibleCenter,
+        }
+      : {}),
     payload: {
       ...payloadRow,
       ...(module === 'salaryAdvance' && enrichedSalaryBase > 0
@@ -2972,8 +3118,8 @@ export { mapApprovalSteps } from './leaveApprovalSteps.js'
 function mapAttachments(value: unknown) {
   const rows = Array.isArray(value) ? (value as ODataRecord[]) : []
   return rows.map((row, index) => {
-    const baseName = text(row, ['FileName', 'Name'], `attachment-${index + 1}`)
-    const extension = text(row, ['FileExtension', 'Extension'])
+    const baseName = text(row, ['FileName', 'File_Name', 'Name'], `attachment-${index + 1}`)
+    const extension = text(row, ['FileExtension', 'File_Extension', 'Extension'])
     const fileName =
       extension && !baseName.toLowerCase().endsWith(`.${extension.toLowerCase()}`)
         ? `${baseName}.${extension}`
@@ -2981,38 +3127,65 @@ function mapAttachments(value: unknown) {
     return {
       id: text(row, ['ID', 'Id', 'AttachmentID', 'Attachment_ID', 'EntryNo', 'Entry_No'], String(index + 1)),
       fileName,
-      fileType: text(row, ['MimeType', 'ContentType'], 'application/octet-stream'),
+      fileType: text(row, ['MimeType', 'ContentType', 'FileType', 'File_Type'], 'application/octet-stream'),
       size: number(row, ['FileSize', 'Size']),
-      description: text(row, ['Description'], baseName),
+      description: text(row, ['Description', 'DocumentDescription', 'Document_Description'], baseName),
       progress: 100,
       uploadedAt: text(row, ['CreatedAt', 'AttachedDate', 'Date']),
     }
   })
 }
 
-async function fetchDocumentAttachments(docNo: string, tableId: number) {
-  const noFilter = `No eq '${odataString(docNo)}'`
-  const withTable = `${noFilter} and TableID eq ${tableId}`
-  let rows = (await fetchOData('QyDocumentAttachments', { $filter: withTable }).catch(
-    () => null,
-  )) as ODataRecord[] | null
-  if (!Array.isArray(rows) || rows.length === 0) {
-    rows = (await fetchOData('QyDocumentAttachments', {
-      $filter: `${noFilter} and Table_ID eq ${tableId}`,
-    }).catch(() => null)) as ODataRecord[] | null
+async function fetchDocumentAttachmentsForTable(docNo: string, tableId: number): Promise<ODataRecord[]> {
+  const escapedDocNo = odataString(docNo)
+  const filters = [
+    `No eq '${escapedDocNo}' and TableID eq ${tableId}`,
+    `No eq '${escapedDocNo}' and Table_ID eq ${tableId}`,
+    `No_ eq '${escapedDocNo}' and Table_ID eq ${tableId}`,
+    `No_ eq '${escapedDocNo}' and TableID eq ${tableId}`,
+  ]
+  for (const filter of filters) {
+    try {
+      const rows = (await fetchOData('QyDocumentAttachments', { $filter: filter })) as ODataRecord[] | null
+      if (Array.isArray(rows) && rows.length > 0) return rows
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      if (!/could not find a property/i.test(msg)) {
+        console.warn(`[attachments] QyDocumentAttachments filter "${filter}" failed:`, msg)
+      }
+    }
   }
-  if (!Array.isArray(rows) || rows.length === 0) {
-    const loose = (await fetchOData('QyDocumentAttachments', { $filter: noFilter }).catch(
-      () => null,
-    )) as ODataRecord[] | null
-    rows = Array.isArray(loose)
-      ? loose.filter((row) => {
+  for (const noField of ['No', 'No_']) {
+    try {
+      const loose = (await fetchOData('QyDocumentAttachments', {
+        $filter: `${noField} eq '${escapedDocNo}'`,
+      })) as ODataRecord[] | null
+      if (Array.isArray(loose) && loose.length > 0) {
+        const matched = loose.filter((row) => {
           const id = Number(row.TableID ?? row.Table_ID ?? 0)
           return id === tableId
         })
-      : []
+        if (matched.length > 0) return matched
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      if (!/could not find a property/i.test(msg)) {
+        console.warn(`[attachments] QyDocumentAttachments loose ${noField} failed:`, msg)
+      }
+    }
   }
-  return Array.isArray(rows) ? rows : []
+  return []
+}
+
+async function fetchDocumentAttachments(docNo: string, tableId: number) {
+  const primary = await fetchDocumentAttachmentsForTable(docNo, tableId)
+  if (primary.length > 0) return primary
+  // Medical Claims share doc series/UI with Staff Claims (50885) but table 51011 also exists in BC.
+  if (tableId === 50885) {
+    const medical = await fetchDocumentAttachmentsForTable(docNo, 51011)
+    if (medical.length > 0) return medical
+  }
+  return []
 }
 
 async function requestDetailWithAttachments(
@@ -3047,24 +3220,383 @@ function employeeDisplayName(row: ODataRecord) {
   ].filter(Boolean).join(' ')
 }
 
+async function fetchHodDepartmentCodes(authUser: AuthUser): Promise<string[]> {
+  const codes = new Set<string>()
+  const add = (value: unknown) => {
+    const trimmed = String(value ?? '').trim()
+    if (trimmed) codes.add(trimmed)
+  }
+  add(authUser.department)
+  add(authUser.district)
+  add(authUser.responsibleCenter)
+  for (const dept of authUser.permissionDepartments ?? []) add(dept)
+
+  if (authUser.employeeNo) {
+    const dimFilters = [
+      `Staff_No eq '${odataString(authUser.employeeNo)}'`,
+      `StaffNo eq '${odataString(authUser.employeeNo)}'`,
+    ]
+    const dimResults = await Promise.all(
+      dimFilters.map((filter) =>
+        fetchOData('QyDimensionValues', { $filter: filter, $top: 50 }).catch(() => [] as ODataRecord[]),
+      ),
+    )
+    for (const rows of dimResults) {
+      for (const row of Array.isArray(rows) ? rows : []) {
+        add(text(row, ['Code']))
+      }
+    }
+  }
+  return [...codes]
+}
+
 async function fetchHodDepartmentStaff(authUser: AuthUser) {
-  const department = odataString(authUser.department)
-  if (!department) return [] as ODataRecord[]
-  // Try GD2 first (department), then GD1 (responsibility/cost center) — HOD
-  // org codes vary by bank company setup.
-  const filters = [
-    `No ne '${odataString(authUser.employeeNo)}' and Status eq 'Active' and GlobalDimension2Code eq '${department}'`,
-    `No ne '${odataString(authUser.employeeNo)}' and Status eq 'Active' and GlobalDimension1Code eq '${department}'`,
+  const codes = await fetchHodDepartmentCodes(authUser)
+  const nameCandidates = [
+    ...new Set(
+      [authUser.departmentName, authUser.district]
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean),
+    ),
   ]
+  if (codes.length === 0 && nameCandidates.length === 0) return [] as ODataRecord[]
+
+  const selfFilter = `No ne '${odataString(authUser.employeeNo)}' and Status ne 'InActive'`
+  const dimFields = [
+    'GlobalDimension2Code',
+    'GlobalDimension1Code',
+    'GlobalDimension3Code',
+    'DepartmentCode',
+    'Division',
+    'District',
+    'ResponsibilityCenter',
+  ]
+  const filters: string[] = []
+  for (const code of codes) {
+    const escaped = odataString(code)
+    const orFields = dimFields.map((field) => `${field} eq '${escaped}'`).join(' or ')
+    filters.push(`${selfFilter} and (${orFields})`)
+  }
+
   const merged = new Map<string, ODataRecord>()
-  for (const filter of filters) {
-    const rows = (await fetchOData('QyHREmployee', { $filter: filter }).catch(() => [])) as ODataRecord[]
+  const results = await Promise.all(
+    filters.map((filter) =>
+      fetchOData('QyHREmployee', { $filter: filter }).catch(() => [] as ODataRecord[]),
+    ),
+  )
+  for (const rows of results) {
     for (const row of Array.isArray(rows) ? rows : []) {
       const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
-      if (no) merged.set(no, row)
+      if (no && no !== authUser.employeeNo) merged.set(no, row)
+    }
+  }
+
+  // Fallback: match by DepartmentName / GlobalDimension2Name / DistrictName or Supervisor/HOD User ID
+  // when org codes on the employee cards differ or are blank.
+  if (merged.size === 0 && nameCandidates.length > 0) {
+    const allEmployees = (await fetchOData('QyHREmployee', {
+      $filter: selfFilter,
+      $top: 1000,
+    }).catch(() => [])) as ODataRecord[]
+    const normalizedNames = new Set(nameCandidates.map((n) => n.toLowerCase()))
+    const normalizedCodes = new Set(codes.map((c) => c.toLowerCase()))
+    for (const row of Array.isArray(allEmployees) ? allEmployees : []) {
+      const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+      if (!no || no === authUser.employeeNo) continue
+      const empCodes = [
+        text(row, ['GlobalDimension2Code']),
+        text(row, ['GlobalDimension1Code']),
+        text(row, ['GlobalDimension3Code']),
+        text(row, ['DepartmentCode']),
+        text(row, ['Division']),
+        text(row, ['District']),
+        text(row, ['ResponsibilityCenter']),
+      ].map((v) => v.trim().toLowerCase())
+      const empNames = [
+        text(row, ['DepartmentName', 'Department_Name']),
+        text(row, ['GlobalDimension2Name']),
+        text(row, ['DistrictName']),
+        text(row, ['DivisionName']),
+      ].map((v) => v.trim().toLowerCase())
+      if (
+        empCodes.some((c) => c && normalizedCodes.has(c)) ||
+        empNames.some((n) => n && normalizedNames.has(n))
+      ) {
+        merged.set(no, row)
+      }
+    }
+  }
+
+  return [...merged.values()]
+}
+
+function stripDomainForMatch(value: string) {
+  const upper = value.trim().toUpperCase()
+  const idx = upper.lastIndexOf('\\')
+  return idx >= 0 ? upper.slice(idx + 1) : upper
+}
+
+function allowHodDepartmentFallback(): boolean {
+  return String(process.env.ALLOW_HOD_DEPT_FALLBACK ?? '').trim().toLowerCase() === 'true'
+}
+
+async function fetchHodAssignedStaff(authUser: AuthUser): Promise<ODataRecord[]> {
+  const hodIds = await approverIdCandidates(authUser)
+  if (hodIds.length === 0) return []
+  const merged = new Map<string, ODataRecord>()
+  for (const id of hodIds) {
+    try {
+      const rows = (await fetchOData('QyHREmployee', {
+        $filter: `Status ne 'InActive' and HODUserID eq '${odataString(id)}'`,
+        $top: 200,
+      })) as ODataRecord[] | null
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+        if (no && no !== authUser.employeeNo) merged.set(no, row)
+      }
+    } catch (error) {
+      console.warn(
+        `[team-filter] QyHREmployee HODUserID filter failed for "${id}":`,
+        error instanceof Error ? error.message : String(error),
+      )
     }
   }
   return [...merged.values()]
+}
+
+async function fetchHodTeamOrDepartmentStaff(authUser: AuthUser): Promise<ODataRecord[]> {
+  const assigned = await fetchHodAssignedStaff(authUser)
+  if (assigned.length > 0) return assigned
+  if (allowHodDepartmentFallback()) return fetchHodDepartmentStaff(authUser)
+  console.warn(
+    `[team-filter] HOD user=${authUser.employeeNo} userID=${authUser.userID} has 0 employees with HODUserID assigned (department sweep disabled).`,
+  )
+  return []
+}
+
+async function fetchSupervisorDirectReportStaff(authUser: AuthUser): Promise<ODataRecord[]> {
+  const merged = new Map<string, ODataRecord>()
+
+  // Priority 1 (exact BC Active Staff filter): HR-Employee."Supervisor No." = current employeeNo.
+  if (authUser.employeeNo.trim()) {
+    try {
+      const bySupervisorNo = (await fetchOData('QyHREmployee', {
+        $filter: `Status ne 'InActive' and SupervisorNo eq '${odataString(authUser.employeeNo.trim())}'`,
+        $top: 200,
+      })) as ODataRecord[] | null
+      for (const row of Array.isArray(bySupervisorNo) ? bySupervisorNo : []) {
+        const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+        if (no && no !== authUser.employeeNo) merged.set(no, row)
+      }
+      if (merged.size > 0) {
+        console.info(
+          `[team-filter] user=${authUser.employeeNo} source=SupervisorNo count=${merged.size}`,
+        )
+        return [...merged.values()]
+      }
+    } catch (error) {
+      console.warn(
+        `[team-filter] QyHREmployee SupervisorNo filter failed for "${authUser.employeeNo}" (is AL 1.0.5.743 published?):`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
+  const supervisorIds = await approverIdCandidates(authUser)
+  if (supervisorIds.length === 0) return []
+
+  // Priority 2: HR-Employee."Supervisor User ID" = current user's ID/candidates.
+  for (const id of supervisorIds) {
+    try {
+      const empCardReports = (await fetchOData('QyHREmployee', {
+        $filter: `Status ne 'InActive' and SupervisorUserID eq '${odataString(id)}'`,
+        $top: 200,
+      })) as ODataRecord[] | null
+      for (const row of Array.isArray(empCardReports) ? empCardReports : []) {
+        const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+        if (no && no !== authUser.employeeNo) merged.set(no, row)
+      }
+    } catch (error) {
+      console.warn(
+        `[team-filter] QyHREmployee SupervisorUserID filter failed for "${id}":`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+  if (merged.size > 0) {
+    console.info(
+      `[team-filter] user=${authUser.employeeNo} source=SupervisorUserID count=${merged.size}`,
+    )
+    return [...merged.values()]
+  }
+
+  // Priority 3 fallback: User Setup.ApproverID only when both HR-Employee supervisor fields are empty.
+  const normalizedIds = new Set(supervisorIds.map(stripDomainForMatch).filter(Boolean))
+  const setupClause = supervisorIds
+    .map((id) => `ApproverID eq '${odataString(id)}'`)
+    .join(' or ')
+  let setupRows = (await fetchOData('QyUserSetup', {
+    $filter: `(${setupClause})`,
+    $top: 500,
+  }).catch(() => [])) as ODataRecord[] | null
+
+  if (!Array.isArray(setupRows) || setupRows.length === 0) {
+    const allSetup = (await fetchOData('QyUserSetup', { $top: 1000 }).catch(() => [])) as ODataRecord[] | null
+    setupRows = (Array.isArray(allSetup) ? allSetup : []).filter((row) => {
+      const approver = stripDomainForMatch(text(row, ['ApproverID', 'Approver_ID']))
+      return Boolean(approver && normalizedIds.has(approver))
+    })
+  }
+
+  const empNos = new Set<string>()
+  const userIds = new Set<string>()
+  for (const row of Array.isArray(setupRows) ? setupRows : []) {
+    const empNo = text(row, ['EmployeeNo', 'Employee_No']).trim()
+    const userId = text(row, ['UserID', 'User_ID']).trim()
+    if (empNo && empNo !== authUser.employeeNo) empNos.add(empNo)
+    else if (userId && userId !== authUser.userID) userIds.add(userId)
+  }
+
+  const empList = [...empNos]
+  for (let offset = 0; offset < empList.length; offset += 15) {
+    const chunk = empList.slice(offset, offset + 15)
+    const empFilter = chunk.map((no) => `No eq '${odataString(no)}'`).join(' or ')
+    const rows = (await fetchOData('QyHREmployee', {
+      $filter: `Status ne 'InActive' and (${empFilter})`,
+      $top: 100,
+    }).catch(() => [])) as ODataRecord[] | null
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+      if (no && no !== authUser.employeeNo) merged.set(no, row)
+    }
+  }
+
+  const userIdList = [...userIds]
+  for (let offset = 0; offset < userIdList.length; offset += 15) {
+    const chunk = userIdList.slice(offset, offset + 15)
+    const userFilter = chunk.map((id) => `UserID eq '${odataString(id)}'`).join(' or ')
+    const rows = (await fetchOData('QyHREmployee', {
+      $filter: `Status ne 'InActive' and (${userFilter})`,
+      $top: 100,
+    }).catch(() => [])) as ODataRecord[] | null
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+      if (no && no !== authUser.employeeNo) merged.set(no, row)
+    }
+  }
+
+  if (merged.size > 0) {
+    console.info(
+      `[team-filter] user=${authUser.employeeNo} source=UserSetupApproverID count=${merged.size}`,
+    )
+  }
+  return [...merged.values()]
+}
+
+async function resolveAuthorizedTeamMember(
+  authUser: AuthUser,
+  requestedEmployeeNo: string,
+): Promise<{ employeeNo: string; record: ODataRecord | null }> {
+  const target = requestedEmployeeNo.trim()
+  if (!target || target.toUpperCase() === authUser.employeeNo.trim().toUpperCase()) {
+    return { employeeNo: authUser.employeeNo, record: null }
+  }
+  const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+  if (bankWide) {
+    const rows = (await fetchOData('QyHREmployee', {
+      $filter: `No eq '${odataString(target)}' and Status ne 'InActive'`,
+      $top: 1,
+    }).catch(() => [])) as ODataRecord[]
+    const rec = Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
+    if (!rec) throw portalError('Employee not found', 404)
+    return { employeeNo: text(rec, ['No', 'EmployeeNo'], target), record: rec }
+  }
+  const isSupervisorOrHod = Boolean(
+    authUser.HOD ||
+    authUser.isSupervisor ||
+    authUser.roles?.includes('hod') ||
+    authUser.roles?.includes('lineManager'),
+  )
+  if (!isSupervisorOrHod) {
+    throw portalError('You can only view your own records.', 403)
+  }
+  const team = await fetchSupervisorTeamStaff(authUser)
+  const match = team.find(
+    (emp) => text(emp, ['No', 'EmployeeNo', 'Employee_No']).trim().toUpperCase() === target.toUpperCase(),
+  )
+  if (!match) {
+    throw portalError('You are not authorized to view records for this employee.', 403)
+  }
+  return { employeeNo: text(match, ['No', 'EmployeeNo', 'Employee_No'], target), record: match }
+}
+
+async function fetchSupervisorTeamStaff(authUser: AuthUser): Promise<ODataRecord[]> {
+  const isHod = Boolean(authUser.HOD || authUser.roles?.includes('hod'))
+  const [directReports, hodAssigned] = await Promise.all([
+    fetchSupervisorDirectReportStaff(authUser),
+    isHod ? fetchHodAssignedStaff(authUser) : Promise.resolve([] as ODataRecord[]),
+  ])
+  const merged = new Map<string, ODataRecord>()
+  for (const row of [...directReports, ...hodAssigned]) {
+    const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+    if (no && no !== authUser.employeeNo) merged.set(no, row)
+  }
+  // Never dump unrelated department employees unless explicitly opted in via ALLOW_HOD_DEPT_FALLBACK=true.
+  if (merged.size === 0 && isHod && allowHodDepartmentFallback()) {
+    const hodDeptStaff = await fetchHodDepartmentStaff(authUser)
+    for (const row of hodDeptStaff) {
+      const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+      if (no && no !== authUser.employeeNo) merged.set(no, row)
+    }
+  }
+  console.info(
+    `[team-filter] user=${authUser.employeeNo} userID=${authUser.userID} isHod=${isHod} isSupervisor=${Boolean(authUser.isSupervisor)} direct=${directReports.length} hodAssigned=${hodAssigned.length} total=${merged.size}`,
+  )
+  return [...merged.values()]
+}
+
+async function fetchTodayAttendanceLedger(today: string, teamEmpNos: string[]): Promise<ODataRecord[]> {
+  const isTodayRow = (row: ODataRecord) =>
+    text(row, ['Date', 'AttendanceDate', 'PostingDate']).slice(0, 10) === today
+
+  for (const filter of [`Date eq ${today}`, `Date eq '${today}'`]) {
+    try {
+      const rows = (await fetchOData('QyAttendanceLedger', {
+        $filter: filter,
+        $top: 1000,
+      })) as ODataRecord[] | null
+      const filtered = (Array.isArray(rows) ? rows : []).filter(isTodayRow)
+      if (filtered.length > 0) return filtered
+    } catch (error) {
+      console.warn(
+        `[attendance/team] QyAttendanceLedger bulk filter "${filter}" failed:`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
+  // Fallback: query per team employee when bulk date filtering fails or returns empty.
+  const collected: ODataRecord[] = []
+  const uniqueEmpNos = [...new Set(teamEmpNos.map((no) => no.trim()).filter(Boolean))]
+  for (let offset = 0; offset < uniqueEmpNos.length; offset += 10) {
+    const chunk = uniqueEmpNos.slice(offset, offset + 10)
+    const filter = chunk.map((no) => `StaffNo eq '${odataString(no)}'`).join(' or ')
+    try {
+      const rows = (await fetchOData('QyAttendanceLedger', {
+        $filter: filter,
+        $top: 500,
+      })) as ODataRecord[] | null
+      for (const row of Array.isArray(rows) ? rows : []) {
+        if (isTodayRow(row)) collected.push(row)
+      }
+    } catch (error) {
+      console.warn(
+        '[attendance/team] QyAttendanceLedger team fallback failed:',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+  return collected
 }
 
 async function activeLeaveForEmployee(employeeNo: string) {
@@ -3163,13 +3695,33 @@ async function resolveAttendanceMacForAction(
   return resolveAttendanceIdentifier({ deviceId })
 }
 
-function attendanceRow(
+function attendanceMinutesFromComment(comment: string, pattern: RegExp) {
+  const match = pattern.exec(comment)
+  if (!match) return 0
+  const parsed = Math.abs(Number(match[1]))
+  return Number.isFinite(parsed) ? Math.round(parsed) : 0
+}
+
+function attendanceDateIsSaturday(isoDate: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate.trim())
+  if (!match) return false
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])))
+  return date.getUTCDay() === 6
+}
+
+export function attendanceRow(
   row: ODataRecord,
   authUser: AuthUser,
-  extras?: { staffName?: string; jobTitle?: string; department?: string; employeeNo?: string },
+  extras?: {
+    staffName?: string
+    jobTitle?: string
+    department?: string
+    employeeNo?: string
+    isHeadOffice?: boolean
+  },
 ) {
   const date = text(row, ['Date', 'AttendanceDate', 'PostingDate'])
-  const today = new Date().toISOString().slice(0, 10)
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Addis_Ababa' })
   const employeeNo =
     extras?.employeeNo || text(row, ['StaffNo', 'EmployeeNo'], authUser.employeeNo)
   const macAddress =
@@ -3183,9 +3735,67 @@ function attendanceRow(
     : timeIn
       ? 'Signed In'
       : 'Not Signed In'
+  const signInComment = text(row, ['SigninComments', 'SignInComments'])
+  const signOutComment = text(row, ['SignoutComments', 'SignOutComments'])
+  const rawComments = [signInComment, signOutComment, text(row, ['Comments', 'Comment'])]
+    .filter(Boolean)
+    .map((c) => c.replace(/early by -(\d+) minutes/gi, 'early by $1 minutes'))
+    .join(' · ')
+
+  const rawMinLate = Math.round(number(row, ['MinLate', 'Min_Late']))
+  const minLate =
+    rawMinLate > 0
+      ? rawMinLate
+      : attendanceMinutesFromComment(signInComment, /late\s+by\s+(-?\d+)\s+min/i)
+  const lateArrival =
+    row.LateArrival === true ||
+    row.Late_Arrival === true ||
+    String(row.LateArrival ?? '').toLowerCase() === 'true' ||
+    minLate > 0
+
+  const rawEarlyMin = Math.round(number(row, ['EarlyDepartureMin', 'Early_Departure_Min']))
+  const earlyDepartureMin =
+    rawEarlyMin > 0
+      ? rawEarlyMin
+      : attendanceMinutesFromComment(signOutComment, /early\s+by\s+(-?\d+)\s+min/i)
+  const earlyDeparture =
+    row.EarlyDeparture === true ||
+    row.Early_Departure === true ||
+    String(row.EarlyDeparture ?? '').toLowerCase() === 'true' ||
+    earlyDepartureMin > 0
+
+  const rawLateDepMin = Math.round(number(row, ['LateDepartureMin', 'Late_Departure_Min']))
+  const lateDepartureMin =
+    rawLateDepMin > 0
+      ? rawLateDepMin
+      : attendanceMinutesFromComment(
+          signOutComment || text(row, ['Comments', 'Comment']),
+          /(?:signed\s+out\s+)?late\s+by\s+(-?\d+)\s+min/i,
+        )
+  const lateDeparture =
+    row.LateDeparture === true ||
+    row.Late_Departure === true ||
+    String(row.LateDeparture ?? '').toLowerCase() === 'true' ||
+    lateDepartureMin > 0
+  const checkOutDate = text(row, ['CheckOutDate', 'Check_Out_Date'])
+
+  const isHo =
+    extras?.isHeadOffice ??
+    (row.IsHQItem === true ||
+    String(row.IsHQItem ?? '').toLowerCase() === 'true'
+      ? true
+      : employeeNo.toUpperCase() === authUser.employeeNo.toUpperCase()
+        ? isHeadOfficeEmployee({
+            branchCode: authUser.branchCode,
+            branchName: authUser.branchName,
+          })
+        : false)
+  const effectiveDate = date || today
+  const isSaturdayHalfDay = attendanceDateIsSaturday(effectiveDate) && isHo
+
   return {
-    id: text(row, ['EntryNo', 'Entry_No', 'SystemId'], `${employeeNo}-${date || today}`),
-    date: date || today,
+    id: text(row, ['EntryNo', 'Entry_No', 'SystemId'], `${employeeNo}-${effectiveDate}`),
+    date: effectiveDate,
     staffName:
       extras?.staffName ||
       text(row, ['StaffName', 'EmployeeName']) ||
@@ -3200,14 +3810,19 @@ function attendanceRow(
     timeIn,
     timeOut,
     hoursWorked: text(row, ['HoursWorked', 'Hours']),
+    lateArrival,
+    minLate,
+    earlyDeparture,
+    earlyDepartureMin,
+    lateDeparture,
+    lateDepartureMin,
+    checkOutDate,
+    source: text(row, ['Source']),
+    isSaturdayHalfDay,
     macAddress,
     location: macAddress,
-    comments: [
-      text(row, ['SigninComments', 'SignInComments']),
-      text(row, ['SignoutComments', 'SignOutComments']),
-      text(row, ['Comments', 'Comment']),
-    ].filter(Boolean).join(' · '),
-    highlight: (date || today).slice(0, 10) === today,
+    comments: rawComments,
+    highlight: effectiveDate.slice(0, 10) === today,
   }
 }
 
@@ -3530,6 +4145,11 @@ export function buildPortalApiRouter() {
             ).trim()
           : await createPortalModuleRequest(spec, authUser, req.body ?? {})
       if (!no) {
+        if (module === 'training') {
+          console.warn(
+            `[training] SaveTrainingHeader returned empty for user=${authUser.userID} emp=${authUser.employeeNo} course=${trainingCourseCode}`,
+          )
+        }
         throw portalError(`Business Central did not create the ${module} request`, 502)
       }
       if (module === 'maintenance') {
@@ -4006,11 +4626,18 @@ export function buildPortalApiRouter() {
         const row = await getPortalModuleDocument(spec, authUser, no, false)
         if (row) docNo = resolveAttachmentDocNo(spec, row, no)
       }
-      const result = await callSoapMethod('GetDocumentAttachment', {
+      let result = await callSoapMethod('GetDocumentAttachment', {
         docNo,
         attachmentID: req.params.attachmentId,
         tableID,
       })
+      if (!result.returnValue && tableID === 50885) {
+        result = await callSoapMethod('GetDocumentAttachment', {
+          docNo,
+          attachmentID: req.params.attachmentId,
+          tableID: 51011,
+        }).catch(() => result)
+      }
       if (!result.returnValue) throw portalError('Attachment was not found', 404)
       const fileName = String(req.query.fileName ?? 'attachment').replaceAll('"', '')
       res.setHeader('Content-Type', String(req.query.fileType ?? 'application/octet-stream'))
@@ -4075,26 +4702,64 @@ export function buildPortalApiRouter() {
       if (!entry) throw portalError('Approval entry not found', 404)
 
       const queueItem = approvalQueueItem(entry, module)
-      const approvalSteps = await enrichApprovalStepsWithCommentLines(
-        mapApprovalStepsWithSequence(entryRows),
+      const moduleSpec = findFrontendModuleSpec(module)
+      // Load ALL approval entries for this document across every step and approver
+      // (not just the signed-in approver's own entryRows) so subsequent approvers
+      // can review complete prior approval history, decisions, timestamps, and comments.
+      const allApprovalEntries: ODataRecord[] = moduleSpec
+        ? await fetchPortalApprovalEntries(moduleSpec, no).catch(() => [] as ODataRecord[])
+        : module === 'leave'
+          ? await (async () => {
+              const leaveDocNos = leaveDocumentNoCandidates(no)
+              const collected: ODataRecord[] = []
+              for (const docNo of leaveDocNos) {
+                const rows = (await fetchOData('QyApprovalEntry', {
+                  $filter: `DocumentNo eq '${odataString(docNo)}'`,
+                  $top: 200,
+                }).catch(() => [])) as ODataRecord[] | null
+                if (Array.isArray(rows)) collected.push(...rows)
+              }
+              return collected
+            })()
+          : []
+      const mergedEntriesByNo = new Map<string, ODataRecord>()
+      for (const row of [...allApprovalEntries, ...entryRows]) {
+        const key =
+          text(row, ['EntryNo', 'Entry_No', 'SystemId']) ||
+          `${text(row, ['SequenceNo', 'Sequence_No'])}-${text(row, ['ApproverID', 'Approver_ID'])}`
+        mergedEntriesByNo.set(key, row)
+      }
+      const timelineEntries = mergedEntriesByNo.size > 0 ? [...mergedEntriesByNo.values()] : entryRows
+      const rawApprovalSteps = await enrichApprovalStepsWithCommentLines(
+        mapApprovalStepsWithSequence(timelineEntries),
         no,
-        findFrontendModuleSpec(module)?.headerTableId,
+        moduleSpec?.headerTableId,
       )
+      const approvalSteps = await enrichMappedApprovalSteps(rawApprovalSteps)
       const source =
         module === 'leave'
           ? await resolveLeaveRequestDetail(requestId, authUser, {
               allowMissingSource: true,
-              approvalEntries: entryRows,
+              approvalEntries: timelineEntries,
             })
           : await requestDetail(requestId, authUser, { forApproval: true }).catch(() => null)
       if (source) {
+        const sourceSteps = Array.isArray(source.approvalSteps) ? source.approvalSteps : []
+        const fullSteps =
+          approvalSteps.length >= sourceSteps.length ? approvalSteps : sourceSteps
         res.json({
           ...source,
           status: queueItem.status,
-          makerEmployeeNo: queueItem.makerEmployeeNo || source.makerEmployeeNo,
-          makerName: queueItem.makerName || source.makerName,
+          makerEmployeeNo:
+            module === 'salaryAdvance'
+              ? source.makerEmployeeNo || queueItem.makerEmployeeNo
+              : queueItem.makerEmployeeNo || source.makerEmployeeNo,
+          makerName:
+            module === 'salaryAdvance'
+              ? source.makerName || queueItem.makerName
+              : queueItem.makerName || source.makerName,
           submittedAt: queueItem.submittedAt || source.submittedAt,
-          approvalSteps: approvalSteps.length ? approvalSteps : source.approvalSteps,
+          approvalSteps: fullSteps,
         })
         return
       }
@@ -4142,15 +4807,27 @@ export function buildPortalApiRouter() {
       const authUser = user(req)
       const rawId = String(req.params.id)
       const { requestId, no } = await resolveApprovalReference(rawId, authUser)
-      const clause = approverIdFilterClause(await approverIdCandidates(authUser))
-      const entries = (await fetchOData('QyApprovalEntry', {
+      const candidates = await approverIdCandidates(authUser)
+      const clause = approverIdFilterClause(candidates)
+      let entries = (await fetchOData('QyApprovalEntry', {
         $filter:
           `DocumentNo eq '${odataString(no)}'` +
           ` and ${clause}` +
           ` and Status eq 'Open'`,
         $top: 1,
       })) as ODataRecord[] | null
-      const entry = Array.isArray(entries) ? entries[0] : undefined
+      let entry = Array.isArray(entries) ? entries[0] : undefined
+      if (!entry) {
+        const allOpen = (await fetchOData('QyApprovalEntry', {
+          $filter: `DocumentNo eq '${odataString(no)}' and Status eq 'Open'`,
+          $top: 50,
+        }).catch(() => [])) as ODataRecord[] | null
+        const stripDomain = (v: string) => (v.includes('\\') ? v.split('\\').pop() ?? v : v).trim().toUpperCase()
+        const candSet = new Set(candidates.map(stripDomain).filter(Boolean))
+        entry = (Array.isArray(allOpen) ? allOpen : []).find((row) =>
+          candSet.has(stripDomain(text(row, ['ApproverID']))),
+        )
+      }
       if (!entry) throw portalError('Open approval entry not found', 404)
 
       const decision = req.body?.decision === 'Rejected' ? 'Rejected' : 'Approved'
@@ -4394,10 +5071,80 @@ export function buildPortalApiRouter() {
     '/attendance',
     safe(async (req, res) => {
       const authUser = user(req)
+      const scope = String(req.query.scope ?? '').trim().toLowerCase()
+      const requestedEmpNo = String(req.query.employeeNo ?? '').trim()
+
+      if (scope === 'team') {
+        const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+        const isSupervisorOrHod = Boolean(
+          bankWide ||
+          authUser.HOD ||
+          authUser.isSupervisor ||
+          authUser.roles?.includes('hod') ||
+          authUser.roles?.includes('lineManager'),
+        )
+        if (!isSupervisorOrHod) throw portalError('Supervisor or HOD access required', 403)
+        const team = bankWide
+          ? ((await fetchOData('QyHREmployee', {
+              $filter: `Status eq 'Active'`,
+              $top: 500,
+            }).catch(() => [])) as ODataRecord[])
+          : await fetchSupervisorTeamStaff(authUser)
+        const empList = [
+          authUser.employeeNo,
+          ...team.map((emp) => text(emp, ['No', 'EmployeeNo', 'Employee_No'])),
+        ].filter(Boolean)
+        const uniqueEmpNos = [...new Set(empList.map((no) => no.trim()).filter(Boolean))]
+        const allRows: ODataRecord[] = []
+        for (let offset = 0; offset < uniqueEmpNos.length; offset += 10) {
+          const chunk = uniqueEmpNos.slice(offset, offset + 10)
+          const filter = chunk.map((no) => `StaffNo eq '${odataString(no)}'`).join(' or ')
+          const rows = (await fetchOData('QyAttendanceLedger', {
+            $filter: filter,
+            $top: 500,
+          }).catch(() => [])) as ODataRecord[] | null
+          for (const row of Array.isArray(rows) ? rows : []) allRows.push(row)
+        }
+        const empByNo = new Map<string, ODataRecord>()
+        for (const emp of team) {
+          const no = text(emp, ['No', 'EmployeeNo', 'Employee_No']).trim().toUpperCase()
+          if (no) empByNo.set(no, emp)
+        }
+        const mapped = allRows
+          .map((row) => {
+            const empNo = text(row, ['StaffNo', 'EmployeeNo']).trim()
+            const emp = empByNo.get(empNo.toUpperCase())
+            return attendanceRow(row, authUser, {
+              employeeNo: empNo,
+              staffName: emp ? employeeDisplayName(emp) || empNo : undefined,
+              jobTitle: emp ? text(emp, ['JobTitle', 'Job_Title']) : undefined,
+              department: emp
+                ? text(emp, ['GlobalDimension2Name', 'GlobalDimension2Code', 'GlobalDimension1Code'])
+                : undefined,
+            })
+          })
+          .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+        res.json({ rows: mapped })
+        return
+      }
+
+      const target = await resolveAuthorizedTeamMember(authUser, requestedEmpNo)
       const rows = (await fetchOData('QyAttendanceLedger', {
-        $filter: `StaffNo eq '${odataString(authUser.employeeNo)}'`,
+        $filter: `StaffNo eq '${odataString(target.employeeNo)}'`,
       })) as ODataRecord[] | null
-      res.json({ rows: (Array.isArray(rows) ? rows : []).map((row) => attendanceRow(row, authUser)) })
+      const mapped = (Array.isArray(rows) ? rows : [])
+        .map((row) =>
+          attendanceRow(row, authUser, {
+            employeeNo: target.employeeNo,
+            staffName: target.record ? employeeDisplayName(target.record) || target.employeeNo : undefined,
+            jobTitle: target.record ? text(target.record, ['JobTitle', 'Job_Title']) : undefined,
+            department: target.record
+              ? text(target.record, ['GlobalDimension2Name', 'GlobalDimension2Code', 'GlobalDimension1Code'])
+              : undefined,
+          }),
+        )
+        .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+      res.json({ rows: mapped })
     }),
   )
 
@@ -4405,30 +5152,38 @@ export function buildPortalApiRouter() {
     '/attendance/team',
     safe(async (req, res) => {
       const authUser = user(req)
-      if (!authUser.HOD) throw portalError('HOD access required', 403)
-      const today = new Date().toISOString().slice(0, 10)
-      const department = authUser.department
-      // Merge active department staff (even if not signed in) with today's ledger.
-      const [staffRows, ledgerGd1, ledgerGd2] = await Promise.all([
-        fetchHodDepartmentStaff(authUser),
-        department
-          ? (fetchOData('QyAttendanceLedger', {
-              $filter: `GlobalDimension1Code eq '${odataString(department)}' and Date eq ${today}`,
-            }).catch(() => [])) as Promise<ODataRecord[] | null>
-          : Promise.resolve([] as ODataRecord[]),
-        department
-          ? (fetchOData('QyAttendanceLedger', {
-              $filter: `GlobalDimension2Code eq '${odataString(department)}' and Date eq ${today}`,
-            }).catch(() => [])) as Promise<ODataRecord[] | null>
-          : (fetchOData('QyAttendanceLedger', {
-              $filter: `Date eq ${today}`,
-            }).catch(() => [])) as Promise<ODataRecord[] | null>,
-      ])
+      const isHod = Boolean(authUser.HOD || authUser.roles?.includes('hod'))
+      const isSupervisorOrHod = Boolean(
+        isHod ||
+        authUser.isSupervisor ||
+        authUser.CEO ||
+        authUser.roles?.includes('lineManager'),
+      )
+      if (!isSupervisorOrHod) throw portalError('Supervisor or HOD access required', 403)
+      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Addis_Ababa' })
+      // Merge active team/department staff (even if not signed in) with today's ledger.
+      const staffRows = await fetchSupervisorTeamStaff(authUser)
+      const staffEmpNos = (Array.isArray(staffRows) ? staffRows : [])
+        .map((staff) => text(staff, ['No', 'EmployeeNo', 'Employee_No']))
+        .filter(Boolean)
+      const todayLedger = await fetchTodayAttendanceLedger(today, staffEmpNos)
 
       const ledgerByEmployee = new Map<string, ODataRecord>()
-      for (const row of [...(Array.isArray(ledgerGd1) ? ledgerGd1 : []), ...(Array.isArray(ledgerGd2) ? ledgerGd2 : [])]) {
+      for (const row of Array.isArray(todayLedger) ? todayLedger : []) {
         const empNo = text(row, ['StaffNo', 'EmployeeNo']).trim().toUpperCase()
-        if (empNo) ledgerByEmployee.set(empNo, row)
+        if (!empNo) continue
+        const existing = ledgerByEmployee.get(empNo)
+        if (!existing) {
+          ledgerByEmployee.set(empNo, row)
+          continue
+        }
+        const existingOut = attendanceClockValue(existing, ['Timeout', 'TimeOut', 'CheckOutTime', 'SignOutTime'])
+        const nextOut = attendanceClockValue(row, ['Timeout', 'TimeOut', 'CheckOutTime', 'SignOutTime'])
+        const existingIn = attendanceClockValue(existing, ['TimeIn', 'CheckInTime', 'SignInTime'])
+        const nextIn = attendanceClockValue(row, ['TimeIn', 'CheckInTime', 'SignInTime'])
+        if ((!existingOut && nextOut) || (!existingIn && nextIn)) {
+          ledgerByEmployee.set(empNo, row)
+        }
       }
 
       const team = (Array.isArray(staffRows) ? staffRows : []).map((staff) => {
@@ -4440,6 +5195,7 @@ export function buildPortalApiRouter() {
           text(staff, ['GlobalDimension2Name', 'GlobalDimension2Code', 'GlobalDimension1Code']) ||
           authUser.departmentName ||
           authUser.department
+        const isHeadOffice = isHeadOfficeFromEmployeeRecord(staff)
         if (ledger) {
           ledgerByEmployee.delete(empNo.trim().toUpperCase())
           return attendanceRow(ledger, authUser, {
@@ -4447,6 +5203,7 @@ export function buildPortalApiRouter() {
             jobTitle,
             department: dept,
             employeeNo: empNo,
+            isHeadOffice,
           })
         }
         return attendanceRow({}, authUser, {
@@ -4454,14 +5211,23 @@ export function buildPortalApiRouter() {
           jobTitle,
           department: dept,
           employeeNo: empNo,
+          isHeadOffice,
         })
       })
 
-      // Include any ledger rows for the department that were not in the staff roster.
-      for (const [, ledger] of ledgerByEmployee) {
-        const empNo = text(ledger, ['StaffNo', 'EmployeeNo'])
-        if (empNo.trim().toUpperCase() === authUser.employeeNo.trim().toUpperCase()) continue
-        team.push(attendanceRow(ledger, authUser, { employeeNo: empNo }))
+      // Only pull unrostered department ledger rows when explicitly opted in via ALLOW_HOD_DEPT_FALLBACK=true.
+      if (staffRows.length === 0 && isHod && allowHodDepartmentFallback()) {
+        const deptCodes = new Set(
+          (await fetchHodDepartmentCodes(authUser)).map((c) => c.trim().toUpperCase()),
+        )
+        for (const [, ledger] of ledgerByEmployee) {
+          const empNo = text(ledger, ['StaffNo', 'EmployeeNo'])
+          if (empNo.trim().toUpperCase() === authUser.employeeNo.trim().toUpperCase()) continue
+          const rowGd1 = text(ledger, ['GlobalDimension1Code']).trim().toUpperCase()
+          const rowGd2 = text(ledger, ['GlobalDimension2Code']).trim().toUpperCase()
+          if (!deptCodes.has(rowGd1) && !deptCodes.has(rowGd2)) continue
+          team.push(attendanceRow(ledger, authUser, { employeeNo: empNo }))
+        }
       }
 
       team.sort((left, right) =>
@@ -4474,35 +5240,78 @@ export function buildPortalApiRouter() {
   const attendanceAction = (type: 'checkin' | 'checkout') =>
     safe(async (req, res) => {
       const authUser = user(req)
-      const today = new Date().toISOString().slice(0, 10)
+      const now = new Date()
+      // Hijra Bank operates in East Africa Time (Africa/Addis_Ababa, UTC+3, no DST)
+      const eatDate = now.toLocaleDateString('en-CA', { timeZone: 'Africa/Addis_Ababa' })
+      const eatTime = now.toLocaleTimeString('en-GB', { timeZone: 'Africa/Addis_Ababa', hour12: false })
       const macAddress = await resolveAttendanceMacForAction(req, authUser, req.body ?? {})
       const deviceId = String(req.body?.deviceId ?? '')
       if (macAddress) {
-        rememberAttendanceMac(authUser.employeeNo, today, macAddress)
+        rememberAttendanceMac(authUser.employeeNo, eatDate, macAddress)
         persistEmployeeMac(authUser.employeeNo, macAddress)
         if (deviceId) persistDeviceMac(deviceId, macAddress)
       }
-      const result = await callSoapMethod('FnCheckinCheckout', {
-        employeeNo: authUser.employeeNo,
-        myUserID: authUser.userID,
-        type,
-        location: macAddress ? `MAC: ${macAddress}` : '',
-      })
+      // BC User Setup User ID is often longer than Code[10] on older CuStaffPortal
+      // signatures — pass a truncated safe token so SOAP binding does not fail before
+      // the attendance ledger validate runs.
+      const soapUserId = String(authUser.userID ?? '').slice(0, 10)
+      const locationPayload = `${macAddress ? `MAC: ${macAddress}` : ''}|TIME:${eatTime}|DATE:${eatDate}`
+      let result
+      try {
+        result = await callSoapMethod('FnCheckinCheckout', {
+          employeeNo: authUser.employeeNo,
+          myUserID: soapUserId,
+          type,
+          location: locationPayload,
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (/too long for Business Central|must be less than or equal to \d+/i.test(message)) {
+          throw portalError(
+            `${message} For attendance, publish AL hotfix that copies Global Dimension codes (not Sector) onto HR Attendance Ledger, then retry Sign-In.`,
+            422,
+          )
+        }
+        throw error
+      }
       const message = String(result.returnValue ?? '').trim()
       if (!message || message.toLowerCase() === 'false') {
         throw portalError(`Business Central ${type} failed`, 502)
       }
+      const cleanComments = message.replace(/early by -(\d+) minutes/gi, 'early by $1 minutes')
+      const earlyDepartureMin =
+        type === 'checkout'
+          ? attendanceMinutesFromComment(cleanComments, /early\s+by\s+(-?\d+)\s+min/i)
+          : 0
+      const lateDepartureMin =
+        type === 'checkout'
+          ? attendanceMinutesFromComment(
+              cleanComments,
+              /(?:signed\s+out\s+)?late\s+by\s+(-?\d+)\s+min/i,
+            )
+          : 0
+      const minLate =
+        type === 'checkin'
+          ? attendanceMinutesFromComment(cleanComments, /late\s+by\s+(-?\d+)\s+min/i)
+          : 0
       res.json({
         id: `${authUser.employeeNo}-${Date.now()}`,
-        date: today,
+        date: eatDate,
+        checkOutDate: type === 'checkout' ? eatDate : '',
         staffName: authUser.displayName,
         employeeNo: authUser.employeeNo,
-        timeIn: type === 'checkin' ? new Date().toISOString() : '',
-        timeOut: type === 'checkout' ? new Date().toISOString() : '',
+        timeIn: type === 'checkin' ? eatTime : '',
+        timeOut: type === 'checkout' ? eatTime : '',
         hoursWorked: '',
+        lateArrival: minLate > 0,
+        minLate,
+        earlyDeparture: earlyDepartureMin > 0,
+        earlyDepartureMin,
+        lateDeparture: lateDepartureMin > 0,
+        lateDepartureMin,
         macAddress,
         location: macAddress,
-        comments: String(result.returnValue),
+        comments: cleanComments,
       })
     })
   router.post('/attendance/sign-in', attendanceAction('checkin'))
@@ -4512,20 +5321,50 @@ export function buildPortalApiRouter() {
     '/profile/details',
     safe(async (req, res) => {
       const authUser = user(req)
-      const [employeeMerged, kin, history, qualifications, assets] = await Promise.all([
+      const empNo = odataString(authUser.employeeNo)
+      const employmentHistoryFilter =
+        `(Employee_No eq '${empNo}' or EmployeeNo eq '${empNo}' or No eq '${empNo}')`
+      const employmentHistoryServices = [
+        'QyEmploymentHistory',
+        'QyHREmploymentHistory',
+        'HREmploymentHistory',
+        'EmploymentHistory',
+        'QyInternalEmploymentHistory',
+        'InternalEmploymentHistory',
+        'Internal_Employment_History',
+      ]
+      const [employeeMerged, kin, historyRaw, qualifications, assets, jobRespSoap] = await Promise.all([
         fetchMergedEmployeeRecord(authUser.employeeNo).catch(() => null),
         fetchOData('QyHREmployeeKin', {
           $filter: `EmployeeCode eq '${odataString(authUser.employeeNo)}'`,
         }).catch(() => [] as ODataRecord[]),
-        fetchOData('QyEmploymentHistory', {
-          $filter: `Employee_No eq '${odataString(authUser.employeeNo)}'`,
-        }).catch(() => [] as ODataRecord[]),
+        (async () => {
+          for (const service of employmentHistoryServices) {
+            const rows = (await fetchOData(service, {
+              $filter: employmentHistoryFilter,
+            }).catch(() => null)) as ODataRecord[] | null
+            if (Array.isArray(rows) && rows.length > 0) return rows
+          }
+          return [] as ODataRecord[]
+        })(),
         fetchOData('QyEmployeeQualifications', {
           $filter: `EmployeeNo eq '${odataString(authUser.employeeNo)}'`,
         }).catch(() => [] as ODataRecord[]),
         fetchOData('QyFixedAssets', {
           $filter: `ResponsibleEmployee eq '${odataString(authUser.employeeNo)}'`,
         }).catch(() => [] as ODataRecord[]),
+        callSoapMethod(
+          'GetEmployeeJobResponsibilities',
+          { employeeNo: authUser.employeeNo },
+          {
+            url:
+              config.BC_SOAP_EMPLOYEE_DATA_CODEUNIT_URL ??
+              deriveCodeunitSoapUrl(config.BC_SOAP_CODEUNIT_URL, 'CuPortalEmployeeData'),
+            namespace:
+              config.BC_SOAP_EMPLOYEE_DATA_NAMESPACE ??
+              codeunitSoapNamespace('CuPortalEmployeeData'),
+          },
+        ).catch(() => null),
       ])
       let employee = employeeMerged ?? {}
       if (!employeeMerged || Object.keys(employeeMerged).length === 0) {
@@ -4596,8 +5435,37 @@ export function buildPortalApiRouter() {
         authUser.phoneNumber,
       )
       const gender = text(employee, ['Gender', 'Sex'], authUser.gender)
+      const fullName =
+        text(employee, ['FullName', 'Full_Name', 'Name']) ||
+        [
+          text(employee, ['FirstName', 'First_Name']),
+          text(employee, ['MiddleName', 'Middle_Name']),
+          text(employee, ['LastName', 'Last_Name']),
+        ]
+          .filter(Boolean)
+          .join(' ') ||
+        authUser.displayName
+      const email = text(
+        employee,
+        ['EMail', 'Email', 'E_Mail', 'CompanyEMail', 'Company_E_Mail'],
+        authUser.email,
+      )
+      const placeOfDuty = text(
+        employee,
+        ['PlaceOfDuty', 'Place_of_Duty', 'PlaceofDuty'],
+        authUser.placeOfDuty,
+      )
+      const responsibleCenter = text(
+        employee,
+        ['ResponsibilityCenter', 'Responsibility_Center'],
+        authUser.responsibleCenter,
+      )
       const org = await resolveEmployeeOrgDisplayFields(employee, authUser)
       res.json({
+        fullName,
+        email,
+        placeOfDuty,
+        responsibleCenter,
         jobTitle,
         jobGrade,
         phoneNumber,
@@ -4723,13 +5591,56 @@ export function buildPortalApiRouter() {
           ]),
           address: text(row, ['Address', 'KinAddress', 'Kin_Address']),
         })),
-        employmentHistory: (Array.isArray(history) ? history : []).map((row) => ({
-          organisation: text(row, ['Company_Name', 'CompanyName', 'Employer', 'Organisation']),
-          position: text(row, ['Job_Title', 'JobTitle', 'Position']),
-          fromDate: filterBcDate(text(row, ['From', 'FromDate', 'StartDate'])),
-          toDate: filterBcDate(text(row, ['To_Date', 'ToDate', 'EndDate'])) || 'Present',
-          type: text(row, ['Type'], 'External'),
-        })),
+        employmentHistory: (() => {
+          const mapped = (Array.isArray(historyRaw) ? historyRaw : []).map((row) => {
+            const reason = text(row, [
+              'Reason_for_Change',
+              'ReasonForChange',
+              'Reason_For_Change',
+              'Type',
+              'EmploymentType',
+            ])
+            const company = text(row, [
+              'Company_Name',
+              'CompanyName',
+              'Employer',
+              'Organisation',
+              'Organization',
+            ])
+            const isInternal =
+              /promotion|demotion|transfer|employment|acting|temporary|delegation|internal/i.test(
+                `${reason} ${company}`,
+              ) || !company
+            return {
+              organisation: company || 'Hijra Bank',
+              position: text(row, ['Job_Title', 'JobTitle', 'Position', 'Job']),
+              fromDate: filterBcDate(text(row, ['From', 'FromDate', 'StartDate', 'From_Date'])),
+              toDate: filterBcDate(text(row, ['To_Date', 'ToDate', 'EndDate', 'To'])) || 'Present',
+              type: reason || (isInternal ? 'Internal' : 'External'),
+            }
+          })
+          const hasCurrent = mapped.some((row) => {
+            const to = String(row.toDate || '').trim().toLowerCase()
+            return !to || to === 'present' || to.startsWith('0001')
+          })
+          // UAT: when BC has no external history rows, still show the current role.
+          if (!hasCurrent) {
+            const organisation =
+              text(employee, ['CompanyName', 'Company_Name', 'Company', 'Employer']) || 'Hijra Bank'
+            const position =
+              jobTitle ||
+              text(employee, ['JobTitle', 'Job_Title', 'CurrentJobTitle'], authUser.jobTitle) ||
+              '—'
+            mapped.unshift({
+              organisation,
+              position,
+              fromDate: dateOfJoin,
+              toDate: 'Present',
+              type: 'Current',
+            })
+          }
+          return mapped
+        })(),
         qualifications: (Array.isArray(qualifications) ? qualifications : []).map((row) => ({
           title: text(row, ['Qualification', 'Description', 'HighestQualification']),
           institution: text(row, ['Institution', 'InstitutionName']),
@@ -4743,56 +5654,418 @@ export function buildPortalApiRouter() {
           assignedDate: text(row, ['AcquisitionDate', 'AssignedDate']),
           status: text(row, ['Status'], 'Active'),
         })),
+        jobResponsibilities: await (async () => {
+          const parsedSoap = (() => {
+            try {
+              const raw = String(jobRespSoap?.returnValue ?? '').trim()
+              if (!raw) return null
+              const parsed = JSON.parse(raw)
+              return Array.isArray(parsed) ? parsed : null
+            } catch {
+              return null
+            }
+          })()
+          if (parsedSoap && parsedSoap.length > 0) {
+            return parsedSoap.map((row: ODataRecord) => ({
+              code: text(row, ['code', 'ResponsibilityCode']),
+              jobId: text(row, ['jobId', 'JobID']),
+              description: text(row, ['description', 'ResponsibilityDescription']),
+              remarks: text(row, ['remarks', 'Remarks']),
+              startDate: filterBcDate(text(row, ['startDate', 'StartDate'])),
+              endDate: filterBcDate(text(row, ['endDate', 'EndDate'])),
+            }))
+          }
+          const jobId = text(employee, ['JobID', 'Job_ID', 'ActingJobID', 'TemporaryJobID'])
+          if (!jobId) return []
+          for (const service of ['QyEmployeeResponsibilities', 'QyHRJobResponsibilities', 'HRJobResponsibilities']) {
+            const rows = (await fetchOData(service, {
+              $filter: `JobID eq '${odataString(jobId)}' or Job_ID eq '${odataString(jobId)}' or Position eq '${odataString(jobId)}'`,
+            }).catch(() => null)) as ODataRecord[] | null
+            if (Array.isArray(rows) && rows.length > 0) {
+              return rows.map((row) => ({
+                code: text(row, ['ResponsibilityCode', 'Responsibility_Code']),
+                jobId: text(row, ['JobID', 'Job_ID'], jobId),
+                description: text(row, ['ResponsibilityDescription', 'Responsibility_Description']),
+                remarks: text(row, ['Remarks']),
+                startDate: filterBcDate(text(row, ['StartDate', 'Start_Date'])),
+                endDate: filterBcDate(text(row, ['EndDate', 'End_Date'])),
+              }))
+            }
+          }
+          return []
+        })(),
       })
     }),
   )
+
+  const employeeDataSoapEndpoint = {
+    url:
+      config.BC_SOAP_EMPLOYEE_DATA_CODEUNIT_URL ??
+      deriveCodeunitSoapUrl(config.BC_SOAP_CODEUNIT_URL, 'CuPortalEmployeeData'),
+    namespace:
+      config.BC_SOAP_EMPLOYEE_DATA_NAMESPACE ??
+      codeunitSoapNamespace('CuPortalEmployeeData'),
+  }
+
+  async function fetchTrainingHistoryRowsForEmployee(employeeNo: string): Promise<ODataRecord[]> {
+    try {
+      const soapResult = await callSoapMethod(
+        'GetEmployeeTrainingHistory',
+        { employeeNo },
+        employeeDataSoapEndpoint,
+      )
+      const raw = String(soapResult.returnValue ?? '').trim()
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed)) return parsed as ODataRecord[]
+      }
+    } catch {
+      // Fall back to OData query when SOAP method is not yet published.
+    }
+    const odataRows = (await fetchOData('QyEmployeeTrainingHistory', {
+      $filter: `EmployeeNo eq '${odataString(employeeNo)}'`,
+    }).catch(() => [])) as ODataRecord[] | null
+    return Array.isArray(odataRows) ? odataRows : []
+  }
+
+  async function fetchTrainingCourseTitleMap(): Promise<Map<string, string>> {
+    const map = new Map<string, string>()
+    const services = ['QyTrainingCourses', 'QyHRTrainingCourses', 'HRTrainingCourses']
+    for (const service of services) {
+      try {
+        const rows = (await fetchOData(service, {})) as ODataRecord[] | null
+        if (!Array.isArray(rows) || rows.length === 0) continue
+        for (const row of rows) {
+          const code = text(row, ['CourseCode', 'Course_Code', 'Code']).trim()
+          const title = text(row, [
+            'CourseTittle',
+            'CourseTitle',
+            'Course_Title',
+            'CourseName',
+            'Course_Name',
+            'Description',
+          ]).trim()
+          if (code && title) map.set(code.toLowerCase(), title)
+        }
+        if (map.size > 0) return map
+      } catch (err) {
+        console.warn(`[trainings] Failed to load ${service}:`, err instanceof Error ? err.message : err)
+      }
+    }
+    return map
+  }
+
+  function resolveTrainingCourseName(
+    candidates: Array<string | undefined>,
+    courseTitleMap: Map<string, string>,
+  ) {
+    for (const candidate of candidates) {
+      const trimmed = String(candidate ?? '').trim()
+      if (!trimmed) continue
+      const mapped = courseTitleMap.get(trimmed.toLowerCase())
+      if (mapped) return mapped
+    }
+    for (const candidate of candidates) {
+      const trimmed = String(candidate ?? '').trim()
+      if (trimmed) return trimmed
+    }
+    return '—'
+  }
+
+  async function buildEmployeeTrainingsList(
+    employeeNo: string,
+    defaultDepartment = '',
+    courseTitleMap?: Map<string, string>,
+  ) {
+    const [historyRows, appRows, titleMap] = await Promise.all([
+      fetchTrainingHistoryRowsForEmployee(employeeNo),
+      fetchOData('QyTrainingApplicationHeader', {
+        $filter: `EmployeeNo eq '${odataString(employeeNo)}'`,
+      }).catch(() => [] as ODataRecord[]),
+      courseTitleMap ? Promise.resolve(courseTitleMap) : fetchTrainingCourseTitleMap(),
+    ])
+
+    const mappedHistory = historyRows.map((row) => {
+      const entryNo = text(row, ['entryNo', 'EntryNo', 'Entry_No'])
+      const trainingPlanNo = text(row, ['trainingPlanNo', 'TrainingPlanNo', 'Training_Plan_No'])
+      const courseCode = text(row, ['courseCode', 'CourseCode', 'Course_Code'])
+      const trainingTitle = text(row, ['trainingTitle', 'TrainingTitle', 'Training_Title'])
+      const courseTitle = text(row, ['courseTitle', 'CourseTitle', 'Course_Title'])
+      const startDate = filterBcDate(text(row, ['startDate', 'TrainingStartDate', 'Training_Start_Date']))
+      const endDate = filterBcDate(text(row, ['endDate', 'TrainingEndDate', 'Training_End_Date']))
+      const completionDate = filterBcDate(text(row, ['completionDate', 'CompletionDate', 'Completion_Date']))
+      const trainer = text(row, ['trainerName', 'TrainerName', 'Trainer_Name']) ||
+        text(row, ['providerName', 'ProviderName', 'Provider_Name'])
+      const provider = text(row, ['providerName', 'ProviderName', 'Provider_Name'])
+      const location = text(row, ['venue', 'Venue']) || defaultDepartment
+      const finalResult = text(row, ['finalResult', 'FinalResult', 'Final_Result']) || 'Completed'
+      const certObtained =
+        row.certificateObtained === true ||
+        row.CertificateObtained === true ||
+        String(row.certificateObtained ?? row.CertificateObtained ?? '').toLowerCase() === 'true'
+      const certNo = text(row, ['certificateNo', 'CertificateNo', 'Certificate_No'])
+      return {
+        applicationNo: trainingPlanNo || (entryNo ? `ETH-${entryNo}` : courseCode),
+        trainingPlanNo,
+        courseCode,
+        course: resolveTrainingCourseName([trainingTitle, courseTitle, courseCode], titleMap),
+        fromDate: startDate,
+        toDate: endDate || completionDate,
+        completionDate,
+        trainer: trainer || provider,
+        provider,
+        location,
+        status: 'Completed',
+        result: certNo ? `${finalResult} (Cert: ${certNo})` : certObtained ? `${finalResult} (Certified)` : finalResult,
+        certificateNo: certNo,
+        purpose: '',
+        year: (completionDate || endDate || startDate).slice(0, 4),
+        source: 'history' as const,
+      }
+    })
+
+    const mappedApps = await Promise.all(
+      (Array.isArray(appRows) ? appRows : []).map(async (row) => {
+        const applicationNo = text(row, ['ApplicationNo', 'Application_No', 'No'])
+        const courseTitle = text(row, ['CourseTitle', 'Course_Title', 'TrainingNeed'])
+        let assessment: ODataRecord | null = null
+        if (applicationNo) {
+          try {
+            const assessmentResult = await callSoapMethod(
+              'GetTrainingAssessment',
+              { applicationNo },
+              trainingSoapEndpoint,
+            )
+            assessment = JSON.parse(String(assessmentResult.returnValue ?? '{}')) as ODataRecord
+          } catch {
+            assessment = null
+          }
+        }
+        const periodStart = filterBcDate(String(assessment?.periodStart ?? ''))
+        const periodEnd = filterBcDate(String(assessment?.periodEnd ?? ''))
+        const courseCode = text(row, ['CourseCode', 'Course_Code']) || String(assessment?.trainingNeed ?? '')
+        const otherTrainingName = String(assessment?.otherTrainingName ?? '').trim()
+        return {
+          applicationNo,
+          trainingPlanNo: '',
+          courseCode,
+          course: resolveTrainingCourseName(
+            [otherTrainingName, String(assessment?.trainingNeed ?? ''), courseTitle, courseCode],
+            titleMap,
+          ),
+          fromDate: periodStart,
+          toDate: periodEnd,
+          completionDate: '',
+          trainer: String(assessment?.vendor ?? ''),
+          provider: String(assessment?.vendor ?? ''),
+          location: String(assessment?.department ?? defaultDepartment ?? ''),
+          status: text(row, ['Status', 'ApprovalStatus']),
+          result: String(assessment?.remark ?? ''),
+          certificateNo: '',
+          purpose: String(assessment?.purpose ?? text(row, ['PurposeofTraining', 'Purpose_of_Training'])),
+          year: periodStart
+            ? periodStart.slice(0, 4)
+            : text(row, ['ApplicationDate', 'Application_Date']).slice(0, 4),
+          source: 'application' as const,
+        }
+      }),
+    )
+
+    return [...mappedHistory, ...mappedApps]
+  }
 
   router.get(
     '/profile/trainings',
     safe(async (req, res) => {
       const authUser = user(req)
-      const rows = await fetchOData('QyTrainingApplicationHeader', {
-        $filter: `EmployeeNo eq '${odataString(authUser.employeeNo)}'`,
-      }).catch(() => [] as ODataRecord[])
-      const enriched = await Promise.all(
-        (Array.isArray(rows) ? rows : []).map(async (row) => {
-          const applicationNo = text(row, ['ApplicationNo', 'Application_No', 'No'])
-          const courseTitle = text(row, ['CourseTitle', 'Course_Title', 'TrainingNeed'])
-          let assessment: ODataRecord | null = null
-          if (applicationNo) {
-            try {
-              const assessmentResult = await callSoapMethod(
-                'GetTrainingAssessment',
-                { applicationNo },
-                trainingSoapEndpoint,
-              )
-              assessment = JSON.parse(String(assessmentResult.returnValue ?? '{}')) as ODataRecord
-            } catch {
-              assessment = null
-            }
-          }
-          const periodStart = String(assessment?.periodStart ?? '')
-          const periodEnd = String(assessment?.periodEnd ?? '')
-          return {
-            applicationNo,
-            course:
-              String(assessment?.otherTrainingName ?? '').trim() ||
-              String(assessment?.trainingNeed ?? '') ||
-              courseTitle,
-            fromDate: periodStart,
-            toDate: periodEnd,
-            trainer: String(assessment?.vendor ?? ''),
-            location: String(assessment?.department ?? authUser.departmentName ?? ''),
-            status: text(row, ['Status', 'ApprovalStatus']),
-            result: String(assessment?.remark ?? ''),
-            purpose: String(assessment?.purpose ?? text(row, ['PurposeofTraining', 'Purpose_of_Training'])),
-            year: periodStart
-              ? periodStart.slice(0, 4)
-              : text(row, ['ApplicationDate', 'Application_Date']).slice(0, 4),
-          }
-        }),
+      const rows = await buildEmployeeTrainingsList(authUser.employeeNo, authUser.departmentName ?? '')
+      res.json({ rows })
+    }),
+  )
+
+  router.get(
+    '/profile/team-trainings',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+      const hasSupervisorRole = Boolean(
+        authUser.HOD ||
+        authUser.isSupervisor ||
+        authUser.canApprove ||
+        authUser.roles?.includes('hod') ||
+        authUser.roles?.includes('lineManager'),
       )
-      res.json({ rows: enriched })
+
+      let staffRows: ODataRecord[] = []
+      if (bankWide) {
+        staffRows = (await fetchOData('QyHREmployee', {
+          $filter: `Status ne 'InActive'`,
+          $top: 500,
+        }).catch(() => [])) as ODataRecord[]
+      } else {
+        staffRows = await fetchSupervisorTeamStaff(authUser)
+        if (!hasSupervisorRole && staffRows.length === 0) {
+          throw portalError(
+            'Only supervisors, HODs, HR, or CEO can view team training history.',
+            403,
+            'SUPERVISOR_ONLY',
+          )
+        }
+      }
+
+      const courseTitleMap = await fetchTrainingCourseTitleMap()
+      const teamRows = await mapInBatches(staffRows, 6, async (emp) => {
+        const empNo = text(emp, ['No', 'EmployeeNo', 'Employee_No'])
+        if (!empNo) return []
+        const empName =
+          text(emp, ['FullName', 'Name']) ||
+          employeeDisplayName(emp) ||
+          empNo
+        const dept = text(emp, [
+          'DepartmentName',
+          'GlobalDimension2Name',
+          'GlobalDimension2Code',
+          'DepartmentCode',
+          'DistrictName',
+          'Branch_Name',
+        ])
+        const jobTitle = text(emp, ['JobTitle', 'Job_Title'])
+        const items = await buildEmployeeTrainingsList(empNo, dept, courseTitleMap)
+        return items.map((item) => ({
+          ...item,
+          employeeNo: empNo,
+          employeeName: empName,
+          department: dept,
+          jobTitle,
+        }))
+      })
+
+      res.json({ rows: teamRows.flat() })
+    }),
+  )
+
+  router.get(
+    '/training/needs',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+      const hasSupervisorRole = Boolean(
+        authUser.HOD ||
+        authUser.isSupervisor ||
+        authUser.canApprove ||
+        authUser.roles?.includes('hod') ||
+        authUser.roles?.includes('lineManager'),
+      )
+
+      const allowedEmployees = new Set<string>([authUser.employeeNo.trim().toUpperCase()].filter(Boolean))
+      const allowedUsers = new Set<string>(
+        (await approverIdCandidates(authUser)).map((id) => id.trim().toUpperCase()),
+      )
+      const allowedDepts = new Set<string>()
+      if (!bankWide && hasSupervisorRole) {
+        const [teamStaff, hodDepts] = await Promise.all([
+          fetchSupervisorTeamStaff(authUser).catch(() => [] as ODataRecord[]),
+          fetchHodDepartmentCodes(authUser).catch(() => [] as string[]),
+        ])
+        for (const emp of Array.isArray(teamStaff) ? teamStaff : []) {
+          const empNo = text(emp, ['No', 'EmployeeNo', 'Employee_No']).trim().toUpperCase()
+          if (empNo) allowedEmployees.add(empNo)
+          const uid = text(emp, ['UserID', 'User_ID']).trim().toUpperCase()
+          if (uid) allowedUsers.add(uid)
+        }
+        for (const dept of hodDepts) {
+          if (dept.trim()) allowedDepts.add(dept.trim().toUpperCase())
+        }
+      }
+
+      let rawNeeds: ODataRecord[] = []
+      for (const service of ['QyTrainingNeeds', 'HRTrainingNeedsAnalysis', 'TrainingNeeds']) {
+        const fetched = (await fetchOData(service, { $top: 500 }).catch(() => null)) as
+          | ODataRecord[]
+          | null
+        if (Array.isArray(fetched)) {
+          rawNeeds = fetched
+          break
+        }
+      }
+
+      const byCode = new Map<string, Record<string, unknown>>()
+      for (const row of rawNeeds) {
+        const code = text(row, ['Code'])
+        if (!code) continue
+        const rowEmp = text(row, ['EmployeeNo', 'Employee_No']).trim().toUpperCase()
+        const rowUser = text(row, ['UserID', 'User_ID']).trim().toUpperCase()
+        const rowDept = text(row, ['Department', 'DepartmentName', 'Directorate']).trim().toUpperCase()
+        if (!bankWide) {
+          const matchesEmp = rowEmp && allowedEmployees.has(rowEmp)
+          const matchesUser = rowUser && allowedUsers.has(rowUser)
+          const matchesDept = hasSupervisorRole && rowDept && allowedDepts.has(rowDept)
+          if (!matchesEmp && !matchesUser && !matchesDept) continue
+        }
+        byCode.set(code.toUpperCase(), {
+          code,
+          description: text(row, ['Description', 'CourseVersionDescription']),
+          courseCode: text(row, ['CourseCode', 'Course_Code']),
+          employeeNo: text(row, ['EmployeeNo', 'Employee_No']),
+          employeeName: text(row, ['EmployeeName', 'Employee_Name']),
+          department: text(row, ['DepartmentName', 'Department', 'DirectorateName', 'Directorate']),
+          directorate: text(row, ['DirectorateName', 'Directorate']),
+          needSource: text(row, ['NeedSource', 'Need_Source']) || 'Employee',
+          proposedStartDate: text(row, ['ProposedStartDate', 'Proposed_Start_Date']),
+          proposedEndDate: text(row, ['ProposedEndDate', 'Proposed_End_Date']),
+          duration: number(row, ['Duration']),
+          durationUnits: text(row, ['DurationUnits', 'Duration_Units']) || 'Days',
+          participants: Math.round(number(row, ['NoofParticipants', 'No_of_Participants', 'NoofRequiredParticipants'])),
+          costOfTraining: number(row, ['CostOfTraining', 'Cost_Of_Training']),
+          quarterOffered: text(row, ['QuarterOffered', 'Quarter_Offered']),
+          status: text(row, ['Status']) || 'Open',
+          trainingStatus: text(row, ['TrainingStatus', 'Training_Status']),
+          applicationDate: text(row, ['ApplicationDate', 'Application_Date']),
+          closed: row.Closed === true || String(row.Closed ?? '').toLowerCase() === 'true',
+        })
+      }
+
+      // Always include the user's submitted Training Need Assessments as fallback
+      // if QyTrainingNeeds is not yet published in Business Central.
+      if (byCode.size === 0) {
+        const fallbackRows = await mappedModuleRows('training', authUser).catch(
+          () => [] as Array<Record<string, unknown>>,
+        )
+        for (const item of fallbackRows) {
+          const rec = item as Record<string, unknown>
+          const payload = (rec.payload as Record<string, unknown> | undefined) ?? {}
+          const appNo = String(rec.requestNo ?? rec.id ?? '').replace(/^training-/, '')
+          const tnaCode = `TNA-${appNo}`.slice(0, 20)
+          byCode.set(tnaCode.toUpperCase(), {
+            code: tnaCode,
+            description: String(
+              payload.otherTrainingName || payload.trainingNeed || rec.title || 'Training Need',
+            ),
+            courseCode: String(payload.trainingCourseCode ?? ''),
+            employeeNo: String(rec.employeeNo ?? payload.employeeNo ?? authUser.employeeNo),
+            employeeName: String(rec.employeeName ?? payload.employeeName ?? authUser.displayName),
+            department: String(payload.department ?? rec.departmentName ?? rec.departmentCode ?? ''),
+            directorate: '',
+            needSource: 'Employee',
+            proposedStartDate: String(payload.periodStart ?? ''),
+            proposedEndDate: String(payload.periodEnd ?? ''),
+            duration: Number(payload.durationDays ?? 0),
+            durationUnits: 'Days',
+            participants: Number(payload.participants ?? 1),
+            costOfTraining: Number(String(payload.estimatedBudget ?? '').replace(/[^0-9.]/g, '')) || 0,
+            quarterOffered: String(payload.quarter ?? ''),
+            status: String(rec.status ?? 'Open'),
+            trainingStatus: '',
+            applicationDate: String(rec.createdAt ?? '').slice(0, 10),
+            closed: false,
+          })
+        }
+      }
+
+      const rows = [...byCode.values()].sort((a, b) =>
+        String(b.applicationDate || b.code).localeCompare(String(a.applicationDate || a.code)),
+      )
+      res.json({ rows })
     }),
   )
 
@@ -4837,6 +6110,30 @@ export function buildPortalApiRouter() {
       res.setHeader('Content-Type', String(req.query.fileType ?? 'application/octet-stream'))
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`)
       res.send(Buffer.from(result.returnValue, 'base64'))
+    }),
+  )
+
+  router.get(
+    '/profile/experience-letters',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const rows = await listEmployeeWorkExperienceLetters(authUser.employeeNo)
+      res.json({ rows })
+    }),
+  )
+
+  router.get(
+    '/profile/experience-letters/:requestNo/pdf',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const requestNo = String(req.params.requestNo ?? '').trim()
+      if (!requestNo) throw portalError('Work experience letter request number is required', 422)
+      const pdf = await getEmployeeWorkExperienceLetterPdf(requestNo, authUser.employeeNo)
+      res.setHeader('Content-Type', pdf.contentType)
+      res.setHeader('Content-Disposition', `attachment; filename="${pdf.fileName}"`)
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.send(pdf.buffer)
     }),
   )
 
@@ -5107,13 +6404,45 @@ export function buildPortalApiRouter() {
     '/performance',
     safe(async (req, res) => {
       const authUser = user(req)
-      const rows = await fetchOData('PgHRAppraisalHeaderList', {
-        $filter:
-          `EmployeeNo eq '${odataString(authUser.employeeNo)}'` +
-          ` or Supervisor eq '${odataString(authUser.employeeNo)}'`,
-      }).catch(() => [] as ODataRecord[])
+      const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+      const isSupervisorOrHod = Boolean(
+        bankWide ||
+        authUser.HOD ||
+        authUser.isSupervisor ||
+        authUser.roles?.includes('hod') ||
+        authUser.roles?.includes('lineManager'),
+      )
+      const merged = new Map<string, ODataRecord>()
+      const addRows = (list: unknown) => {
+        for (const row of Array.isArray(list) ? (list as ODataRecord[]) : []) {
+          const id = text(row, ['Appraisal_No', 'AppraisalNo', 'No', 'SystemId'])
+          if (id) merged.set(id, row)
+        }
+      }
+      if (bankWide) {
+        addRows(await fetchOData('PgHRAppraisalHeaderList', { $top: 500 }).catch(() => [] as ODataRecord[]))
+      } else {
+        addRows(
+          await fetchOData('PgHRAppraisalHeaderList', {
+            $filter:
+              `EmployeeNo eq '${odataString(authUser.employeeNo)}'` +
+              ` or Supervisor eq '${odataString(authUser.employeeNo)}'`,
+          }).catch(() => [] as ODataRecord[]),
+        )
+        if (isSupervisorOrHod) {
+          const team = await fetchSupervisorTeamStaff(authUser)
+          const teamEmpNos = [...new Set(team.map((e) => text(e, ['No', 'EmployeeNo', 'Employee_No'])).filter(Boolean))]
+          for (let offset = 0; offset < teamEmpNos.length; offset += 10) {
+            const chunk = teamEmpNos.slice(offset, offset + 10)
+            const filter = chunk.map((no) => `EmployeeNo eq '${odataString(no)}'`).join(' or ')
+            addRows(
+              await fetchOData('PgHRAppraisalHeaderList', { $filter: filter }).catch(() => [] as ODataRecord[]),
+            )
+          }
+        }
+      }
       res.json({
-        rows: (Array.isArray(rows) ? rows : []).map((row) => ({
+        rows: [...merged.values()].map((row) => ({
           id: text(row, ['Appraisal_No', 'AppraisalNo', 'No', 'SystemId']),
           employeeNo: text(row, ['EmployeeNo', 'Employee_No']),
           employeeName: text(row, ['EmployeeName', 'Employee_Name', 'FullName']),
@@ -5186,9 +6515,13 @@ export function buildPortalApiRouter() {
       const authUser = user(req)
       const leaveType = String(req.query.leaveType ?? '')
       if (!leaveType) throw portalError('Leave type is required', 422)
-      const fileName = `${authUser.employeeNo.replaceAll('/', '_')}_leave.pdf`
+      const target = await resolveAuthorizedTeamMember(
+        authUser,
+        String(req.query.employeeNo ?? '').trim(),
+      )
+      const fileName = `${target.employeeNo.replaceAll('/', '_')}_leave.pdf`
       const result = await callSoapMethod('GenerateLeaveStatement', {
-        employeeNo: authUser.employeeNo,
+        employeeNo: target.employeeNo,
         leaveType,
         filenameFromApp: fileName,
       })
@@ -5233,8 +6566,18 @@ export function buildPortalApiRouter() {
     '/hod/team-requests',
     safe(async (req, res) => {
       const authUser = user(req)
-      if (!authUser.HOD) throw portalError('HOD access required', 403)
-      const rows = await fetchHodDepartmentStaff(authUser)
+      const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+      const isSupervisorOrHod = Boolean(
+        bankWide ||
+        authUser.HOD ||
+        authUser.isSupervisor ||
+        authUser.roles?.includes('hod') ||
+        authUser.roles?.includes('lineManager'),
+      )
+      if (!isSupervisorOrHod) throw portalError('Supervisor or HOD access required', 403)
+      const rows = bankWide
+        ? ((await fetchOData('QyHREmployee', { $filter: `Status eq 'Active'`, $top: 500 }).catch(() => [])) as ODataRecord[])
+        : await fetchSupervisorTeamStaff(authUser)
       res.json({
         rows: rows.map((row) => {
           const employeeNo = text(row, ['No', 'EmployeeNo'])
@@ -5247,7 +6590,7 @@ export function buildPortalApiRouter() {
             department: text(row, ['DepartmentName', 'Department_Name'], authUser.departmentName),
             employmentDate: text(row, ['EmploymentDate', 'DateOfJoin']),
             status: text(row, ['Status'], 'Active'),
-            // HOD Department Staff view surfaces each member's annual leave balance
+            // HOD / Supervisor team view surfaces each member's annual leave balance
             // (from the QyHREmployee card). null when BC does not expose it.
             leaveBalance: annualLeaveBalance,
           }
@@ -5260,8 +6603,18 @@ export function buildPortalApiRouter() {
     '/hod/department-staff',
     safe(async (req, res) => {
       const authUser = user(req)
-      if (!authUser.HOD) throw portalError('HOD access required', 403)
-      const rows = await fetchHodDepartmentStaff(authUser)
+      const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+      const isSupervisorOrHod = Boolean(
+        bankWide ||
+        authUser.HOD ||
+        authUser.isSupervisor ||
+        authUser.roles?.includes('hod') ||
+        authUser.roles?.includes('lineManager'),
+      )
+      if (!isSupervisorOrHod) throw portalError('Supervisor or HOD access required', 403)
+      const rows = bankWide
+        ? ((await fetchOData('QyHREmployee', { $filter: `Status eq 'Active'`, $top: 500 }).catch(() => [])) as ODataRecord[])
+        : await fetchSupervisorTeamStaff(authUser)
       res.json({
         rows: rows.map((row) => {
           const employeeNo = text(row, ['No', 'EmployeeNo'])
@@ -5274,7 +6627,7 @@ export function buildPortalApiRouter() {
             department: text(row, ['DepartmentName', 'Department_Name'], authUser.departmentName),
             employmentDate: text(row, ['EmploymentDate', 'DateOfJoin']),
             status: text(row, ['Status'], 'Active'),
-            // HOD Department Staff view surfaces each member's annual leave balance
+            // HOD / Supervisor team view surfaces each member's annual leave balance
             // (from the QyHREmployee card). null when BC does not expose it.
             leaveBalance: annualLeaveBalance,
           }
@@ -5287,14 +6640,21 @@ export function buildPortalApiRouter() {
     '/hod/staff-on-leave',
     safe(async (req, res) => {
       const authUser = user(req)
-      if (!authUser.HOD) throw portalError('HOD access required', 403)
-      const department = odataString(authUser.department)
-      const employees = (await fetchOData('QyHREmployee', {
-        $filter:
-          `No ne '${odataString(authUser.employeeNo)}'` +
-          ` and Status eq 'Active'` +
-          (department ? ` and GlobalDimension1Code eq '${department}'` : ''),
-      }).catch(() => [])) as ODataRecord[]
+      const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+      const isSupervisorOrHod = Boolean(
+        bankWide ||
+        authUser.HOD ||
+        authUser.isSupervisor ||
+        authUser.roles?.includes('hod') ||
+        authUser.roles?.includes('lineManager'),
+      )
+      if (!isSupervisorOrHod) throw portalError('Supervisor or HOD access required', 403)
+      const employees = bankWide
+        ? ((await fetchOData('QyHREmployee', {
+            $filter: `No ne '${odataString(authUser.employeeNo)}' and Status eq 'Active'`,
+            $top: 500,
+          }).catch(() => [])) as ODataRecord[])
+        : await fetchSupervisorTeamStaff(authUser)
 
       const rows = []
       for (const employee of Array.isArray(employees) ? employees : []) {
@@ -5322,17 +6682,17 @@ export function buildPortalApiRouter() {
     '/hod/employee/:employeeNo',
     safe(async (req, res) => {
       const authUser = user(req)
-      if (!authUser.HOD) throw portalError('HOD access required', 403)
-      const employeeNo = String(req.params.employeeNo ?? '').trim()
-      if (!employeeNo) throw portalError('Employee number is required', 422)
-      const rows = (await fetchOData('QyHREmployee', {
-        $filter:
-          `No eq '${odataString(employeeNo)}'` +
-          ` and Status eq 'Active'` +
-          ` and GlobalDimension1Code eq '${odataString(authUser.department)}'`,
-        $top: 1,
-      }).catch(() => [])) as ODataRecord[]
-      const employee = Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
+      const requested = String(req.params.employeeNo ?? '').trim()
+      if (!requested) throw portalError('Employee number is required', 422)
+      const target = await resolveAuthorizedTeamMember(authUser, requested)
+      let employee = target.record
+      if (!employee) {
+        const rows = (await fetchOData('QyHREmployee', {
+          $filter: `No eq '${odataString(target.employeeNo)}'`,
+          $top: 1,
+        }).catch(() => [])) as ODataRecord[]
+        employee = Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
+      }
       if (!employee) throw portalError('Employee details not found', 404)
       res.json({
         employeeNo: text(employee, ['No', 'EmployeeNo']),
@@ -5440,34 +6800,163 @@ export function buildPortalApiRouter() {
   )
   router.get(
     '/reports/leave-balance',
-    safe(async (_req, res) => {
-      const [employees, leaveTypes, ledgerRows] = await Promise.all([
-        fetchOData('QyHREmployee', {
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const bankWide = Boolean(authUser.CEO || authUser.roles?.includes('hr'))
+      const hasSupervisorRole = Boolean(
+        authUser.HOD ||
+        authUser.isSupervisor ||
+        authUser.roles?.includes('hod') ||
+        authUser.roles?.includes('lineManager'),
+      )
+
+      let employees: ODataRecord[] = []
+      if (bankWide) {
+        employees = (await fetchOData('QyHREmployee', {
           $filter: `Status eq 'Active'`,
-        }).catch(() => [] as ODataRecord[]),
+        }).catch(() => [])) as ODataRecord[]
+      } else {
+        const team = await fetchSupervisorTeamStaff(authUser)
+        if (!hasSupervisorRole && team.length === 0) {
+          throw portalError(
+            'Only supervisors, HODs, HR, or CEO can view team leave balances.',
+            403,
+            'SUPERVISOR_ONLY',
+          )
+        }
+        employees = team
+      }
+
+      const employeeNos = [
+        ...new Set(
+          (Array.isArray(employees) ? employees : [])
+            .map((emp) => text(emp, ['No', 'EmployeeNo']))
+            .filter(Boolean),
+        ),
+      ]
+
+      const fetchTeamLedgerRows = async (): Promise<ODataRecord[]> => {
+        if (bankWide) {
+          const rows = (await fetchOData('QyHRLeaveLedger').catch(() => [])) as ODataRecord[]
+          return Array.isArray(rows) ? rows : []
+        }
+        if (employeeNos.length === 0) return []
+        const allRows: ODataRecord[] = []
+        for (let offset = 0; offset < employeeNos.length; offset += 10) {
+          const chunk = employeeNos.slice(offset, offset + 10)
+          const filter = chunk.map((no) => `EmployeeNo eq '${odataString(no)}'`).join(' or ')
+          const rows = (await fetchOData('QyHRLeaveLedger', {
+            $filter: `(${filter})`,
+          }).catch(() => [])) as ODataRecord[]
+          if (Array.isArray(rows)) allRows.push(...rows)
+        }
+        return allRows
+      }
+
+      const fetchTeamAllocationRows = async (): Promise<ODataRecord[]> => {
+        if (bankWide) {
+          const rows = (await fetchOData('QyHrLeaveAllocationPortal').catch(() => [])) as ODataRecord[]
+          return Array.isArray(rows) ? rows : []
+        }
+        if (employeeNos.length === 0) return []
+        const allRows: ODataRecord[] = []
+        for (let offset = 0; offset < employeeNos.length; offset += 10) {
+          const chunk = employeeNos.slice(offset, offset + 10)
+          const filter = chunk.map((no) => `EmployeeNo eq '${odataString(no)}'`).join(' or ')
+          const rows = (await fetchOData('QyHrLeaveAllocationPortal', {
+            $filter: `(${filter})`,
+          }).catch(() => [])) as ODataRecord[]
+          if (Array.isArray(rows)) allRows.push(...rows)
+        }
+        return allRows
+      }
+
+      const [leaveTypes, ledgerRows, allocationRows] = await Promise.all([
         fetchOData('QyHRLeaveType').catch(() => [] as ODataRecord[]),
-        fetchOData('QyHRLeaveLedger').catch(() => [] as ODataRecord[]),
+        fetchTeamLedgerRows(),
+        fetchTeamAllocationRows(),
       ])
 
-      const leaveTypeList = (Array.isArray(leaveTypes) ? leaveTypes : [])
-        .map((row) => ({
-          code: text(row, ['Code']),
-          label: text(row, ['Description', 'Code']),
-          days: number(row, ['Days', 'NoofDays']),
-        }))
-        .filter((row) => row.code)
+      const leaveTypeRows = (Array.isArray(leaveTypes) ? leaveTypes : []).filter((row) =>
+        text(row, ['Code']),
+      )
 
-      const ledgerByEmployeeAndType = new Map<string, { additions: number; deductions: number }>()
+      const currentPeriod = new Date().getFullYear()
+      type LedgerTotals = {
+        additions: number
+        deductions: number
+        openNet: number
+        currentPeriodNet: number
+        hasOpenEntries: boolean
+        hasCurrentPeriodEntries: boolean
+      }
+      const ledgerByEmployeeAndType = new Map<string, LedgerTotals>()
       for (const row of Array.isArray(ledgerRows) ? ledgerRows : []) {
         const employeeNo = text(row, ['EmployeeNo', 'Employee_No'])
         const leaveType = text(row, ['LeaveType', 'Leave_Type'])
         if (!employeeNo || !leaveType) continue
-        const key = `${employeeNo}::${leaveType}`
-        const totals = ledgerByEmployeeAndType.get(key) ?? { additions: 0, deductions: 0 }
+        const key = `${employeeNo.toUpperCase()}::${leaveType.toUpperCase()}`
+        const totals = ledgerByEmployeeAndType.get(key) ?? {
+          additions: 0,
+          deductions: 0,
+          openNet: 0,
+          currentPeriodNet: 0,
+          hasOpenEntries: false,
+          hasCurrentPeriodEntries: false,
+        }
         const days = number(row, ['NoofDays', 'No_of_Days'])
         if (days < 0) totals.deductions += Math.abs(days)
         else totals.additions += days
+        const closed =
+          row?.Closed === true || String(row?.Closed ?? '').trim().toLowerCase() === 'true'
+        if (!closed) {
+          totals.hasOpenEntries = true
+          totals.openNet += days
+          if (number(row, ['LeavePeriod', 'Leave_Period']) === currentPeriod) {
+            totals.hasCurrentPeriodEntries = true
+            totals.currentPeriodNet += days
+          }
+        }
         ledgerByEmployeeAndType.set(key, totals)
+      }
+
+      // Also fold in HR Leave Allocation (used by HRLeaveApplication posting) when ledger rows are absent.
+      const allocByEmployeeAndType = new Map<string, { additions: number; deductions: number }>()
+      for (const row of Array.isArray(allocationRows) ? allocationRows : []) {
+        const employeeNo = text(row, ['EmployeeNo', 'No'])
+        const leaveType = text(row, ['LeaveType', 'Leave_Type'])
+        if (!employeeNo || !leaveType) continue
+        const closed =
+          row?.Closed === true || String(row?.Closed ?? '').trim().toLowerCase() === 'true'
+        if (closed) continue
+        const entryType = text(row, ['EntryType', 'Entry_Type']).toLowerCase()
+        const posted =
+          row?.Posted === true || String(row?.Posted ?? '').trim().toLowerCase() === 'true'
+        const days = number(row, ['NoOfDays', 'NoofDays', 'No_Of_days'])
+        const key = `${employeeNo.toUpperCase()}::${leaveType.toUpperCase()}`
+        const bucket = allocByEmployeeAndType.get(key) ?? { additions: 0, deductions: 0 }
+        if (entryType.includes('negative') || days < 0) {
+          if (posted) bucket.deductions += Math.abs(days)
+        } else {
+          bucket.additions += Math.abs(days)
+        }
+        allocByEmployeeAndType.set(key, bucket)
+      }
+      for (const [key, alloc] of allocByEmployeeAndType.entries()) {
+        const existing = ledgerByEmployeeAndType.get(key)
+        if (!existing) {
+          const net = alloc.additions - alloc.deductions
+          ledgerByEmployeeAndType.set(key, {
+            additions: alloc.additions,
+            deductions: alloc.deductions,
+            openNet: net,
+            currentPeriodNet: net,
+            hasOpenEntries: alloc.additions > 0 || alloc.deductions > 0,
+            hasCurrentPeriodEntries: alloc.additions > 0 || alloc.deductions > 0,
+          })
+        } else if (existing.deductions === 0 && alloc.deductions > 0) {
+          existing.deductions = alloc.deductions
+        }
       }
 
       res.json(
@@ -5476,25 +6965,81 @@ export function buildPortalApiRouter() {
           const firstName = text(employee, ['FirstName'])
           const middleName = text(employee, ['MiddleName'])
           const lastName = text(employee, ['LastName'])
-          const fullName = text(employee, ['FullName', 'Name'], [firstName, middleName, lastName].filter(Boolean).join(' '))
+          const fullName = text(
+            employee,
+            ['FullName', 'Name'],
+            [firstName, middleName, lastName].filter(Boolean).join(' '),
+          )
+          const gender = normalizeEmployeeGender(
+            text(employee, ['Gender', 'Sex']) || '',
+          )
+          const metrics = employeeLeaveMetrics(employee, null)
+          const applicableTypes = leaveTypeRows.filter((row) => leaveTypeMatchesGender(row, gender))
           return {
             employeeNo,
             name: fullName,
-            department: text(employee, ['Department', 'DepartmentName', 'GlobalDimension2Code', 'ShortcutDimension2Code']),
-            leaveTypes: leaveTypeList.map((leaveType) => {
-              const totals = ledgerByEmployeeAndType.get(`${employeeNo}::${leaveType.code}`) ?? {
+            department: text(employee, [
+              'DepartmentName',
+              'Department_Name',
+              'Department',
+              'GlobalDimension2Name',
+              'GlobalDimension2Code',
+              'ShortcutDimension2Code',
+              'DepartmentCode',
+              'DivisionName',
+              'Division',
+              'DistrictName',
+              'District',
+              'BranchName',
+              'Branch_Name',
+              'GlobalDimension1Name',
+              'GlobalDimension1Code',
+              'GlobalDimension3Name',
+              'GlobalDimension3Code',
+              'ResponsibilityCenter',
+            ]),
+            leaveTypes: applicableTypes.map((leaveTypeRow) => {
+              const code = text(leaveTypeRow, ['Code'])
+              const label = text(leaveTypeRow, ['Description', 'Code'])
+              const setupDays = number(leaveTypeRow, ['Days', 'NoofDays'])
+              const unlimitedRaw = leaveTypeRow?.UnlimitedDays ?? leaveTypeRow?.Unlimited_Days
+              const leaveTypeUnlimitedDays =
+                unlimitedRaw === true || String(unlimitedRaw ?? '').trim().toLowerCase() === 'true'
+              const maximumApplicationDays = number(
+                leaveTypeRow,
+                ['MaximumApplicationDays', 'Maximum_Application_Days', 'MaxApplicationDays', 'Max_Application_Days'],
+              )
+              const totals = ledgerByEmployeeAndType.get(
+                `${employeeNo.toUpperCase()}::${code.toUpperCase()}`,
+              ) ?? {
                 additions: 0,
                 deductions: 0,
+                openNet: 0,
+                currentPeriodNet: 0,
+                hasOpenEntries: false,
+                hasCurrentPeriodEntries: false,
               }
-              const rawBalance =
-                leaveType.code === '0001'
-                  ? totals.additions - totals.deductions
-                  : leaveType.days - (totals.deductions - totals.additions)
+              const used = Math.max(0, totals.deductions)
+              const isAnnual = leaveTypeIsAnnual(leaveTypeRow)
+              const balance = resolveBcLeaveBalance({
+                isAnnual,
+                leaveTypeDays: setupDays,
+                leaveTypeUnlimitedDays,
+                maximumApplicationDays: maximumApplicationDays > 0 ? maximumApplicationDays : null,
+                summary: null,
+                cardAnnualBalance: metrics.annualLeaveBalance,
+                earnedLeaveDays: metrics.earnedLeaveDays,
+                hasCurrentPeriodEntries: totals.hasCurrentPeriodEntries,
+                currentPeriodNet: totals.currentPeriodNet,
+                hasOpenEntries: totals.hasOpenEntries,
+                openNet: totals.openNet,
+                ledgerNetDays: totals.additions - totals.deductions,
+              })
               return {
-                code: leaveType.code,
-                label: leaveType.label,
-                balance: Math.max(0, Math.trunc(rawBalance)),
-                used: Math.max(0, Math.trunc(totals.deductions - totals.additions)),
+                code,
+                label,
+                balance: Math.round(balance * 100) / 100,
+                used: Math.round(used * 100) / 100,
               }
             }),
           }

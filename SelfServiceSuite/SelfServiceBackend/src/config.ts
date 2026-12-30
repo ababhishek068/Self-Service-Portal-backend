@@ -140,6 +140,15 @@ const envSchema = z.object({
 
   HOD_OVERRIDE_EMPNOS: csvList,
   CEO_OVERRIDE_EMPNOS: csvList,
+  /** Employee Nos allowed to open the SSP Administration area (module toggles + audit log). */
+  PORTAL_ADMIN_EMPNOS: csvList,
+  /**
+   * Folder for module settings and the module audit log. Blank uses
+   * %ProgramData%\HijraSSP\port-<PORT> on Windows (survives suite upgrades) or ./data elsewhere.
+   */
+  PORTAL_DATA_DIR: z.string().optional().default(''),
+  /** How often open portal sessions re-read module visibility (seconds). */
+  PORTAL_MODULES_REFRESH_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
   /**
    * Optional allow-list of HR employee Nos who can be assigned as maintenance technicians
    * even when Job Title does not match technician/mechanic/facilities patterns.

@@ -31,6 +31,11 @@ export function useApprovalDecision(id: string) {
       await queryClient.invalidateQueries({ queryKey: ['approvals'] })
       await queryClient.invalidateQueries({ queryKey: ['approvals', 'detail', id] })
       await queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+      await queryClient.invalidateQueries({ queryKey: ['hr'] })
+      await queryClient.invalidateQueries({ queryKey: ['reports'] })
+      await queryClient.invalidateQueries({ queryKey: ['leave'] })
+      await queryClient.invalidateQueries({ queryKey: ['leave-balance'] })
+      await queryClient.invalidateQueries({ queryKey: ['requests'] })
     },
   })
 }

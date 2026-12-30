@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   FileText,
   Info,
+  Printer,
   RefreshCw,
   Trash2,
 } from 'lucide-react'
@@ -19,6 +20,8 @@ import {
 import { useToast } from '@/components/feedback/ToastProvider'
 import { useConfirm } from '@/components/feedback/ConfirmProvider'
 import { useAuth } from '@/hooks/useAuth'
+import { usePortalModules } from '@/hooks/usePortalModules'
+import { letterTypeFeature } from '@/config/portalModules'
 import { PageWrapper } from '@/components/layout/PageWrapper'
 import { DataTable, type DataTableColumn } from '@/components/shared/DataTable'
 import { PortalFormCard } from '@/components/shared/PortalFormCard'
@@ -82,6 +85,89 @@ const EMPLOYEE_CANCELLABLE: HrServiceLetterRequest['status'][] = ['Submitted', '
 
 function canEmployeeCancel(status: HrServiceLetterRequest['status']) {
   return EMPLOYEE_CANCELLABLE.includes(status)
+}
+
+const PRINTABLE_LETTER_STATUSES: HrServiceLetterRequest['status'][] = [
+  'Approved',
+  'Ready for Collection',
+  'Completed',
+]
+
+function canPrintLetter(row: HrServiceLetterRequest) {
+  if (row.letterType === 'emergency-staff-loan') return false
+  return PRINTABLE_LETTER_STATUSES.includes(row.status)
+}
+
+function escapeHtml(value: string) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+}
+
+function printHrServiceLetter(row: HrServiceLetterRequest) {
+  const detailRows = Object.entries(row.details || {})
+    .map(
+      ([key, value]) =>
+        `<tr><td style="padding:6px 10px;border:1px solid #ddd;font-weight:600;width:38%">${escapeHtml(
+          requestDetailLabel(row.letterType, key),
+        )}</td><td style="padding:6px 10px;border:1px solid #ddd;white-space:pre-wrap">${escapeHtml(
+          value || '—',
+        )}</td></tr>`,
+    )
+    .join('')
+  const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(row.letterTypeLabel)} — ${escapeHtml(row.requestNo)}</title>
+  <style>
+    body { font-family: Georgia, "Times New Roman", serif; color: #111; margin: 32px; line-height: 1.45; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .muted { color: #555; font-size: 12px; }
+    .header { border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 20px; }
+    .meta { margin: 16px 0; font-size: 14px; }
+    table { border-collapse: collapse; width: 100%; margin-top: 12px; font-size: 13px; }
+    .footer { margin-top: 28px; font-size: 12px; color: #444; }
+    @media print { body { margin: 12mm; } }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Hijra Bank — Self Service Portal</h1>
+    <div class="muted">HR Service Letter</div>
+  </div>
+  <div class="meta">
+    <div><strong>Request No.:</strong> ${escapeHtml(row.requestNo)}</div>
+    <div><strong>Letter type:</strong> ${escapeHtml(row.letterTypeLabel)}</div>
+    <div><strong>Employee:</strong> ${escapeHtml(row.employeeName)} (${escapeHtml(row.employeeNo)})</div>
+    <div><strong>Department:</strong> ${escapeHtml(row.departmentName || '—')}</div>
+    <div><strong>Status:</strong> ${escapeHtml(row.status)}</div>
+    <div><strong>Submitted:</strong> ${escapeHtml(formatPretty(row.submittedAt))}</div>
+    ${
+      row.hrRemarks
+        ? `<div><strong>HR remarks:</strong> ${escapeHtml(row.hrRemarks)}</div>`
+        : ''
+    }
+  </div>
+  <h2 style="font-size:16px;margin:20px 0 8px">Letter request details</h2>
+  <table>
+    <tbody>${detailRows || '<tr><td style="padding:8px">No details recorded.</td></tr>'}</tbody>
+  </table>
+  <div class="footer">
+    Printed from Hijra Bank Self Service Portal. Present this with your staff ID when collecting the official letter from HR if required.
+  </div>
+  <script>window.onload = function () { window.focus(); window.print(); }</script>
+</body>
+</html>`
+  const popup = window.open('', '_blank', 'noopener,noreferrer,width=900,height=700')
+  if (!popup) {
+    throw new Error('Pop-up blocked. Allow pop-ups for this site to print the letter.')
+  }
+  popup.document.open()
+  popup.document.write(html)
+  popup.document.close()
 }
 
 // "Active" = still in HR's hands. Matches the one-active-per-type rule enforced in Business
@@ -231,6 +317,11 @@ function RequestLettersPage({
     })
   }
 
+  const { isFeatureEnabled } = usePortalModules()
+  const availableLetterTypes = HR_LETTER_TYPES.filter((option) =>
+    isFeatureEnabled(letterTypeFeature(option.value)),
+  )
+
   const rows = useMemo(() => listQuery.data ?? [], [listQuery.data])
   const selected = useMemo(
     () => rows.find((row) => row.id === selectedId) ?? null,
@@ -262,23 +353,46 @@ function RequestLettersPage({
     {
       id: 'actions',
       header: '',
-      cell: (row) =>
-        canEmployeeCancel(row.status) ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="text-red-600 hover:text-red-700"
-            disabled={cancelMutation.isPending}
-            onClick={(event) => {
-              event.stopPropagation()
-              requestCancel(row.id)
-            }}
-          >
-            <Trash2 className="mr-1.5 h-3.5 w-3.5" />
-            Cancel
-          </Button>
-        ) : null,
+      cell: (row) => (
+        <div className="flex items-center justify-end gap-2">
+          {canPrintLetter(row) ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={(event) => {
+                event.stopPropagation()
+                try {
+                  printHrServiceLetter(row)
+                } catch (error) {
+                  toast.error(
+                    error instanceof Error ? error.message : 'Unable to open the print dialog.',
+                  )
+                }
+              }}
+            >
+              <Printer className="mr-1.5 h-3.5 w-3.5" />
+              Print
+            </Button>
+          ) : null}
+          {canEmployeeCancel(row.status) ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="text-red-600 hover:text-red-700"
+              disabled={cancelMutation.isPending}
+              onClick={(event) => {
+                event.stopPropagation()
+                requestCancel(row.id)
+              }}
+            >
+              <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+              Cancel
+            </Button>
+          ) : null}
+        </div>
+      ),
     },
   ]
 
@@ -505,7 +619,7 @@ function RequestLettersPage({
               <div className="space-y-2">
                 <Label>Request type</Label>
                 <div className="grid gap-3 md:grid-cols-2">
-                  {HR_LETTER_TYPES.map((option) => {
+                  {availableLetterTypes.map((option) => {
                     const Icon = option.icon
                     const active = letterType === option.value
                     return (
@@ -645,7 +759,7 @@ function RequestLettersPage({
               ) : null}
               {selected.status === 'Ready for Collection' && selected.letterType !== 'emergency-staff-loan' ? (
                 <div className="rounded border-l-4 border-emerald-500 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
-                  Your letter is ready — please collect it from HR.
+                  Your letter is ready. You can print it from SSSP below, or collect the official copy from HR.
                 </div>
               ) : null}
 
@@ -682,18 +796,40 @@ function RequestLettersPage({
                 </div>
               </div>
 
-              {canEmployeeCancel(selected.status) ? (
-                <div className="flex justify-end border-t border-slate-100 pt-4">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    className="text-red-600 hover:text-red-700"
-                    disabled={cancelMutation.isPending}
-                    onClick={() => requestCancel(selected.id)}
-                  >
-                    <Trash2 className="mr-2 h-4 w-4" />
-                    {cancelMutation.isPending ? 'Cancelling…' : 'Cancel request'}
-                  </Button>
+              {canPrintLetter(selected) || canEmployeeCancel(selected.status) ? (
+                <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
+                  {canPrintLetter(selected) ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        try {
+                          printHrServiceLetter(selected)
+                        } catch (error) {
+                          toast.error(
+                            error instanceof Error
+                              ? error.message
+                              : 'Unable to open the print dialog.',
+                          )
+                        }
+                      }}
+                    >
+                      <Printer className="mr-2 h-4 w-4" />
+                      Print letter
+                    </Button>
+                  ) : null}
+                  {canEmployeeCancel(selected.status) ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="text-red-600 hover:text-red-700"
+                      disabled={cancelMutation.isPending}
+                      onClick={() => requestCancel(selected.id)}
+                    >
+                      <Trash2 className="mr-2 h-4 w-4" />
+                      {cancelMutation.isPending ? 'Cancelling…' : 'Cancel request'}
+                    </Button>
+                  ) : null}
                 </div>
               ) : null}
             </div>

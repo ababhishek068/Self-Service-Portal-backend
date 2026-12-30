@@ -475,9 +475,20 @@ export function soapFaultMessage(xml: string) {
   return match ? decodeXml(match[1]!.trim()) : ''
 }
 
-function soapFaultError(status: number, xml: string) {
-  const fault = soapFaultMessage(xml)
-  const friendlyFault = /not supported by related approval workflow/i.test(fault)
+export function friendlySoapFaultMessage(fault: string) {
+  return /can only be applied by\s*(male|female)/i.test(fault)
+    ? (() => {
+        const gender = (fault.match(/can only be applied by\s*(male|female)/i)?.[1] ?? '').toLowerCase()
+        const who = gender === 'female' ? 'female' : 'male'
+        return `This leave type can be applied only by ${who} employees. Your HR employee card may show the correct gender, but Business Central checked the wrong staff record when creating leave from the portal. Ask TA to publish AL hotfix 1.0.5.181 (HR Leave Application gender fix), then retry.`
+      })()
+    : /leave approval workflow is not enabled/i.test(fault)
+      ? 'Leave approval workflow is not enabled in Business Central for HR Leave Application. Ask the BC administrator to configure Approvals for leave, then try Request Approval again.'
+    : /leave draft cannot be discarded/i.test(fault)
+      ? 'This leave draft could not be discarded. Verify the application is still Open in Business Central, then try again.'
+    : /leave application cannot be sent for approval or was not found/i.test(fault)
+      ? 'This leave application could not be sent for approval. It must be an open draft with an approver configured in Business Central. Refresh and try again, or ask the BC administrator to check the leave approval workflow and your approver setup.'
+    : /not supported by related approval workflow/i.test(fault)
     ? 'The Business Central approval workflow is not configured for this document type. Ask the BC administrator to enable it before requesting or cancelling approval.'
     : /Vendor Posting Group does not exist/i.test(fault)
       ? 'The Business Central vendor used by this requisition has no Vendor Posting Group. Ask the BC administrator to complete the vendor posting setup, then add the line again.'
@@ -498,9 +509,27 @@ function soapFaultError(status: number, xml: string) {
         })()
     : /Parameter hospitalCategory.*is null/i.test(fault)
       ? 'Business Central requires a hospital category value on claim lines. Retry after selecting claim type and amount.'
+    : /Automatic Asset Tag generation is disabled/i.test(fault)
+      ? 'This fixed asset has no Asset Tag, and CuPortalFacility on UAT still blocks auto-tag. Publish AL hotfix 1.0.5.178 (StaffPortalCodeunit + PortalFacilityMgt), then retry. Temporary workaround: set Asset Tag on the Fixed Asset card in Business Central.'
+    : /Asset Capitalization Setup is missing/i.test(fault)
+      ? 'Business Central Asset Capitalization Setup is incomplete. Publish AL hotfix 1.0.5.178 (includes PortalFacilityMgt) so maintenance can use the Fixed Asset number as the tag.'
     : /Transport Requisition No/i.test(fault) && /already exists/i.test(fault)
       ? 'Business Central could not allocate a Transport Requisition number. Ask the BC administrator to repair the TR number-series configuration and remove the blank-number record.'
+    : /contains a value \(([^)]+)\) that cannot be found in the related table \(([^)]+)\)/i.test(fault)
+      ? (() => {
+          const match = fault.match(
+            /contains a value \(([^)]+)\) that cannot be found in the related table \(([^)]+)\)/i,
+          )
+          const value = match?.[1]?.trim() ?? 'selected value'
+          const table = match?.[2]?.trim() ?? 'related table'
+          return `The selected value "${value}" is no longer available in Business Central (${table}). Refresh the page and select it again from the current list.`
+        })()
       : fault
+}
+
+function soapFaultError(status: number, xml: string) {
+  const fault = soapFaultMessage(xml)
+  const friendlyFault = friendlySoapFaultMessage(fault)
   const message = friendlyFault
     ? `Business Central rejected the request: ${friendlyFault}`
     : `Business Central SOAP request failed with status ${status}`

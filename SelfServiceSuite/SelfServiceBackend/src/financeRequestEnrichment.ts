@@ -16,106 +16,11 @@ import {
   imprestSurrenderLineOutstanding,
 } from './imprestSurrenderLines.js'
 
-/** Portal-submitted imprest travel dates — BC SOAP/OData sometimes omits Expected Return Date. */
-const IMPREST_HEADER_DATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
-const imprestHeaderDatesByNo = new Map<
-  string,
-  { travelDate: string; returnDate: string; savedAt: number }
->()
-
-export function rememberImprestHeaderDates(docNo: string, travelDate: string, returnDate: string) {
-  const no = docNo.trim()
-  const start = travelDate.trim().slice(0, 10)
-  const end = (returnDate.trim() || start).slice(0, 10)
-  if (!no || !start) return
-  imprestHeaderDatesByNo.set(no, { travelDate: start, returnDate: end, savedAt: Date.now() })
-}
-
-function cachedImprestHeaderDates(docNo: string) {
-  const cached = imprestHeaderDatesByNo.get(docNo.trim())
-  if (!cached) return null
-  if (Date.now() - cached.savedAt > IMPREST_HEADER_DATE_TTL_MS) {
-    imprestHeaderDatesByNo.delete(docNo.trim())
-    return null
-  }
-  return cached
-}
-
-/** Resolve the source imprest travel start (portal cache wins over BC Date Required stamps). */
-export async function resolveImprestTravelStartDate(imprestNo: string): Promise<string> {
-  const no = imprestNo.trim()
-  if (!no) return ''
-
-  const cached = cachedImprestHeaderDates(no)
-  if (cached?.travelDate) return cached.travelDate
-
-  try {
-    const rows = (await fetchOData('QyImprestHeader', {
-      $filter: `No eq '${odataString(no)}'`,
-      $top: 1,
-    }).catch(() => [])) as ODataRecord[] | null
-    const raw = Array.isArray(rows) && rows[0] ? rows[0] : { No: no }
-    const imprest = applyImprestHeaderDateCache({ ...raw, No: no, ImprestIssueDocNo: no })
-    const start = normalizeFinanceBcDate(
-      text(imprest, [
-        'TravelStartDate',
-        'Travel_Start_Date',
-        'TravelDate',
-        'Travel_Date',
-        'DateRequired',
-        'Date_Required',
-      ]),
-    )
-    if (start) return start
-
-    const lines = await fetchImprestLinesForNo(no)
-    for (const line of lines) {
-      const lineStart = normalizeFinanceBcDate(
-        text(line, ['TravelDate', 'Travel_Date', 'StartDate', 'Start_Date', 'DateRequired', 'Date_Required']),
-      )
-      if (lineStart) return lineStart
-    }
-  } catch {
-    // unpublished OData — keep empty
-  }
-
-  return ''
-}
-
-function applyImprestHeaderDateCache(row: ODataRecord): ODataRecord {
-  // Surrender headers key cache by linked imprest No (ImprestIssueDocNo), not surrender No.
-  const no =
-    text(row, ['ImprestIssueDocNo', 'Imprest_Issue_Doc_No', 'ImprestNo']) ||
-    text(row, ['No', 'DocumentNo', 'Document_No'])
-  const cached = no ? cachedImprestHeaderDates(no) : null
-  if (!cached) return row
-  return {
-    ...row,
-    TravelStartDate: cached.travelDate,
-    Travel_Start_Date: cached.travelDate,
-    TravelDate: cached.travelDate,
-    Travel_Date: cached.travelDate,
-    ExpectedReturnDate: cached.returnDate,
-    Expected_Return_Date: cached.returnDate,
-    ReturnDate: cached.returnDate,
-    Return_Date: cached.returnDate,
-  }
-}
-
 const FINANCE_DETAIL_MODULES = new Set<PortalModuleKey>([
   'imprest',
   'imprestSurrender',
   'staffClaim',
   'pettyCash',
-  'pettyCashReplenishment',
-])
-
-const FINANCE_ORG_RESPONSIBILITY_MODULES = new Set<PortalModuleKey>([
-  'pettyCash',
-  'pettyCashReplenishment',
-  'staffClaim',
-  'imprest',
-  'imprestSurrender',
 ])
 
 function text(row: ODataRecord, keys: string[], fallback = '') {
@@ -326,64 +231,21 @@ function formatDurationDate(start: string, end: string) {
   return startText || endText
 }
 
-function isPerDiemClaimLine(line: Record<string, unknown>) {
-  const raw = String(
-    line.claimType ??
-      line.ClaimType ??
-      line.AdvanceType ??
-      line.Advance_Type ??
-      '',
-  ).toUpperCase()
-  return /PER\s*&\s*ACC|PER\s*AND\s*ACC|PER\s*DIEM|PERDIEM|ACCOMMOD/.test(raw)
-}
-
 function claimExpenditureDuration(lines: Record<string, unknown>[]) {
-  const perDiemLines = lines.filter(isPerDiemClaimLine)
-  const source = perDiemLines.length ? perDiemLines : lines
-  const dates = source
-    .flatMap((line) =>
-      [
-        text(line as ODataRecord, [
-          'expenditureDate',
-          'ExpenditureDate',
-          'Expenditure_Date',
-          'expenditureStartDate',
-          'ExpenditureStartDate',
-        ]),
-        text(line as ODataRecord, [
-          'expenditureEndDate',
-          'ExpenditureEndDate',
-          'Expenditure_End_Date',
-        ]),
-      ],
+  const dates = lines
+    .map((line) =>
+      text(line as ODataRecord, [
+        'expenditureDate',
+        'ExpenditureDate',
+        'Expenditure_Date',
+        'Date',
+      ]),
     )
     .filter(Boolean)
     .map((value) => value.slice(0, 10))
     .filter((value) => /^\d{4}-\d{2}-\d{2}$/.test(value))
     .sort()
-  if (!dates.length) {
-    // Fall back to start + No. of Days when BC only stamped the first day.
-    for (const line of source) {
-      const start = text(line as ODataRecord, [
-        'expenditureDate',
-        'ExpenditureDate',
-        'Expenditure_Date',
-        'expenditureStartDate',
-        'ExpenditureStartDate',
-      ]).slice(0, 10)
-      const days = Number(
-        (line as ODataRecord).noOfDays ??
-          (line as ODataRecord).NoOfDays ??
-          (line as ODataRecord)['No of Days'] ??
-          (line as ODataRecord).NumberOfDays ??
-          0,
-      )
-      if (/^\d{4}-\d{2}-\d{2}$/.test(start) && Number.isFinite(days) && days >= 1) {
-        return { start, end: addCalendarDays(start, Math.max(0, Math.floor(days) - 1)) }
-      }
-    }
-    return { start: '', end: '' }
-  }
+  if (!dates.length) return { start: '', end: '' }
   return { start: dates[0]!, end: dates[dates.length - 1]! }
 }
 
@@ -415,57 +277,6 @@ function resolveFinanceDocumentEmployeeNo(row: ODataRecord) {
     'ImprestHolder',
     'Imprest_Holder',
   ])
-}
-
-function resolveFinanceDocumentUserId(row: ODataRecord) {
-  return text(row, [
-    'UserID',
-    'User_ID',
-    'Cashier',
-    'ReceivedFrom',
-    'Received_From',
-    'SenderID',
-    'Sender_ID',
-  ])
-}
-
-/** Surrender / finance docs often store BC UserID only — resolve Employee No for approver HR enrichment. */
-async function resolveFinanceDocumentEmployeeNoAsync(
-  row: ODataRecord,
-  authUser: AuthUser,
-): Promise<string> {
-  const direct = resolveFinanceDocumentEmployeeNo(row)
-  if (direct) return direct
-
-  const userId = resolveFinanceDocumentUserId(row)
-  if (!userId) return ''
-
-  if (
-    authUser.userID &&
-    userId.trim().toLowerCase() === authUser.userID.trim().toLowerCase() &&
-    authUser.employeeNo
-  ) {
-    return authUser.employeeNo.trim()
-  }
-
-  const userRows = (await fetchOData('QyUserSetup', {
-    $filter: `UserID eq '${odataString(userId)}'`,
-    $top: 1,
-  }).catch(() => [])) as ODataRecord[] | null
-  if (Array.isArray(userRows) && userRows[0]) {
-    const fromSetup = text(userRows[0], ['EmployeeNo', 'Employee_No'])
-    if (fromSetup) return fromSetup
-  }
-
-  const empRows = (await fetchOData('QyHREmployee', {
-    $filter: `UserID eq '${odataString(userId)}'`,
-    $top: 1,
-  }).catch(() => [])) as ODataRecord[] | null
-  if (Array.isArray(empRows) && empRows[0]) {
-    return text(empRows[0], ['No', 'EmployeeNo', 'Employee_No'])
-  }
-
-  return ''
 }
 
 function looksLikeOrgCode(value: string) {
@@ -509,13 +320,6 @@ export type FinanceEnrichmentHints = {
   district?: string
   branchCode?: string
   branchName?: string
-  /** Department-line staff show Division; district-line staff show Branch. */
-  /** When true, org fields come from the requester HR card — do not keep BC header HQ stamps. */
-  employeeOrgResolved?: boolean
-  orgKind?: 'department' | 'district'
-  sectorCode?: string
-  sectorName?: string
-  employeeName?: string
   jobTitle?: string
   jobGrade?: string
   responsibleCenter?: string
@@ -526,12 +330,7 @@ export type FinanceEnrichmentHints = {
 
 export function isFinanceDetailModule(
   module: string,
-): module is
-  | 'imprest'
-  | 'imprestSurrender'
-  | 'staffClaim'
-  | 'pettyCash'
-  | 'pettyCashReplenishment' {
+): module is 'imprest' | 'imprestSurrender' | 'staffClaim' | 'pettyCash' {
   return FINANCE_DETAIL_MODULES.has(module as PortalModuleKey)
 }
 
@@ -539,7 +338,6 @@ export function financeSessionHints(authUser: AuthUser): FinanceEnrichmentHints 
   return {
     departmentCode: authUser.department,
     departmentName: authUser.departmentName,
-    district: authUser.district,
     branchCode: authUser.branchCode,
     branchName: authUser.branchName,
     jobTitle: authUser.jobTitle,
@@ -560,13 +358,9 @@ export function enrichFinanceHeaderRow(
 ): ODataRecord {
   if (!FINANCE_DETAIL_MODULES.has(module)) return row
 
-  if (module === 'imprest' || module === 'imprestSurrender') {
-    row = applyImprestHeaderDateCache(row)
-  }
-
   const departmentCode = preferredText(
     row,
-    ['DepartmentCode', 'Department_Code', 'Department'],
+    ['GlobalDimension1Code', 'Department', 'DepartmentCode', 'Department_Code'],
     hints.departmentCode,
   )
 
@@ -584,7 +378,14 @@ export function enrichFinanceHeaderRow(
 
   const district = preferredText(
     row,
-    ['District', 'DistrictName', 'District_Name'],
+    [
+      'District',
+      'DistrictName',
+      'District_Name',
+      'GlobalDimension2Code',
+      'GlobalDimension2Name',
+      'ShortcutDimension2Code',
+    ],
     hints.district,
   )
 
@@ -733,118 +534,43 @@ export function enrichFinanceHeaderRow(
       durationEnd = fromLines
     }
   } else if (!durationEnd && durationStart) {
-    durationEnd = durationStart
+    durationEnd = addCalendarDays(durationStart, 1)
   }
-  // UAT 27/08/2026: same-day travel/return is valid — do not force +1 day.
+  if (
+    durationStart &&
+    durationEnd &&
+    durationStart.slice(0, 10) === durationEnd.slice(0, 10)
+  ) {
+    // HB: start and return must not be the same calendar day for approvers.
+    durationEnd = addCalendarDays(durationStart, 1)
+  }
 
   const enriched: ODataRecord = { ...row }
   if (dateRequired) {
     enriched.DateRequired = dateRequired
     enriched.PaymentReleaseDate = dateRequired
   }
-  const inferredDistrict =
-    hints.orgKind === 'district' ||
-    Boolean(district) ||
-    /district/i.test(division) ||
-    /district/i.test(hints.district || '') ||
-    /district/i.test(hints.division || '')
-  const orgKind: 'department' | 'district' =
-    hints.orgKind === 'department' && hints.employeeOrgResolved && !inferredDistrict
-      ? 'department'
-      : inferredDistrict
-        ? 'district'
-        : hints.orgKind === 'district'
-          ? 'district'
-          : 'department'
-  const fromEmployee = Boolean(hints.employeeOrgResolved)
-  enriched.FinanceOrgKind = orgKind
-  if (orgKind === 'department') {
-    if (departmentName) enriched.DepartmentName = departmentName
-    if (departmentCode) {
-      enriched.DepartmentCode = departmentCode
-      if (!departmentName) enriched.Department = departmentCode
-    }
-    enriched.District = ''
-    enriched.DistrictName = ''
-    enriched.BranchName = ''
-    enriched.BranchCode = ''
-    const divisionDisplay = fromEmployee ? hints.division || '' : division || hints.division || ''
-    if (divisionDisplay) {
-      if (looksLikeOrgCode(divisionDisplay)) {
-        enriched.DivisionCode = divisionDisplay
-        enriched.Division = divisionDisplay
-        enriched.DivisionName = divisionDisplay
-      } else {
-        enriched.Division = divisionDisplay
-        enriched.DivisionName = divisionDisplay
-      }
-    } else {
-      enriched.Division = ''
-      enriched.DivisionName = ''
-      enriched.DivisionCode = ''
-    }
-  } else {
-    enriched.DepartmentName = ''
-    enriched.DepartmentCode = ''
-    enriched.Department = ''
-    enriched.Division = ''
-    enriched.DivisionName = ''
-    enriched.DivisionCode = ''
-    enriched.Division_Name = ''
-    const districtDisplay =
-      (fromEmployee ? hints.district || '' : district) ||
-      (/district/i.test(division) ? division : '') ||
-      (/district/i.test(hints.division || '') ? String(hints.division) : '')
-    const branchNameDisplay = fromEmployee ? hints.branchName || '' : branchName
-    const branchCodeDisplay = fromEmployee ? hints.branchCode || '' : branchCode
-    if (districtDisplay) {
-      enriched.District = districtDisplay
-      enriched.DistrictName = districtDisplay
-    } else {
-      enriched.District = ''
-      enriched.DistrictName = ''
-    }
-    enriched.BranchName = branchNameDisplay
-    enriched.BranchCode = fromEmployee ? branchCodeDisplay : branchCodeDisplay
-    if (!branchNameDisplay) enriched.BranchName = ''
-    if (!branchCodeDisplay) enriched.BranchCode = ''
+  if (departmentCode) {
+    enriched.Department = departmentCode
+    enriched.GlobalDimension1Code = departmentCode
   }
-  if (FINANCE_ORG_RESPONSIBILITY_MODULES.has(module)) {
-    if (orgKind === 'district') {
-      const branchCenter =
-        enriched.BranchName ||
-        enriched.BranchCode ||
-        hints.branchName ||
-        hints.branchCode ||
-        ''
-      if (branchCenter) {
-        enriched.ResponsibilityCenter = branchCenter
-        enriched.Responsibility_Center = branchCenter
-      } else if (responsibleCenter) {
-        enriched.ResponsibilityCenter = responsibleCenter
-        enriched.Responsibility_Center = responsibleCenter
-      }
+  if (departmentName) enriched.DepartmentName = departmentName
+  if (division) {
+    // Never substitute Department Name for Division — that made approvers see FIN/Finance
+    // swapped. Keep the division label from HR (name preferred) and stash the code separately.
+    if (looksLikeOrgCode(division)) {
+      enriched.DivisionCode = division
+      enriched.Division = division
+      enriched.DivisionName = division
     } else {
-      const deptCenter =
-        enriched.DivisionName ||
-        enriched.Division ||
-        enriched.DepartmentName ||
-        enriched.Department ||
-        hints.division ||
-        hints.departmentName ||
-        ''
-      if (deptCenter) {
-        enriched.ResponsibilityCenter = deptCenter
-        enriched.Responsibility_Center = deptCenter
-      } else if (responsibleCenter) {
-        enriched.ResponsibilityCenter = responsibleCenter
-        enriched.Responsibility_Center = responsibleCenter
-      }
+      enriched.Division = division
+      enriched.DivisionName = division
     }
-  } else if (responsibleCenter) {
-    enriched.ResponsibilityCenter = responsibleCenter
-    enriched.Responsibility_Center = responsibleCenter
   }
+  if (district) enriched.District = district
+  if (branchName) enriched.BranchName = branchName
+  if (branchCode) enriched.BranchCode = branchCode
+  if (responsibleCenter) enriched.ResponsibilityCenter = responsibleCenter
   if (placeOfDuty) {
     enriched.PlaceofDuty = placeOfDuty
     enriched.PlaceOfDuty = placeOfDuty
@@ -889,41 +615,16 @@ export function enrichFinanceHeaderRow(
       enriched.PlaceOfDuty = lineDutyAreaFallback
     }
   }
-  if (durationStart && module !== 'staffClaim') {
+  if (durationStart) {
     enriched.TravelDate = durationStart
     enriched.TravelStartDate = durationStart
   }
-  if (durationEnd && module !== 'staffClaim') {
+  if (durationEnd) {
     enriched.ReturnDate = durationEnd
     enriched.ExpectedReturnDate = durationEnd
   }
-  if ((durationStart || durationEnd) && module !== 'staffClaim') {
+  if (durationStart || durationEnd) {
     enriched.DurationDate = formatDurationDate(durationStart, durationEnd)
-  }
-  // Stamp Sector from the employee card — never fall back to a raw Global Dim1 code
-  // like FIN on Staff Claim / Petty Cash detail (UAT: Sector showed FIN instead of name).
-  const sectorName =
-    (hints.sectorName || '').trim() ||
-    text(row, ['SectorName', 'Sector_Name']) ||
-    ''
-  const sectorCode = (hints.sectorCode || '').trim() || text(row, ['Sector', 'SectorCode', 'Sector_Code'])
-  if (sectorName) {
-    enriched.SectorName = sectorName
-    enriched.Sector_Name = sectorName
-    enriched.Sector = sectorName
-  } else if (sectorCode && sectorCode.length > 4) {
-    enriched.SectorName = sectorCode
-    enriched.Sector = sectorCode
-  } else if (sectorCode) {
-    enriched.Sector = sectorCode
-  }
-  const employeeName =
-    (hints.employeeName || '').trim() ||
-    text(row, ['EmployeeName', 'Employee_Name', 'Payee', 'FullName'])
-  if (employeeName) {
-    enriched.EmployeeName = employeeName
-    enriched.Employee_Name = employeeName
-    if (!text(row, ['Payee'])) enriched.Payee = employeeName
   }
   // Promote line daily rate to header so approvers see job-grade rate (Excel R7).
   if (module === 'imprest' || module === 'imprestSurrender') {
@@ -944,16 +645,12 @@ export function enrichFinanceHeaderRow(
       enriched.DailyRateAmount = maxDailyRate
     }
   }
-  if (module === 'staffClaim' && lines.length > 0) {
+  if (module === 'staffClaim' && lines.length > 0 && !enriched.DurationDate) {
     const claimDuration = claimExpenditureDuration(lines)
-    const claimStart = claimDuration.start
-    const claimEnd = claimDuration.end || claimDuration.start
-    if (claimStart || claimEnd) {
-      enriched.TravelDate = claimStart
-      enriched.ReturnDate = claimEnd
-      enriched.ExpenditureStartDate = claimStart
-      enriched.ExpenditureEndDate = claimEnd
-      enriched.DurationDate = formatDurationDate(claimStart, claimEnd)
+    if (claimDuration.start || claimDuration.end) {
+      enriched.TravelDate = claimDuration.start
+      enriched.ReturnDate = claimDuration.end
+      enriched.DurationDate = formatDurationDate(claimDuration.start, claimDuration.end)
     }
   }
   const actualReturnDate = normalizeFinanceBcDate(
@@ -991,17 +688,10 @@ export async function enrichFinanceHeaderFromEmployee(
 ): Promise<ODataRecord> {
   if (!FINANCE_DETAIL_MODULES.has(module)) return row
 
-  const documentEmployeeNo = await resolveFinanceDocumentEmployeeNoAsync(row, authUser)
-  const documentUserId = resolveFinanceDocumentUserId(row)
+  const documentEmployeeNo = resolveFinanceDocumentEmployeeNo(row)
   const sessionHints = financeSessionHints(authUser)
-  const ownsByEmployee =
-    Boolean(documentEmployeeNo) &&
+  const currentUserOwnsRequest =
     documentEmployeeNo.trim().toLowerCase() === authUser.employeeNo.trim().toLowerCase()
-  const ownsByUser =
-    Boolean(documentUserId) &&
-    Boolean(authUser.userID) &&
-    documentUserId.trim().toLowerCase() === authUser.userID.trim().toLowerCase()
-  const currentUserOwnsRequest = ownsByEmployee || ownsByUser
   // Approvers must see the requester's HR profile — never substitute the approver's
   // employee card when the finance header omits Employee No.
   const employeeNo =
@@ -1009,33 +699,34 @@ export async function enrichFinanceHeaderFromEmployee(
   let hints: FinanceEnrichmentHints = currentUserOwnsRequest ? sessionHints : {}
 
   if (employeeNo) {
-    // Stamp Employee No so approval detail fields and downstream mappers can read it.
-    if (!resolveFinanceDocumentEmployeeNo(row)) {
-      row = { ...row, EmployeeNo: employeeNo, Employee_No: employeeNo }
-    }
     const emp = await fetchMergedEmployeeRecord(employeeNo)
     if (emp) {
       const mapped = mapEmployee(emp)
-      const org = await resolveEmployeeOrgDisplayFields(
-        emp,
-        currentUserOwnsRequest ? sessionHints : undefined,
-      )
+      const org = await resolveEmployeeOrgDisplayFields(emp, sessionHints)
       const resolvedJobTitle = await resolveEmployeeJobTitle(emp, employeeNo).catch(() => '')
       const mappedJobTitle = mapped.jobTitle.trim()
       const usableMappedJobTitle =
         mappedJobTitle.includes(' ') || mappedJobTitle.length > 4 ? mappedJobTitle : ''
       hints = {
-        employeeOrgResolved: true,
-        orgKind: org.orgKind,
-        sectorCode: org.sectorCode,
-        sectorName: org.sectorName,
-        employeeName: mapped.displayName || '',
-        departmentCode: org.departmentCode || (org.orgKind === 'department' ? mapped.departmentCode : ''),
-        departmentName: org.departmentName,
-        division: org.division,
-        district: org.district,
-        branchCode: org.branchCode,
-        branchName: org.branchName,
+        departmentCode:
+          org.departmentCode ||
+          mapped.departmentCode ||
+          hints.departmentCode ||
+          (currentUserOwnsRequest ? sessionHints.departmentCode : ''),
+        departmentName:
+          org.departmentName ||
+          hints.departmentName ||
+          (currentUserOwnsRequest ? sessionHints.departmentName : ''),
+        division: org.division || hints.division,
+        district: org.district || hints.district,
+        branchCode:
+          org.branchCode ||
+          hints.branchCode ||
+          (currentUserOwnsRequest ? sessionHints.branchCode : ''),
+        branchName:
+          org.branchName ||
+          hints.branchName ||
+          (currentUserOwnsRequest ? sessionHints.branchName : ''),
         jobTitle:
           resolvedJobTitle ||
           usableMappedJobTitle ||
@@ -1223,13 +914,7 @@ export async function enrichImprestSurrenderFromSourceImprest(
 
   if (imprestNo) {
     try {
-      const rawImprest = await fetchMergedSourceImprest(imprestNo)
-      // Portal cache wins when BC stamped Travel = Expected = Date Required.
-      const imprest = applyImprestHeaderDateCache({
-        ...rawImprest,
-        No: text(rawImprest, ['No', 'DocumentNo', 'Document_No']) || imprestNo,
-        ImprestIssueDocNo: imprestNo,
-      })
+      const imprest = await fetchMergedSourceImprest(imprestNo)
       if (Object.keys(imprest).length > 0) {
         copyIfBlank(['TravelDestination', 'Destination'], [
           'TravelDestination',
@@ -1237,40 +922,21 @@ export async function enrichImprestSurrenderFromSourceImprest(
           'Destination',
           'DestinationCode',
         ], imprest)
-        // Always take the source imprest travel window — surrender headers often leave
-        // Travel/Return blank or equal to Date Required / Actual Return Date.
-        const srcTravel = normalizeFinanceBcDate(
-          text(imprest, [
-            'TravelStartDate',
-            'Travel_Start_Date',
-            'TravelDate',
-            'Travel_Date',
-            'StartDate',
-          ]),
+        copyIfBlank(
+          ['TravelDate', 'TravelStartDate'],
+          ['TravelStartDate', 'Travel_Start_Date', 'TravelDate', 'Travel_Date', 'StartDate'],
+          imprest,
         )
-        const srcReturn = normalizeFinanceBcDate(
-          text(imprest, [
-            'ExpectedReturnDate',
-            'Expected_Return_Date',
-            'ReturnDate',
-            'Return_Date',
-            'EndDate',
-          ]),
+        copyIfBlank(
+          ['ReturnDate', 'ExpectedReturnDate'],
+          ['ExpectedReturnDate', 'Expected_Return_Date', 'ReturnDate', 'Return_Date', 'EndDate'],
+          imprest,
         )
-        if (srcTravel) {
-          merged.TravelDate = srcTravel
-          merged.TravelStartDate = srcTravel
-          merged.Travel_Start_Date = srcTravel
-          merged.Travel_Date = srcTravel
-        }
-        if (srcReturn) {
-          merged.ReturnDate = srcReturn
-          merged.ExpectedReturnDate = srcReturn
-          merged.Expected_Return_Date = srcReturn
-          merged.Return_Date = srcReturn
-        }
-        // Do NOT copy ActualReturnDate from the source imprest — that date belongs on the
-        // surrender document only (set on portal create).
+        copyIfBlank(
+          ['ActualReturnDate', 'Actual_Return_Date'],
+          ['ActualReturnDate', 'Actual_Return_Date'],
+          imprest,
+        )
         copyIfBlank(
           ['DateRequired', 'PaymentReleaseDate'],
           [
@@ -1304,17 +970,6 @@ export async function enrichImprestSurrenderFromSourceImprest(
         copyIfBlank(['PlaceofDuty', 'PlaceOfDuty'], ['PlaceofDuty', 'PlaceOfDuty', 'DutyArea'], imprest)
         copyIfBlank(['Purpose', 'ImpPurpose'], ['Purpose', 'Description', 'ImpPurpose', 'PaymentNarration'], imprest)
         copyIfBlank(['ResponsibilityCenter'], ['ResponsibilityCenter', 'Responsibility_Center'], imprest)
-        // Approvers need the imprest holder's employee no — surrender header is owned by UserID.
-        copyIfBlank(
-          ['EmployeeNo', 'Employee_No', 'StaffNo'],
-          ['EmployeeNo', 'Employee_No', 'StaffNo'],
-          imprest,
-        )
-        copyIfBlank(
-          ['EmployeeAccountNo', 'CustomerNo'],
-          ['EmployeeAccountNo', 'CustomerNo', 'AccountNo', 'Account_No', 'ImprestNo'],
-          imprest,
-        )
       }
     } catch {
       // keep the surrender row as-is when BC lookup fails
@@ -1328,8 +983,6 @@ export async function enrichImprestSurrenderFromSourceImprest(
     merged.Amount = linesTotal
   }
 
-  // Keep Actual Return Date on its own field — never use it to overwrite Expected Return
-  // or Duration (that made surrender detail show 11–12 Aug when the imprest was 11–22).
   const travelDate = normalizeFinanceBcDate(
     text(merged, ['TravelDate', 'TravelStartDate', 'Travel_Date', 'Travel_Start_Date']),
   )
@@ -1339,30 +992,20 @@ export async function enrichImprestSurrenderFromSourceImprest(
   const actualReturnDate = normalizeFinanceBcDate(
     text(merged, ['ActualReturnDate', 'Actual_Return_Date']),
   )
-  if (travelDate) {
-    merged.TravelDate = travelDate
-    merged.TravelStartDate = travelDate
-  }
-  let expectedReturn = returnDate
-  // When BC still has Travel = Expected (Date Required stamp), expand from source
-  // imprest line No. of Days — surrender lines usually omit that field.
-  if (travelDate && (!expectedReturn || expectedReturn === travelDate) && imprestNo) {
-    const imprestLines = await fetchImprestLinesForNo(imprestNo)
-    const days = imprestDurationDays(imprestLines.length ? imprestLines : lines)
-    if (days >= 1) {
-      expectedReturn = addCalendarDays(travelDate, days - 1)
+  if (travelDate || returnDate) {
+    let durationEnd = actualReturnDate || returnDate
+    if (travelDate && durationEnd && travelDate === durationEnd) {
+      durationEnd = addCalendarDays(travelDate, 1)
     }
-  }
-  if (expectedReturn) {
-    merged.ReturnDate = expectedReturn
-    merged.ExpectedReturnDate = expectedReturn
-  }
-  if (actualReturnDate) {
-    merged.ActualReturnDate = actualReturnDate
-    merged.Actual_Return_Date = actualReturnDate
-  }
-  if (travelDate || expectedReturn) {
-    merged.DurationDate = formatDurationDate(travelDate, expectedReturn || travelDate)
+    if (travelDate) {
+      merged.TravelDate = travelDate
+      merged.TravelStartDate = travelDate
+    }
+    if (durationEnd) {
+      merged.ReturnDate = durationEnd
+      merged.ExpectedReturnDate = durationEnd
+    }
+    merged.DurationDate = formatDurationDate(travelDate, durationEnd)
   }
 
   const imprestAmount = number(merged, IMPREST_AMOUNT_KEYS)
@@ -1396,11 +1039,7 @@ export async function enrichImprestSurrenderFromSourceImprest(
 
 /** Full imprest lookup for the surrender create preview (header + lines + employee hints). */
 export async function buildImprestSurrenderPreview(imprestNo: string, authUser: AuthUser) {
-  const source = applyImprestHeaderDateCache({
-    ...(await fetchMergedSourceImprest(imprestNo)),
-    No: imprestNo,
-    ImprestIssueDocNo: imprestNo,
-  })
+  const source = await fetchMergedSourceImprest(imprestNo)
   const lines = await fetchImprestLinesForNo(imprestNo)
   const seed: ODataRecord = {
     ImprestIssueDocNo: imprestNo,

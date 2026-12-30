@@ -1,11 +1,15 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { listTeamTrainings, type TeamTrainingRecord } from '@/api/endpoints/profile'
 import { createModuleRequest } from '@/api/endpoints/requestEndpoint'
-import { listTrainingRequests } from '@/api/endpoints/training'
+import { listTrainingNeeds, listTrainingRequests, type TrainingNeedRecord } from '@/api/endpoints/training'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { DataTable, type DataTableColumn } from '@/components/shared/DataTable'
 import { RequestFormPage } from '@/components/shared/RequestFormPage'
 import { StatusBadge } from '@/components/shared/StatusBadge'
-import type { DataTableColumn } from '@/components/shared/DataTable'
 import { trainingRequestSchema } from '@/schemas/requestSchemas'
 import { useLookupOptions } from '@/hooks/useLookupOptions'
 import { useAuth } from '@/hooks/useAuth'
+import { usePermissions } from '@/hooks/usePermissions'
 import type { PortalRequest } from '@/types/erp.types'
 import { formatDate } from '@/utils/formatters'
 import { addDays, parseISO, isValid, format } from 'date-fns'
@@ -72,10 +76,77 @@ const trainingColumns: DataTableColumn<PortalRequest>[] = [
  * The ERP training document keeps the course + purpose (Text[100]); the remaining assessment
  * fields are persisted in Business Central through the CuPortalTraining companion store.
  */
+const baseTeamTrainingColumns: DataTableColumn<TeamTrainingRecord>[] = [
+  { id: 'employeeNo', header: 'Staff No.', cell: (row) => row.employeeNo || '—' },
+  { id: 'employeeName', header: 'Employee', cell: (row) => row.employeeName || '—' },
+  { id: 'department', header: 'Department', cell: (row) => row.department || '—' },
+  { id: 'plan', header: 'Plan / Ref', cell: (row) => row.trainingPlanNo || row.applicationNo || '—' },
+  { id: 'course', header: 'Training / Course', cell: (row) => row.course || '—' },
+  { id: 'completed', header: 'Completed / Period', cell: (row) => (row.toDate ? formatDate(row.toDate) : row.fromDate ? formatDate(row.fromDate) : '—') },
+  { id: 'status', header: 'Status', cell: (row) => row.status || '—' },
+]
+
+const trainingNeedsColumns: DataTableColumn<TrainingNeedRecord>[] = [
+  { id: 'code', header: 'TNA Code', cell: (row) => row.code },
+  { id: 'description', header: 'Training Need', cell: (row) => row.description || row.courseCode || '—' },
+  { id: 'employee', header: 'Employee', cell: (row) => row.employeeName || row.employeeNo || '—' },
+  { id: 'department', header: 'Department', cell: (row) => row.department || row.directorate || '—' },
+  {
+    id: 'period',
+    header: 'Proposed Period',
+    cell: (row) => {
+      if (row.proposedStartDate && row.proposedEndDate) {
+        return `${formatDate(row.proposedStartDate)} – ${formatDate(row.proposedEndDate)}`
+      }
+      if (row.proposedStartDate) return formatDate(row.proposedStartDate)
+      return row.duration > 0 ? `${row.duration} ${row.durationUnits}` : '—'
+    },
+  },
+  {
+    id: 'cost',
+    header: 'Est. Cost',
+    cell: (row) => (row.costOfTraining > 0 ? row.costOfTraining.toLocaleString() : '—'),
+  },
+  { id: 'source', header: 'Source', cell: (row) => row.needSource || 'Employee' },
+  { id: 'status', header: 'Status', cell: (row) => <StatusBadge status={row.status || 'Open'} /> },
+]
+
 export function TrainingRequest() {
   const courses = useLookupOptions('training-courses')
+  const courseNameByCode = new Map(
+    courses.options.map((opt) => [opt.value.trim().toLowerCase(), opt.label]),
+  )
+  const teamTrainingColumns: DataTableColumn<TeamTrainingRecord>[] = baseTeamTrainingColumns.map((col) =>
+    col.id === 'course'
+      ? {
+          ...col,
+          cell: (row) => {
+            const rawCourse = (row.course || '').trim()
+            const rawCode = (row.courseCode || '').trim()
+            return (
+              courseNameByCode.get(rawCourse.toLowerCase()) ||
+              courseNameByCode.get(rawCode.toLowerCase()) ||
+              rawCourse ||
+              '—'
+            )
+          },
+        }
+      : col,
+  )
   const departments = useLookupOptions('departments')
   const { employee } = useAuth()
+  const { isHOD, isCEO, canApprove } = usePermissions()
+  const isSupervisor = canApprove || isHOD || isCEO
+  const queryClient = useQueryClient()
+  const trainingNeedsQuery = useQuery({
+    queryKey: ['hr', 'training-needs'],
+    queryFn: listTrainingNeeds,
+  })
+  const teamTrainingsQuery = useQuery({
+    queryKey: ['profile', 'team-trainings'],
+    queryFn: listTeamTrainings,
+    enabled: isSupervisor,
+  })
   const employeeDepartment =
     employee?.departmentName || employee?.departmentCode || ''
   const module = { module: 'training', entity: 'selfServiceTrainingRequests' } as const
@@ -126,20 +197,21 @@ export function TrainingRequest() {
   }, [])
 
   return (
-    <RequestFormPage
-      title="Training Need Assessment"
-      description="Complete the training need assessment. It is sent to your immediate supervisor for approval."
+    <div className="space-y-6">
+      <RequestFormPage
+      title="Training Needs & Assessment"
+      description="Submit your training need here. It is recorded in ERP Training Needs Analysis (TNA) and routed to your immediate supervisor for approval."
       schema={trainingRequestSchema}
       queryKey={['hr', 'training-request']}
       listRequests={listTrainingRequests}
-      createRequest={(values) => {
+      createRequest={async (values) => {
         const selectedValue = String(values.trainingNeed ?? '').trim().toLocaleLowerCase()
         const selectedCourse = courses.options.find(
           (option) =>
             option.value.trim().toLocaleLowerCase() === selectedValue ||
             option.label.trim().toLocaleLowerCase() === selectedValue,
         )
-        return createModuleRequest(module, {
+        const created = await createModuleRequest(module, {
           ...values,
           trainingCourseCode:
             values.trainingNeed === '__OTHER__'
@@ -148,10 +220,12 @@ export function TrainingRequest() {
           trainingCourseTitle: selectedCourse?.label || '',
           title: String(
             values.trainingNeed === '__OTHER__'
-              ? values.otherTrainingName || 'Training Request'
-              : selectedCourse?.label || values.trainingNeed || 'Training Request',
+              ? values.otherTrainingName || 'Training Need'
+              : selectedCourse?.label || values.trainingNeed || 'Training Need',
           ),
         })
+        await queryClient.invalidateQueries({ queryKey: ['hr', 'training-needs'] })
+        return created
       }}
       onValuesChange={handlePeriodValuesChange}
       moduleConfig={module}
@@ -175,7 +249,7 @@ export function TrainingRequest() {
         { label: 'Remark', paths: ['payload.remark'] },
         { label: 'Immediate Supervisor', paths: ['payload.supervisorUserId'] },
       ]}
-      newButtonLabel="New Training Request"
+      newButtonLabel="New Training Need"
       defaultValues={{
         trainingNeed: '',
         department: employeeDepartment,
@@ -278,5 +352,69 @@ export function TrainingRequest() {
         { name: 'remark', label: 'Remark (optional)', type: 'textarea' },
       ]}
     />
+      <div className="px-4 pb-2 sm:px-6">
+        <Card>
+          <CardHeader>
+            <CardTitle>Collected Training Needs (ERP TNA)</CardTitle>
+            <CardDescription>
+              Training needs collected into Business Central Training Needs Analysis ({isSupervisor ? 'your team / department' : 'your submissions'}).
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {trainingNeedsQuery.isLoading ? (
+              <p className="text-sm text-slate-500">Loading collected training needs…</p>
+            ) : trainingNeedsQuery.isError ? (
+              <p className="text-sm text-red-600">
+                {trainingNeedsQuery.error instanceof Error
+                  ? trainingNeedsQuery.error.message
+                  : 'Could not load collected training needs.'}
+              </p>
+            ) : (
+              <DataTable
+                rows={trainingNeedsQuery.data ?? []}
+                columns={trainingNeedsColumns}
+                getRowId={(row) => row.code}
+                emptyTitle="No collected training needs found yet. Submit a new training need above."
+                compact
+              />
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {isSupervisor ? (
+        <div className="px-4 pb-8 sm:px-6">
+          <Card>
+            <CardHeader>
+              <CardTitle>Team Training Taken</CardTitle>
+              <CardDescription>
+                Completed training history and active training requests for staff reporting to you.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              {teamTrainingsQuery.isLoading ? (
+                <p className="text-sm text-slate-500">Loading team trainings…</p>
+              ) : teamTrainingsQuery.isError ? (
+                <p className="text-sm text-red-600">
+                  {teamTrainingsQuery.error instanceof Error
+                    ? teamTrainingsQuery.error.message
+                    : 'Could not load team trainings.'}
+                </p>
+              ) : (
+                <DataTable
+                  rows={teamTrainingsQuery.data ?? []}
+                  columns={teamTrainingColumns}
+                  getRowId={(row) =>
+                    `${row.employeeNo}-${row.applicationNo || row.courseCode}-${row.course}-${row.toDate}`
+                  }
+                  emptyTitle="No training records found for your team."
+                  compact
+                />
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      ) : null}
+    </div>
   )
 }

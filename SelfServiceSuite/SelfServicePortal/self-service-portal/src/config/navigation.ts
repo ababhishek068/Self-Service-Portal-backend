@@ -1,6 +1,6 @@
 import type { LucideIcon } from 'lucide-react'
 import type { PortalRole } from '@/config/roles'
-import { gatePassReportRoles } from '@/config/roleAccess'
+import { gatePassReportRoles, leaveBalanceReportRoles, portalAdminRoles } from '@/config/roleAccess'
 import {
   ArrowRightLeft,
   BadgeCheck,
@@ -20,6 +20,7 @@ import {
   Flag,
   Fuel,
   Gauge,
+  History,
   Home,
   KeyRound,
   Landmark,
@@ -30,6 +31,7 @@ import {
   ShoppingCart,
   Store,
   Ticket,
+  ToggleRight,
   UserRound,
   UserMinus,
   UsersRound,
@@ -63,9 +65,10 @@ export const navigationMenu: NavItem[] = [
     children: [
       { label: 'Leave Requisition', path: '/hr/leave-request', icon: Home },
       { label: 'Leave Statement', path: '/hr/leave-statement', icon: ReceiptText },
+      { label: 'Team Leave Balances', path: '/reports/leave-balance', icon: BarChart3, roles: leaveBalanceReportRoles },
       { label: 'Attendance', path: '/hr/attendance', icon: UsersRound },
       { label: 'Performance', path: '/hr/performance', icon: BarChart3 },
-      { label: 'Training Request', path: '/hr/training-request', icon: FileText },
+      { label: 'Training Needs', path: '/hr/training-request', icon: FileText },
       { label: 'Payslip', path: '/hr/payslip', icon: Wallet },
       { label: 'Salary Advance', path: '/hr/salary-advance', icon: Banknote },
       { label: 'Medical Claim', path: '/hr/medical-claim', icon: BadgeCheck },
@@ -164,6 +167,15 @@ export const navigationMenu: NavItem[] = [
     icon: CloudDownload,
     children: [
       { label: 'Document Downloads', path: '/downloads/documents', icon: FileText },
+    ],
+  },
+  {
+    label: 'Administration',
+    icon: ShieldCheck,
+    roles: portalAdminRoles,
+    children: [
+      { label: 'Module Management', path: '/admin/modules', icon: ToggleRight },
+      { label: 'Audit Log', path: '/admin/audit-log', icon: History },
     ],
   },
   { label: 'Profile', path: '/profile', icon: UserRound },

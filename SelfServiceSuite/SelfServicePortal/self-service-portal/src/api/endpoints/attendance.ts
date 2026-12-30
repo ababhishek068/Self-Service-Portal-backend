@@ -13,6 +13,15 @@ export interface AttendanceRow {
   timeIn: string
   timeOut: string
   hoursWorked: string
+  lateArrival?: boolean
+  minLate?: number
+  earlyDeparture?: boolean
+  earlyDepartureMin?: number
+  lateDeparture?: boolean
+  lateDepartureMin?: number
+  checkOutDate?: string
+  source?: string
+  isSaturdayHalfDay?: boolean
   macAddress: string
   /** @deprecated Use macAddress */
   location: string
@@ -25,9 +34,10 @@ export interface AttendanceRow {
   highlight?: boolean
 }
 
-export async function listAttendanceRecords(): Promise<AttendanceRow[]> {
+export async function listAttendanceRecords(employeeNo?: string): Promise<AttendanceRow[]> {
   requireAuthApiUrl()
-  const { rows } = await authGet<{ rows: AttendanceRow[] }>('/api/attendance')
+  const query = employeeNo ? `?employeeNo=${encodeURIComponent(employeeNo)}` : ''
+  const { rows } = await authGet<{ rows: AttendanceRow[] }>(`/api/attendance${query}`)
   return rows
 }
 

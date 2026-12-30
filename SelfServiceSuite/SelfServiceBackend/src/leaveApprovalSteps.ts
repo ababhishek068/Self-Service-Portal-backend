@@ -5,6 +5,7 @@ import {
   latestLeaveApprovalCycleEntries,
   leaveDraftNotYetSubmitted,
   resolveLeaveStatus,
+  statusFromBc,
 } from './erpMappings.js'
 
 function text(row: ODataRecord, keys: string[], fallback = '') {
@@ -27,7 +28,7 @@ export function mapApprovalSteps(value: unknown) {
     .map((row, index) => {
       const rawStatus = text(row, ['Status'], 'Pending Approval')
       const approverId = text(row, ['ApproverID', 'ApproverEmployeeNo'])
-      const senderId = text(row, ['SenderID', 'UserID'])
+      const explicitApproverName = text(row, ['ApproverName'])
       const status =
         rawStatus === 'Open'
           ? 'Pending Approval'
@@ -36,16 +37,15 @@ export function mapApprovalSteps(value: unknown) {
             : rawStatus
       return {
         id: text(row, ['EntryNo', 'Entry_No'], `approval-${index}`),
-        actorEmployeeNo: approverId || senderId,
-        actorName: text(row, ['ApproverName', 'SenderName', 'ApproverID', 'SenderID'], approverId || senderId),
-        // An explicit 'Role' wins (used by placeholder/fallback steps that
-        // represent an unassigned APPROVER but carry no ApproverID yet — e.g.
-        // "Awaiting approver assignment" — so they never mislabel as
-        // "Requester" just because approverId is blank).
+        actorEmployeeNo: approverId,
+        actorName:
+          explicitApproverName ||
+          approverId ||
+          'No approver assigned in Business Central',
         role: text(
           row,
           ['Role', 'ApproverJobTitle', 'JobTitle', 'Job_Title', 'Designation'],
-          approverId ? 'Approver' : 'Requester',
+          approverId ? 'Approver' : 'Awaiting BC workflow approver',
         ),
         status,
         timestamp: text(row, ['DateTimeSentforApproval', 'DueDate', 'Date']),
@@ -169,6 +169,15 @@ export function discoverApproverFromLeaveRow(row: ODataRecord) {
   return { approverId, approverName: approverName || approverId }
 }
 
+/** A pending leave must not show its direct approver as already Approved. */
+function stepsForLeaveDocument<T extends { status: string }>(row: ODataRecord, steps: T[]): T[] {
+  const documentStatus = statusFromBc(text(row, ['Status', 'DocumentStatus']))
+  if (documentStatus !== 'Pending Approval') return steps
+  return steps.map((step) =>
+    step.status === 'Approved' ? { ...step, status: 'Pending Approval' } : step,
+  )
+}
+
 export function resolveLeaveApprovalSteps(
   row: ODataRecord,
   approvalEntries: ODataRecord[],
@@ -181,10 +190,10 @@ export function resolveLeaveApprovalSteps(
   )
   const resolvedStatus = resolveLeaveStatus(row, approvalEntries)
   const steps = mapApprovalStepsWithSequence(scopedEntries)
-  if (steps.length > 0) return steps
+  if (steps.length > 0) return stepsForLeaveDocument(row, steps)
 
   if (['Pending Approval', 'Approved', 'Rejected'].includes(resolvedStatus)) {
-    return fallbackApprovalStepsFromHeader(row, resolvedStatus)
+    return stepsForLeaveDocument(row, fallbackApprovalStepsFromHeader(row, resolvedStatus))
   }
 
   return []
@@ -196,25 +205,55 @@ export interface LeaveApproverContext {
   department?: string
 }
 
-async function resolveApproverRoleLabel(approverId: string): Promise<string> {
+async function resolveApproverEmployeeRecord(approverId: string): Promise<ODataRecord | null> {
   const trimmed = approverId.trim()
-  if (!trimmed) return 'Approver'
+  if (!trimmed) return null
 
-  const employeeFilters = [
-    `No eq '${odataString(trimmed)}'`,
-    `EmployeeNo eq '${odataString(trimmed)}'`,
-    `UserID eq '${odataString(trimmed)}'`,
-  ]
-  for (const filter of employeeFilters) {
-    const rows = (await fetchOData('QyHREmployee', { $filter: filter, $top: 1 }).catch(
-      () => [],
-    )) as ODataRecord[] | null
-    if (!Array.isArray(rows) || rows.length === 0) continue
-    const role = text(rows[0]!, ['JobTitle', 'Job_Title', 'Designation', 'Position'])
-    if (role) return role
+  // 1. Direct employee number match (HrEmployee.Query exposes `No`, not `EmployeeNo`).
+  const byNo = (await fetchOData('QyHREmployee', {
+    $filter: `No eq '${odataString(trimmed)}'`,
+    $top: 1,
+  }).catch(() => [])) as ODataRecord[] | null
+  if (Array.isArray(byNo) && byNo.length > 0) return byNo[0]!
+
+  // 2. Authoritative BC User Setup mapping: UserID -> EmployeeNo -> QyHREmployee.No.
+  const userRows = (await fetchOData('QyUserSetup', {
+    $filter: `UserID eq '${odataString(trimmed)}'`,
+    $top: 1,
+  }).catch(() => [])) as ODataRecord[] | null
+  if (Array.isArray(userRows) && userRows.length > 0) {
+    const employeeNo = text(userRows[0]!, ['EmployeeNo', 'Employee_No'])
+    if (employeeNo) {
+      const empRows = (await fetchOData('QyHREmployee', {
+        $filter: `No eq '${odataString(employeeNo)}'`,
+        $top: 1,
+      }).catch(() => [])) as ODataRecord[] | null
+      if (Array.isArray(empRows) && empRows.length > 0) return empRows[0]!
+    }
   }
 
-  return 'Approver'
+  // 3. Fallback: match HR-Employee.UserID directly when User Setup omits EmployeeNo.
+  const byUserId = (await fetchOData('QyHREmployee', {
+    $filter: `UserID eq '${odataString(trimmed)}'`,
+    $top: 1,
+  }).catch(() => [])) as ODataRecord[] | null
+  if (Array.isArray(byUserId) && byUserId.length > 0) return byUserId[0]!
+
+  return null
+}
+
+function employeeRecordDisplayName(employee: ODataRecord): string {
+  return text(
+    employee,
+    ['FullName', 'Name', 'EmployeeName'],
+    [text(employee, ['FirstName']), text(employee, ['MiddleName']), text(employee, ['LastName'])]
+      .filter(Boolean)
+      .join(' '),
+  )
+}
+
+function employeeRecordRoleLabel(employee: ODataRecord): string {
+  return text(employee, ['JobTitle', 'Job_Title', 'Designation', 'Position'])
 }
 
 export async function enrichMappedApprovalSteps(steps: ReturnType<typeof mapApprovalSteps>) {
@@ -230,194 +269,38 @@ export async function enrichMappedApprovalSteps(steps: ReturnType<typeof mapAppr
     const needsRole = step.role === 'Approver' || step.role === actorId
     let actorName = step.actorName
     let role = step.role
-    if (needsName) {
-      actorName = (await resolveApproverDisplayName(actorId)) || actorName
-    }
-    if (needsRole && actorId) {
-      role = (await resolveApproverRoleLabel(actorId)) || role
+    if (actorId && (needsName || needsRole)) {
+      const employee = await resolveApproverEmployeeRecord(actorId)
+      if (employee) {
+        if (needsName) actorName = employeeRecordDisplayName(employee) || actorName
+        if (needsRole) role = employeeRecordRoleLabel(employee) || role
+      }
     }
     enriched.push({ ...step, actorName, role })
   }
   return normalizeSequentialApprovalStatuses(enriched)
 }
 
-async function resolveEmployeeNoFromApproverId(approverId: string): Promise<string> {
-  const trimmed = approverId.trim()
-  if (!trimmed) return ''
-
-  const employeeFilters = [
-    `No eq '${odataString(trimmed)}'`,
-    `EmployeeNo eq '${odataString(trimmed)}'`,
-    `UserID eq '${odataString(trimmed)}'`,
-  ]
-  for (const filter of employeeFilters) {
-    const rows = (await fetchOData('QyHREmployee', { $filter: filter, $top: 1 }).catch(
-      () => [],
-    )) as ODataRecord[] | null
-    if (Array.isArray(rows) && rows.length > 0) {
-      return text(rows[0]!, ['No', 'EmployeeNo', 'Employee_No'])
-    }
-  }
-
-  const userRows = (await fetchOData('QyUserSetup', {
-    $filter: `UserID eq '${odataString(trimmed)}'`,
-    $top: 1,
-  }).catch(() => [])) as ODataRecord[] | null
-  if (Array.isArray(userRows) && userRows.length > 0) {
-    return text(userRows[0]!, ['EmployeeNo', 'Employee_No'])
-  }
-
-  return trimmed
-}
-
-/** Walk the BC approver chain (User Setup / manager / HOD) for display before entries exist. */
+/**
+ * The leave approver is whoever Business Central's approval workflow wrote on
+ * the Approval Entry. A department HOD or User Setup chain is a different
+ * person and must not replace that workflow.
+ */
 export async function resolveLeaveApprovalRouteAsync(
   approvalEntries: ODataRecord[],
-  context: LeaveApproverContext & { leaveRow?: ODataRecord } = {},
+  _context: LeaveApproverContext & { leaveRow?: ODataRecord } = {},
 ) {
   const mapped = await enrichMappedApprovalSteps(mapApprovalSteps(approvalEntries))
-  if (
-    mapped.length > 1 ||
-    (mapped.length === 1 &&
-      mapped[0]!.actorName &&
-      mapped[0]!.actorName !== 'Awaiting approver assignment' &&
-      mapped[0]!.actorName !== mapped[0]!.actorEmployeeNo)
-  ) {
-    return mapped
-  }
-
-  const chain: ODataRecord[] = []
-  const seen = new Set<string>()
-  let employeeNo = String(context.employeeNo ?? '').trim()
-  const leaveRow = context.leaveRow ?? {}
-
-  for (let sequence = 1; sequence <= 8; sequence += 1) {
-    const hint = await resolveLeaveApproverHint(leaveRow, {
-      employeeNo,
-      userID: context.userID,
-      department: context.department,
-    })
-    const approverKey = String(hint.approverId || hint.approverName || '')
-      .trim()
-      .toLowerCase()
-    if (!approverKey || seen.has(approverKey)) break
-    seen.add(approverKey)
-    chain.push({
-      ApproverID: hint.approverId,
-      ApproverName: hint.approverName,
-      Status: 'Pending Approval',
-      SequenceNo: sequence,
-    })
-    const nextEmployeeNo = hint.approverId
-      ? await resolveEmployeeNoFromApproverId(hint.approverId)
-      : ''
-    if (!nextEmployeeNo || nextEmployeeNo === employeeNo) break
-    employeeNo = nextEmployeeNo
-  }
-
-  if (chain.length > 0) {
-    return normalizeSequentialApprovalStatuses(mapApprovalSteps(chain))
-  }
-
-  if (mapped.length > 0) return normalizeSequentialApprovalStatuses(mapped)
-
-  const hint = await resolveLeaveApproverHint(leaveRow, context)
-  if (hint.approverId || hint.approverName) {
-    return mapApprovalSteps([
-      {
-        ApproverID: hint.approverId,
-        ApproverName: hint.approverName,
-        Status: 'Pending Approval',
-        SequenceNo: 1,
-      },
-    ])
-  }
-
+  const workflowSteps = mapped.filter((step) => step.actorEmployeeNo.trim())
+  if (workflowSteps.length > 0) return normalizeSequentialApprovalStatuses(workflowSteps)
   return []
-}
-
-export async function resolveLeaveApproverHint(
-  leaveRow: ODataRecord,
-  context: LeaveApproverContext = {},
-) {
-  const fromRow = discoverApproverFromLeaveRow(leaveRow)
-  if (fromRow.approverId || fromRow.approverName) {
-    const actorName =
-      fromRow.approverName && fromRow.approverName !== fromRow.approverId
-        ? fromRow.approverName
-        : fromRow.approverId
-          ? await resolveApproverDisplayName(fromRow.approverId)
-          : fromRow.approverName
-    return {
-      approverId: fromRow.approverId,
-      approverName: actorName || fromRow.approverName || fromRow.approverId,
-    }
-  }
-
-  const employeeNo =
-    context.employeeNo || text(leaveRow, ['EmployeeNo', 'Employee_No', 'StaffNo', 'Staff_No'])
-  if (employeeNo) {
-    const userSetupRows = (await fetchOData('QyUserSetup', {
-      $filter: `EmployeeNo eq '${odataString(employeeNo)}'`,
-      $top: 1,
-    }).catch(() => [])) as ODataRecord[] | null
-    const approverUserId = text(
-      Array.isArray(userSetupRows) ? userSetupRows[0] ?? {} : {},
-      ['ApproverID', 'Approver_ID'],
-    )
-    if (approverUserId) {
-      const approverName = await resolveApproverDisplayName(approverUserId)
-      return { approverId: approverUserId, approverName: approverName || approverUserId }
-    }
-
-    const employeeRows = (await fetchOData('QyHREmployee', {
-      $filter: `No eq '${odataString(employeeNo)}'`,
-      $top: 1,
-    }).catch(() => [])) as ODataRecord[] | null
-    const employee = Array.isArray(employeeRows) ? employeeRows[0] ?? {} : {}
-    const managerNo = text(employee, [
-      'ManagerNo',
-      'Manager_No',
-      'ManagerEmployeeNo',
-      'SupervisorNo',
-      'Supervisor_No',
-    ])
-    if (managerNo) {
-      const approverName = await resolveApproverDisplayName(managerNo)
-      return { approverId: managerNo, approverName: approverName || managerNo }
-    }
-  }
-
-  const department =
-    context.department ||
-    text(leaveRow, ['GlobalDimension1Code', 'DepartmentCode', 'Department_Code', 'Department'])
-  if (department) {
-    const dimensionFilters = [
-      `Code eq '${odataString(department)}' and Dimension_Code eq 'DEPARTMENTS'`,
-      `Code eq '${odataString(department)}' and DimensionCode eq 'DEPARTMENTS'`,
-      `Code eq '${odataString(department)}' and AuxiliaryIndex1 eq 'DEPART/DIST'`,
-      `Code eq '${odataString(department)}' and Auxiliary_Index_1 eq 'DEPART/DIST'`,
-    ]
-    for (const filter of dimensionFilters) {
-      const rows = (await fetchOData('QyDimensionValues', { $filter: filter, $top: 1 }).catch(
-        () => [],
-      )) as ODataRecord[] | null
-      if (!Array.isArray(rows) || rows.length === 0) continue
-      const hodNo = text(rows[0]!, ['Staff_No', 'StaffNo', 'StaffNo_'])
-      if (!hodNo) continue
-      const approverName = await resolveApproverDisplayName(hodNo)
-      return { approverId: hodNo, approverName: approverName || hodNo }
-    }
-  }
-
-  return { approverId: '', approverName: '' }
 }
 
 export async function resolveLeaveApprovalStepsAsync(
   row: ODataRecord,
   approvalEntries: ODataRecord[],
   documentNo = '',
-  context: LeaveApproverContext = {},
+  _context: LeaveApproverContext = {},
 ) {
   if (leaveDraftNotYetSubmitted(row)) return []
 
@@ -427,33 +310,11 @@ export async function resolveLeaveApprovalStepsAsync(
 
   if (scopedEntries.length > 0) {
     const enriched = await enrichMappedApprovalSteps(mapApprovalSteps(scopedEntries))
-    const needsBetterName = enriched.every(
-      (step) =>
-        !step.actorName ||
-        step.actorName === 'Awaiting approver assignment' ||
-        (step.actorEmployeeNo && step.actorName === step.actorEmployeeNo),
-    )
-    if (!needsBetterName && enriched.length > 1) {
-      return enrichApprovalStepsWithCommentLines(enriched, documentNo, 50532)
-    }
+    return enrichApprovalStepsWithCommentLines(stepsForLeaveDocument(row, enriched), documentNo, 50532)
   }
 
-  const fallbackSteps = resolveLeaveApprovalSteps(row, scopedEntries, documentNo)
-  const entriesForRoute =
-    scopedEntries.length > 0
-      ? scopedEntries
-      : fallbackSteps.map((step, index) => ({
-          ApproverID: step.actorEmployeeNo,
-          ApproverName: step.actorName,
-          Status: step.status,
-          SequenceNo: step.sequenceNo ?? index + 1,
-        }))
-
   return enrichApprovalStepsWithCommentLines(
-    await resolveLeaveApprovalRouteAsync(entriesForRoute, {
-      ...context,
-      leaveRow: row,
-    }),
+    resolveLeaveApprovalSteps(row, [], documentNo),
     documentNo,
     50532,
   )
@@ -463,37 +324,10 @@ async function resolveApproverDisplayName(approverId: string): Promise<string> {
   const trimmed = approverId.trim()
   if (!trimmed) return ''
 
-  const employeeFilters = [
-    `No eq '${odataString(trimmed)}'`,
-    `EmployeeNo eq '${odataString(trimmed)}'`,
-    `UserID eq '${odataString(trimmed)}'`,
-  ]
-  for (const filter of employeeFilters) {
-    const rows = (await fetchOData('QyHREmployee', { $filter: filter, $top: 1 }).catch(
-      () => [],
-    )) as ODataRecord[] | null
-    if (!Array.isArray(rows) || rows.length === 0) continue
-    const employee = rows[0]!
-    const display = text(
-      employee,
-      ['FullName', 'Name', 'EmployeeName'],
-      [text(employee, ['FirstName']), text(employee, ['MiddleName']), text(employee, ['LastName'])]
-        .filter(Boolean)
-        .join(' '),
-    )
+  const employee = await resolveApproverEmployeeRecord(trimmed)
+  if (employee) {
+    const display = employeeRecordDisplayName(employee)
     if (display) return display
-  }
-
-  const userRows = (await fetchOData('QyUserSetup', {
-    $filter: `UserID eq '${odataString(trimmed)}'`,
-    $top: 1,
-  }).catch(() => [])) as ODataRecord[] | null
-  if (Array.isArray(userRows) && userRows.length > 0) {
-    const employeeNo = text(userRows[0]!, ['EmployeeNo', 'Employee_No'])
-    if (employeeNo && employeeNo !== trimmed) {
-      const resolved = await resolveApproverDisplayName(employeeNo)
-      if (resolved) return resolved
-    }
   }
 
   return trimmed

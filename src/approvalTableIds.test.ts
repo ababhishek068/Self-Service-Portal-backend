@@ -15,14 +15,20 @@ import {
   gatePassSourceFromRow,
   isMedicalClaimType,
   passengerTypeCode,
+  transportRequestTypeCode,
   approvalDocumentNoCandidates,
   portalApprovalEntryFilter,
 } from './staffModules.js'
-import { soapFaultMessage } from './bcClient.js'
+import {
+  codeunitSoapNamespace,
+  deriveCodeunitSoapUrl,
+  soapFaultMessage,
+} from './bcClient.js'
 import {
   normalizeSequentialApprovalStatuses,
   resolveLeaveApprovalSteps,
 } from './leaveApprovalSteps.js'
+import { latestLeaveApprovalCycleEntries } from './erpMappings.js'
 import {
   isHalfDaySelection,
   halfDayOptionValue,
@@ -30,13 +36,23 @@ import {
   normalizeLeaveStartDate,
   parseLeaveDatesReturn,
   computeLeaveDatesFallback,
+  leaveDatesArePlausible,
   leaveTypeIsAnnual,
+  leaveTypeMatchesGender,
   halfDayRequiresAnnualLeave,
   employeeLeaveMetrics,
   resolveAnnualLeaveBalance,
   resolveAnnualLeaveEntitlement,
 } from './staff.js'
-import { approvalModule, mapApprovalSteps, mapModuleLines } from './portalApi.js'
+import {
+  approvalModule,
+  attendanceRow,
+  enrichGatePassRowDimensions,
+  mapApprovalSteps,
+  mapModuleLines,
+  transportRequestTypeLabel,
+  userSetupIdentityCandidates,
+} from './portalApi.js'
 import {
   cachedPasswordResetTokenMatches,
   cachePasswordResetToken,
@@ -79,10 +95,11 @@ describe('approvalTableIds', () => {
   it('uses canonical ESS table IDs', () => {
     assert.equal(APPROVAL_TABLE_IDS.leave, 50532)
     assert.equal(APPROVAL_TABLE_IDS.gatePass, 50296)
-    assert.equal(APPROVAL_TABLE_IDS.transport, 61801)
+    assert.equal(APPROVAL_TABLE_IDS.transport, 50863)
     assert.equal(APPROVAL_TABLE_IDS.fuel, 50865)
     assert.equal(APPROVAL_TABLE_IDS.transferOrder, 5740)
     assert.equal(APPROVAL_TABLE_IDS.salaryAdvance, 50880)
+    assert.equal(APPROVAL_TABLE_IDS.assetTransfer, 50278)
   })
 
   it('includes legacy imprest IDs in filters', () => {
@@ -98,6 +115,7 @@ describe('approvalTableIds', () => {
     assert.equal(resolveApprovalModuleFromTableId(50865), 'fuelRequest')
     assert.equal(resolveApprovalModuleFromTableId(5740), 'transferOrder')
     assert.equal(resolveApprovalModuleFromTableId(50880), 'salaryAdvance')
+    assert.equal(resolveApprovalModuleFromTableId(50278), 'assetTransfer')
     assert.equal(resolveApprovalModuleFromTableId(52202786), 'imprest')
     assert.equal(resolveApprovalModuleFromTableId(0, 'Transport Request'), 'transport')
     assert.equal(resolveApprovalModuleFromTableId(0, 'Training Request'), 'training')
@@ -113,19 +131,35 @@ describe('passengerTypeCode', () => {
   })
 })
 
+describe('transport request type mapping', () => {
+  it('preserves City and Field Trip as distinct Business Central option values', () => {
+    assert.equal(transportRequestTypeCode('City'), 0)
+    assert.equal(transportRequestTypeCode('Field Trip'), 1)
+    assert.equal(transportRequestTypeCode('1'), 1)
+  })
+
+  it('presents Business Central option values as readable labels', () => {
+    assert.equal(transportRequestTypeLabel(0), 'City')
+    assert.equal(transportRequestTypeLabel('1'), 'Field Trip')
+    assert.equal(transportRequestTypeLabel('Field'), 'Field Trip')
+  })
+})
+
 describe('gatePassFilters', () => {
   const user = { employeeNo: 'E0083' } as Parameters<typeof gatePassListFilterParts>[1]
 
-  it('matches the three ESS Gate Pass source values', () => {
+  it('matches the four ESS Gate Pass source values', () => {
     assert.equal(gatePassSourceFromQuery('storeIssue'), 'storeIssue')
     assert.equal(gatePassSourceFromQuery('transferOrder'), 'transferOrder')
     assert.equal(gatePassSourceFromQuery('assetTransfer'), 'assetTransfer')
+    assert.equal(gatePassSourceFromQuery('maintenance'), 'maintenance')
     assert.equal(gatePassSourceFromRow({ Linkto: 'Store Issue' }), 'storeIssue')
     assert.equal(gatePassSourceFromRow({ LinkTo: 'Transfer Order' }), 'transferOrder')
     assert.equal(gatePassSourceFromRow({ Link_To: 'Asset Transfer' }), 'assetTransfer')
+    assert.equal(gatePassSourceFromRow({ Link_To: 'Maintenance' }), 'maintenance')
   })
 
-  it('scopes only Store Issue gate passes to the employee', () => {
+  it('scopes employee-owned Store Issue and Maintenance gate passes', () => {
     assert.deepEqual(gatePassListFilterParts('storeIssue', user), [
       "EmployeeNo eq 'E0083'",
       "Linkto eq 'Store Issue'",
@@ -136,6 +170,51 @@ describe('gatePassFilters', () => {
     assert.deepEqual(gatePassListFilterParts('assetTransfer', user), [
       "Linkto eq 'Asset Transfer'",
     ])
+    assert.deepEqual(gatePassListFilterParts('maintenance', user), [
+      "EmployeeNo eq 'E0083'",
+      "Linkto eq 'Maintenance'",
+    ])
+  })
+})
+
+describe('gate pass employee dimensions', () => {
+  it('uses each gate-pass owner employee card for department and sector', () => {
+    const row = enrichGatePassRowDimensions(
+      {
+        GatePassNo: 'IS000015',
+        EmployeeNo: 'E0021',
+        EmployeeName: 'Meseret Awoke Admassie',
+        Linkto: 'Asset Transfer',
+      },
+      {
+        No: 'E0021',
+        GlobalDimension1Code: 'TRR',
+        DepartmentName: 'Total Reward and Recognition',
+        GlobalDimension2Code: 'CS',
+        BranchName: 'Corporate Services',
+      },
+    )
+
+    assert.equal(row.DistrictDepartmentName, 'Total Reward and Recognition')
+    assert.equal(row.SectorName, 'Corporate Services')
+  })
+
+  it('preserves dimensions already supplied by QyGatePass', () => {
+    const row = enrichGatePassRowDimensions(
+      {
+        GatePassNo: 'IS000016',
+        EmployeeNo: 'E0083',
+        DistrictDepartmentName: 'Learning and Development',
+        SectorName: 'Human Capital',
+      },
+      {
+        DepartmentName: 'Wrong fallback',
+        BranchName: 'Wrong fallback',
+      },
+    )
+
+    assert.equal(row.DistrictDepartmentName, 'Learning and Development')
+    assert.equal(row.SectorName, 'Human Capital')
   })
 })
 
@@ -167,6 +246,22 @@ describe('soapFaultMessage', () => {
   it('extracts a readable Business Central fault without returning the envelope', () => {
     const xml = '<s:Fault><faultstring xml:lang="en-US">The value &quot;0&quot; cannot be evaluated.</faultstring></s:Fault>'
     assert.equal(soapFaultMessage(xml), 'The value "0" cannot be evaluated.')
+  })
+})
+
+describe('dedicated codeunit SOAP endpoints', () => {
+  it('replaces only the final service and preserves tenant parameters', () => {
+    assert.equal(
+      deriveCodeunitSoapUrl(
+        'http://erp-app:2447/BC240/WS/HIJRA%20BANK/Codeunit/CuStaffPortal/?tenant=uat',
+        'CuPortalAssetTransfer',
+      ),
+      'http://erp-app:2447/BC240/WS/HIJRA%20BANK/Codeunit/CuPortalAssetTransfer?tenant=uat',
+    )
+    assert.equal(
+      codeunitSoapNamespace('CuPortalAssetTransfer'),
+      'urn:microsoft-dynamics-schemas/codeunit/CuPortalAssetTransfer',
+    )
   })
 })
 
@@ -215,7 +310,7 @@ describe('employeeLeaveMetrics', () => {
       user,
     )
     assert.equal(metrics.earnedLeaveDays, 16)
-    assert.equal(metrics.leaveBalance, 16)
+    assert.equal(metrics.annualLeaveBalance, 16)
   })
 
   it('does not treat missing leave fields as zero', () => {
@@ -226,14 +321,63 @@ describe('employeeLeaveMetrics', () => {
 })
 
 describe('resolveAnnualLeaveBalance', () => {
-  it('prefers earned leave over ledger when BC exposes it', () => {
-    const metrics = { earnedLeaveDays: 16, leaveBalance: 16 }
-    assert.equal(resolveAnnualLeaveBalance(metrics, 0), 16)
+  it('prefers the employee card annual balance over the ledger when BC exposes it', () => {
+    const metrics = { annualLeaveBalance: 16, earnedLeaveDays: 16 }
+    assert.equal(resolveAnnualLeaveBalance(metrics, 0, 0), 16)
   })
 
   it('falls back to ledger when employee card fields are absent', () => {
-    const metrics = { earnedLeaveDays: null, leaveBalance: null }
-    assert.equal(resolveAnnualLeaveBalance(metrics, 12), 12)
+    const metrics = { annualLeaveBalance: null, earnedLeaveDays: null }
+    assert.equal(resolveAnnualLeaveBalance(metrics, 12, 0), 12)
+  })
+})
+
+describe('latestLeaveApprovalCycleEntries', () => {
+  it('keeps every approver in the current workflow, including steps sent at different times', () => {
+    const entries = latestLeaveApprovalCycleEntries([
+      {
+        EntryNo: 10,
+        ApproverID: 'SUPERVISOR',
+        Status: 'Open',
+        SequenceNo: 1,
+        DateTimeSentforApproval: '2026-11-26T08:00:00Z',
+      },
+      {
+        EntryNo: 11,
+        ApproverID: 'HR',
+        Status: 'Created',
+        SequenceNo: 2,
+        DateTimeSentforApproval: '2026-11-26T08:00:05Z',
+      },
+    ])
+    assert.deepEqual(
+      entries.map((entry) => entry.ApproverID),
+      ['SUPERVISOR', 'HR'],
+    )
+  })
+
+  it('drops a cancelled cycle and keeps the workflow from the new send', () => {
+    const entries = latestLeaveApprovalCycleEntries([
+      { EntryNo: 4, ApproverID: 'OLD', Status: 'Canceled', SequenceNo: 1 },
+      { EntryNo: 8, ApproverID: 'SUPERVISOR', Status: 'Open', SequenceNo: 1 },
+      { EntryNo: 9, ApproverID: 'HR', Status: 'Created', SequenceNo: 2 },
+    ])
+    assert.deepEqual(
+      entries.map((entry) => entry.ApproverID),
+      ['SUPERVISOR', 'HR'],
+    )
+  })
+})
+
+describe('resolveLeaveStatus pending direct approver', () => {
+  it('stays pending when the leave header is pending even if Approval Status says Approved', () => {
+    assert.equal(
+      resolveLeaveStatus(
+        { Status: 'Pending Approval', ApprovalStatus: 'Approved', ApplicationCode: 'LV00045' },
+        [{ EntryNo: 1, DocumentNo: 'LV00045', Status: 'Approved', SequenceNo: 1, TableID: 50532 }],
+      ),
+      'Pending Approval',
+    )
   })
 })
 
@@ -247,9 +391,13 @@ describe('resolveLeaveApprovalSteps', () => {
     assert.equal(steps[0]?.actorName, 'Awaiting approver assignment')
   })
 
-  it('maps BC approval entries to approver names', () => {
+  it('maps BC approval entries to approver names after the leave is sent for approval', () => {
     const steps = resolveLeaveApprovalSteps(
-      { ApplicationCode: 'LV00116', Status: 'Open' },
+      {
+        ApplicationCode: 'LV00116',
+        Status: 'Open',
+        ApprovalStatus: 'Pending Approval',
+      },
       [{ EntryNo: 10, ApproverID: 'HOD01', ApproverName: 'Jane Manager', Status: 'Open', SequenceNo: 1 }],
       'LV00116',
     )
@@ -300,9 +448,10 @@ describe('parseLeaveDatesReturn', () => {
 
 describe('computeLeaveDatesFallback', () => {
   it('uses the same day for half-day leave and the next working day as return', () => {
+    // Evening half-day on Friday returns Saturday (Hijra working day).
     assert.deepEqual(computeLeaveDatesFallback('2026-07-17', 0.5, '2'), {
       endDate: '2026-07-17',
-      returnDate: '2026-07-20',
+      returnDate: '2026-07-18',
     })
   })
 
@@ -311,6 +460,47 @@ describe('computeLeaveDatesFallback', () => {
       endDate: '2026-07-18',
       returnDate: '2026-07-20',
     })
+  })
+
+  it('allows Saturday as a working start/end day (Hijra)', () => {
+    // 2026-04-11 is a Saturday. Return should skip only Sunday → Monday.
+    assert.deepEqual(computeLeaveDatesFallback('2026-04-11', 1, '0'), {
+      endDate: '2026-04-11',
+      returnDate: '2026-04-13',
+    })
+  })
+})
+
+describe('leaveDatesArePlausible', () => {
+  it('accepts a 1-day leave that returns the next working day', () => {
+    assert.equal(
+      leaveDatesArePlausible('2026-04-11', 1, '2026-04-11', '2026-04-13', '0'),
+      true,
+    )
+  })
+
+  it('rejects BC calendar jumps that move return by a month for 1 applied day', () => {
+    assert.equal(
+      leaveDatesArePlausible('2026-04-11', 1, '2026-04-11', '2026-05-11', '0'),
+      false,
+    )
+  })
+})
+
+describe('leaveTypeMatchesGender', () => {
+  it('hides maternity from male employees and paternity from female employees', () => {
+    assert.equal(
+      leaveTypeMatchesGender({ Code: 'MAT', Description: 'Postnatal Leave/Maternity' }, 'Male'),
+      false,
+    )
+    assert.equal(
+      leaveTypeMatchesGender({ Code: 'PAT', Description: 'Paternity Leave' }, 'Female'),
+      false,
+    )
+    assert.equal(
+      leaveTypeMatchesGender({ Code: '0001', Description: 'Annual Leave' }, 'Male'),
+      true,
+    )
   })
 })
 
@@ -337,9 +527,10 @@ describe('staffClaim saveLine params', () => {
   it('builds claim header SOAP params with formatted date and department', async () => {
     const spec = findModuleSpec('claim')
     assert.ok(spec?.params?.saveHeader)
+    const today = formatBcSoapDate(new Date().toISOString())
     const payload = (await spec!.params!.saveHeader!({
       req: {
-        body: { purpose: 'Travel refund', claimDate: '2026-07-04' },
+        body: { purpose: 'Travel refund', claimDate: today },
       },
       user: {
         employeeNo: 'E001',
@@ -350,15 +541,16 @@ describe('staffClaim saveLine params', () => {
       no: '',
     } as never)) as Record<string, unknown>
     assert.equal(payload.claimDescription, 'Travel refund')
-    assert.equal(payload.claimDate, '2026-07-04')
+    assert.equal(payload.claimDate, today)
     assert.equal(payload.staffNo, 'E001')
     assert.equal(payload.myUserID, 'BEZA')
+    assert.equal(payload.department, 'TRR')
   })
 
-  it('sends hospital category 0 for non-medical claim types', () => {
+  it('sends hospital category 0 for non-medical claim types', async () => {
     const spec = findModuleSpec('claim')
     assert.ok(spec?.params?.saveLine)
-    const payload = spec!.params!.saveLine!({
+    const payload = (await spec!.params!.saveLine!({
       req: {
         body: {
           claimType: 'ACC',
@@ -370,16 +562,16 @@ describe('staffClaim saveLine params', () => {
         },
       },
       no: '1237',
-    } as never) as Record<string, unknown>
+    } as never)) as Record<string, unknown>
     assert.equal('hospitalCategory' in payload, true)
     assert.equal(payload.hospitalCategory, 0)
     assert.equal(payload.medicalAmount, 0)
   })
 
-  it('includes hospital category for medical claim types', () => {
+  it('includes hospital category for medical claim types', async () => {
     const spec = findModuleSpec('claim')
     assert.ok(spec?.params?.saveLine)
-    const payload = spec!.params!.saveLine!({
+    const payload = (await spec!.params!.saveLine!({
       req: {
         body: {
           claimType: 'MEDICAL',
@@ -392,9 +584,10 @@ describe('staffClaim saveLine params', () => {
         },
       },
       no: '1237',
-    } as never) as Record<string, unknown>
+    } as never)) as Record<string, unknown>
     assert.equal(payload.hospitalCategory, 2)
     assert.equal(payload.medicalAmount, 100)
+    assert.equal(payload.expenditureDate, '2026-06-21')
   })
 })
 
@@ -442,6 +635,36 @@ describe('mapApprovalSteps', () => {
     )
     assert.equal(steps[0]?.status, 'Pending Approval')
     assert.equal(steps[1]?.status, 'Pending Approval')
+  })
+
+  it('never displays the requester name as the approver when BC leaves ApproverID blank', () => {
+    const steps = mapApprovalSteps([
+      {
+        EntryNo: 42,
+        SenderID: 'JEMILA.MEHDI',
+        SenderName: 'Jemila Mehdi Turaga',
+        ApproverID: '',
+        Status: 'Open',
+        SequenceNo: 1,
+      },
+    ])
+    assert.equal(steps[0]?.actorEmployeeNo, '')
+    assert.equal(steps[0]?.actorName, 'No approver assigned in Business Central')
+    assert.equal(steps[0]?.role, 'Awaiting BC workflow approver')
+  })
+})
+
+describe('userSetupIdentityCandidates', () => {
+  it('collects UserID and SalespersonCode without leaking the supervisor ApproverID', () => {
+    const ids = userSetupIdentityCandidates([
+      {
+        UserID: 'TESFALEM.GIRMA',
+        SalespersonCode: 'TA-01',
+        ApproverID: 'MUHAMMED.MUSTEFA',
+      },
+    ])
+    assert.deepEqual(ids, ['TESFALEM.GIRMA', 'TA-01'])
+    assert.equal(ids.includes('MUHAMMED.MUSTEFA'), false)
   })
 })
 
@@ -521,6 +744,17 @@ describe('ESS request mutation contracts', () => {
     }
   })
 
+  it('uses the dedicated Asset Transfer controller and readback query', () => {
+    const spec = findFrontendModuleSpec('assetTransfer')
+    assert.ok(spec)
+    assert.equal(spec.headerService, 'QyAssetTransfer')
+    assert.equal(spec.headerTableId, 50278)
+    assert.equal(spec.soap.saveHeader, 'CreateAssetTransfer')
+    assert.equal(spec.soap.editHeader, 'UpdateAssetTransfer')
+    assert.equal(spec.soap.submit, 'AssetTransferApprovalAction')
+    assert.match(spec.soapEndpoint?.url ?? '', /CuPortalAssetTransfer/)
+  })
+
   it('wires create and delete methods for ESS line modules', () => {
     for (const module of ['imprest', 'claim', 'petty-cash', 'store-requisition', 'purchase-requisition', 'transport', 'transfer-order']) {
       const spec = findModuleSpec(module)
@@ -551,6 +785,7 @@ describe('mapModuleLines', () => {
       accountName: 'Travel',
       amount: 1200,
       noOfDays: 2,
+      dailyRate: 600,
     })
   })
 
@@ -563,11 +798,45 @@ describe('mapModuleLines', () => {
     }])
     const passenger = line as Record<string, unknown>
     assert.equal(passenger.id, 'passenger-guid')
+    assert.equal(passenger.passengerName, 'Visitor')
+    assert.equal(passenger.passengerOrganization, 'Partner')
     assert.equal(passenger.externalPassName, 'Visitor')
+  })
+
+  it('shows the Business Central name for an internal staff passenger', () => {
+    const [line] = mapModuleLines('transport', {}, [{
+      PassengerType: 'Staff',
+      EmployeeNo: '010',
+      PassengerName: 'Beza Yoseff Abrehamm',
+      PassengerOrganization: 'District Director',
+      RecId: 'staff-passenger-guid',
+    }])
+    const passenger = line as Record<string, unknown>
+    assert.equal(passenger.employeeNo, '010')
+    assert.equal(passenger.passengerName, 'Beza Yoseff Abrehamm')
+    assert.equal(passenger.passengerOrganization, 'District Director')
+    assert.equal(passenger.externalPassName, '')
   })
 })
 
 describe('mapRequest status', () => {
+  it('uses the real transport requisition number in list rows and routes', () => {
+    const mapped = mapRequest(
+      {
+        No: 'A00052',
+        Transport_Requisition_No: 'TR0023',
+        Date_of_Request: '2026-07-28',
+        Purpose_of_Trip: 'District visit',
+        Status: 'Open',
+      },
+      'transport',
+    )
+    assert.equal(mapped.requestNo, 'TR0023')
+    assert.equal(mapped.id, 'transport-TR0023')
+    assert.equal(mapped.createdAt, '2026-07-28')
+    assert.equal(mapped.title, 'District visit')
+  })
+
   it('prefers ApprovalStatus for transfer orders', () => {
     const mapped = mapRequest(
       {
@@ -607,11 +876,11 @@ describe('mapRequest status', () => {
         { Status: 'Open', ApprovalStatus: '' },
         [{ Status: 'Open', DocumentNo: 'LV00018' }],
       ),
-      'Pending Approval',
+      'Open',
     )
     assert.equal(
       resolveLeaveStatus({ Status: 'Open', ApprovalStatus: '', Sent_for_Approval: true }),
-      'Pending Approval',
+      'Open',
     )
   })
 
@@ -687,6 +956,13 @@ describe('leave status is driven only by Business Central', () => {
     )
     assert.equal(
       leaveIsPendingInBc({ Status: 'Open' }, [{ Status: 'Open', DocumentNo: 'LV00303' }]),
+      false,
+    )
+    assert.equal(
+      leaveIsPendingInBc(
+        { Status: 'Open', ApprovalStatus: 'Pending Approval' },
+        [{ Status: 'Open', DocumentNo: 'LV00303' }],
+      ),
       true,
     )
   })
@@ -871,5 +1147,160 @@ describe('resolveEmployeeJobTitle', () => {
   it('does not treat long email local-parts as job codes', () => {
     assert.equal(inferEmployeeJobId({ EMail: 'tesfaye@abhpartners.com' }), '')
     assert.equal(inferEmployeeJobId({ EMail: 'itm@abhpartners.com' }), 'ITM')
+  })
+})
+
+describe('HO Saturday half-day leave dates and posted status', () => {
+  it('returns 14 Dec afternoon for 5 days starting Tue 8 Dec 2026 for Head Office staff', () => {
+    const result = computeLeaveDatesFallback('2026-12-08', 5, '0', { isHeadOffice: true })
+    assert.deepEqual(result, {
+      endDate: '2026-12-14',
+      returnDate: '2026-12-14',
+      returnSession: 'Afternoon',
+    })
+  })
+
+  it('returns Monday morning when a Head Office employee takes Half Day Morning on Saturday 12 Dec 2026', () => {
+    const result = computeLeaveDatesFallback('2026-12-12', 0.5, '1', { isHeadOffice: true })
+    assert.deepEqual(result, {
+      endDate: '2026-12-12',
+      returnDate: '2026-12-14',
+      returnSession: 'Morning',
+    })
+  })
+
+  it('returns Monday 4 Jan 2027 morning when an HO/HQ employee takes Half Day Morning on Saturday 2 Jan 2027', async () => {
+    const { isHeadOfficeDesignation, isHeadOfficeEmployee, isHeadOfficeFromEmployeeRecord } =
+      await import('./employeeProfile.js')
+    assert.equal(isHeadOfficeDesignation('HO'), true)
+    assert.equal(isHeadOfficeDesignation('hq'), true)
+    assert.equal(isHeadOfficeDesignation('Head Office'), true)
+    assert.equal(isHeadOfficeDesignation('HEADOFFICE'), true)
+    assert.equal(isHeadOfficeDesignation('BOLE'), false)
+
+    assert.equal(isHeadOfficeEmployee({ branchCode: 'HO', branchName: 'Head Office', branchEntryNo: 1 }), true)
+    assert.equal(isHeadOfficeEmployee({ branchCode: 'HQ', branchName: '' }), true)
+    assert.equal(isHeadOfficeEmployee({ branchCode: '', branchName: 'Head Office' }), true)
+    assert.equal(isHeadOfficeEmployee({ branchCode: '', branchName: '', branchEntryNo: 0 }), true)
+    assert.equal(isHeadOfficeEmployee({ branchCode: 'BOLE', branchName: 'Bole Branch', branchEntryNo: 5 }), false)
+    assert.equal(
+      isHeadOfficeFromEmployeeRecord({ GlobalDimension3Code: 'HO', Branch_Name: 'Head Office', BranchEntryNo: 2 }),
+      true,
+    )
+    assert.equal(
+      isHeadOfficeFromEmployeeRecord({ GlobalDimension3Code: 'ADAMA', Branch_Name: 'Adama Branch', BranchEntryNo: 9 }),
+      false,
+    )
+
+    const result = computeLeaveDatesFallback('2027-01-02', 0.5, '1', {
+      isHeadOffice: isHeadOfficeEmployee({ branchCode: 'HO', branchName: 'Head Office' }),
+    })
+    assert.deepEqual(result, {
+      endDate: '2027-01-02',
+      returnDate: '2027-01-04',
+      returnSession: 'Morning',
+    })
+  })
+
+  it('returns Saturday afternoon when a Branch employee takes Half Day Morning on Saturday 12 Dec 2026', () => {
+    const result = computeLeaveDatesFallback('2026-12-12', 0.5, '1', { isHeadOffice: false })
+    assert.deepEqual(result, {
+      endDate: '2026-12-12',
+      returnDate: '2026-12-12',
+      returnSession: 'Afternoon',
+    })
+  })
+
+  it('treats Saturday as a full day for Branch staff', () => {
+    const result = computeLeaveDatesFallback('2026-12-08', 5, '0', { isHeadOffice: false })
+    assert.deepEqual(result, {
+      endDate: '2026-12-12',
+      returnDate: '2026-12-14',
+      returnSession: 'Morning',
+    })
+  })
+
+  it('parses ReturnSession from BC GetLeaveDates output', () => {
+    assert.deepEqual(
+      parseLeaveDatesReturn('EndDate=2026-12-14#ReturnDate=2026-12-14#ReturnSession=Afternoon'),
+      {
+        endDate: '2026-12-14',
+        returnDate: '2026-12-14',
+        returnSession: 'Afternoon',
+      },
+    )
+  })
+
+  it('maps Posted leave headers to Approved terminal status', () => {
+    assert.equal(resolveLeaveStatus({ Status: 'Posted' }, []), 'Approved')
+  })
+})
+
+describe('attendance late sign-out and overnight checkout mapping', () => {
+  const userFixture = {
+    employeeNo: 'EMP-001',
+    userID: 'EMP001',
+    displayName: 'Test Staff',
+    isHeadOffice: true,
+  } as AuthUser
+
+  it('maps LateDeparture and LateDepartureMin from BC ledger fields', () => {
+    const mapped = attendanceRow(
+      {
+        EntryNo: 42,
+        Date: '2026-12-14',
+        CheckOutDate: '2026-12-14',
+        StaffNo: 'EMP-001',
+        TimeIn: '08:00:00',
+        Timeout: '18:05:00',
+        LateDeparture: true,
+        LateDepartureMin: 65,
+        SignoutComments: 'Signed out late by 65 minutes',
+      },
+      userFixture,
+    )
+    assert.equal(mapped.lateDeparture, true)
+    assert.equal(mapped.lateDepartureMin, 65)
+    assert.equal(mapped.earlyDeparture, false)
+    assert.equal(mapped.checkOutDate, '2026-12-14')
+    assert.equal(mapped.status, 'Signed Out')
+  })
+
+  it('derives late sign-out minutes from SignoutComments when OData omits LateDepartureMin', () => {
+    const mapped = attendanceRow(
+      {
+        EntryNo: 43,
+        Date: '2026-12-14',
+        CheckOutDate: '2026-12-15',
+        StaffNo: 'EMP-001',
+        TimeIn: '22:00:00',
+        Timeout: '01:15:00',
+        SignoutComments: 'Signed out late by 45 minutes',
+      },
+      userFixture,
+    )
+    assert.equal(mapped.lateDeparture, true)
+    assert.equal(mapped.lateDepartureMin, 45)
+    assert.equal(mapped.checkOutDate, '2026-12-15')
+  })
+
+  it('maps EarlyDeparture without marking lateDeparture', () => {
+    const mapped = attendanceRow(
+      {
+        EntryNo: 44,
+        Date: '2026-12-14',
+        StaffNo: 'EMP-001',
+        TimeIn: '08:00:00',
+        Timeout: '16:30:00',
+        EarlyDeparture: true,
+        EarlyDepartureMin: 30,
+        SignoutComments: 'Signed out early by 30 minutes',
+      },
+      userFixture,
+    )
+    assert.equal(mapped.earlyDeparture, true)
+    assert.equal(mapped.earlyDepartureMin, 30)
+    assert.equal(mapped.lateDeparture, false)
+    assert.equal(mapped.lateDepartureMin, 0)
   })
 })

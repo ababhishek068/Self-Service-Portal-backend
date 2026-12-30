@@ -852,6 +852,10 @@ const staffClaim: ModuleSpec = {
           req.body?.expenditureDescription ?? req.body?.description ?? '',
         lineNo: Number(req.body?.lineNo ?? 0),
         expenditureDate: formatBcSoapDate(String(req.body?.expenditureDate ?? '')),
+        expenditureEndDate:
+          formatBcSoapDate(
+            String(req.body?.expenditureEndDate || req.body?.expenditureDate || ''),
+          ) || '0001-01-01',
         hospitalCategory: medical
           ? hospitalCategoryCode(req.body?.hospitalCategory)
           : 0,
@@ -1212,7 +1216,13 @@ const transport: ModuleSpec = {
       ),
       employeeNo: user.employeeNo,
       purpose: req.body?.purpose ?? '',
-      responsibilityCenter: req.body?.responsibilityCenter ?? '',
+      responsibilityCenter: String(
+        user.responsibleCenter ||
+          user.department ||
+          user.branchCode ||
+          user.district ||
+          '',
+      ).trim(),
       destination: req.body?.destination ?? '',
       commenceFrom:
         req.body?.commencement ?? req.body?.commenceFrom ?? req.body?.tripTime ?? '',
@@ -2433,6 +2443,13 @@ export async function getPortalModuleDocument(
   }
 
   if (spec.module === 'salary-advance') {
+    if (!enforceOwner) {
+      const rows = (await fetchOData(spec.headerService, {
+        $filter: `${headerKey} eq '${odataString(no)}'`,
+        $top: 1,
+      })) as ODataRecord[] | null
+      return Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
+    }
     const customerNo = await resolveSalaryAdvanceCustomerNo(user, {})
     if (!customerNo) return null
     const rows = (await fetchOData(spec.headerService, {
@@ -3933,6 +3950,25 @@ export async function uploadPortalModuleAttachment(
       })
     }
     return
+  }
+  if (spec.module === 'claim') {
+    try {
+      return await uploadPortalAttachment(spec.headerTableId, docNo, attachment)
+    } catch (primaryErr) {
+      const contentBase64 = String(attachment.contentBase64 ?? '').replace(/^data:[^,]+,/, '')
+      const description = String(attachment.description ?? '').trim()
+      const fileName = attachmentFileName(attachment)
+      if (!contentBase64 || !description) throw primaryErr
+      const result = await uploadViaPortalAttachments({
+        docNo,
+        description,
+        tableID: spec.headerTableId,
+        fileName,
+        fileBase64: contentBase64,
+      })
+      if (!attachmentOk(result)) throw primaryErr
+      return
+    }
   }
   return uploadPortalAttachment(spec.headerTableId, docNo, attachment)
 }

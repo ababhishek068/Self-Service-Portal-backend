@@ -2,7 +2,13 @@ import { useQueries, useQuery } from '@tanstack/react-query'
 import { useMemo, useRef, useState } from 'react'
 import { CheckCircle2, Download, Eye, FileText, Printer } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { downloadLeaveStatement, fetchLeaveTypes, getLeaveBalance, listLeaveRequests } from '@/api/endpoints/leave'
+import {
+  downloadLeaveStatement,
+  fetchLeaveTypes,
+  getLeaveBalance,
+  listLeaveRequests,
+  listTeamMembersForStatement,
+} from '@/api/endpoints/leave'
 import { PageWrapper } from '@/components/layout/PageWrapper'
 import { DataTable, type DataTableColumn } from '@/components/shared/DataTable'
 import { PortalFormCard } from '@/components/shared/PortalFormCard'
@@ -11,6 +17,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/hooks/useAuth'
+import { usePermissions } from '@/hooks/usePermissions'
 import { formatDate } from '@/utils/formatters'
 import { useToast } from '@/components/feedback/ToastProvider'
 
@@ -50,13 +57,22 @@ function resolveTypeCode(
 
 export function LeaveStatement() {
   const { employee } = useAuth()
+  const { isHOD, isSupervisor, isCEO, isHR } = usePermissions()
+  const canViewTeamStatements = isHOD || isSupervisor || isCEO || isHR
   const navigate = useNavigate()
   const printRef = useRef<HTMLDivElement>(null)
   const [leaveType, setLeaveType] = useState('')
+  const [selectedEmployeeNo, setSelectedEmployeeNo] = useState('')
   const [downloading, setDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState('')
   const [downloadProgress, setDownloadProgress] = useState(0)
   const toast = useToast()
+  const teamMembersQuery = useQuery({
+    queryKey: ['hr', 'team-members-statement'],
+    queryFn: listTeamMembersForStatement,
+    enabled: canViewTeamStatements,
+    staleTime: 60_000,
+  })
   const leaveQuery = useQuery({ queryKey: ['hr', 'leave-list'], queryFn: listLeaveRequests })
   const leaveTypesQuery = useQuery({
     queryKey: ['hr', 'leave-types'],
@@ -162,7 +178,12 @@ export function LeaveStatement() {
     setDownloadError('')
     try {
       window.setTimeout(() => setDownloadProgress((value) => Math.max(value, 38)), 250)
-      await downloadLeaveStatement(leaveType, setDownloadProgress, viewer)
+      await downloadLeaveStatement(
+        leaveType,
+        setDownloadProgress,
+        viewer,
+        selectedEmployeeNo || undefined,
+      )
       setDownloadProgress(100)
       toast.success('Your leave statement opened in a new tab and was saved to Downloads.', 'PDF ready')
       await new Promise((resolve) => window.setTimeout(resolve, 450))
@@ -199,10 +220,24 @@ export function LeaveStatement() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label>Employee</Label>
-              <p className="flex h-10 items-center text-sm font-medium text-slate-700">
-                {employee?.employeeNo} — {employee?.displayName}
-              </p>
+              <Label htmlFor="statementEmployee">Employee</Label>
+              {canViewTeamStatements ? (
+                <Select
+                  id="statementEmployee"
+                  value={selectedEmployeeNo}
+                  onChange={(event) => setSelectedEmployeeNo(event.target.value)}
+                  placeholder={`${employee?.employeeNo ?? ''} — ${employee?.displayName ?? ''} (Me)`}
+                  menuPosition="inline"
+                  options={(teamMembersQuery.data ?? []).map((member) => ({
+                    label: `${member.employeeNo} — ${member.employee}`,
+                    value: member.employeeNo,
+                  }))}
+                />
+              ) : (
+                <p className="flex h-10 items-center text-sm font-medium text-slate-700">
+                  {employee?.employeeNo} — {employee?.displayName}
+                </p>
+              )}
             </div>
           </div>
           {leaveType && balanceQuery.data ? (

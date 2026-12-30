@@ -1,6 +1,7 @@
 import axios, { type AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
 import { trackAxiosActivity } from '@/lib/apiActivity'
 import { env } from '@/config/env'
+import { PORTAL_MODULES_CHANGED_EVENT } from '@/config/portalModules'
 
 /**
  * HTTP client for "our backend" (Node/Express) — way #2 login.
@@ -146,12 +147,28 @@ export class AuthApiError extends Error implements NormalizedAuthError {
 
 authHttp.interceptors.response.use(
   (response) => response,
-  (error: AxiosError) => {
+  async (error: AxiosError) => {
     const status = error.response?.status
-    const data = error.response?.data as { message?: string; code?: string } | undefined
+    let data = error.response?.data as { message?: string; code?: string } | undefined
+    // Blob downloads (PDFs) receive the JSON error body as a Blob; parse it so
+    // the Business Central message is shown instead of the generic axios text.
+    if (typeof Blob !== 'undefined' && (data as unknown) instanceof Blob) {
+      try {
+        data = JSON.parse(await (data as unknown as Blob).text())
+      } catch {
+        data = undefined
+      }
+    }
     const timedOut = error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT'
     // A rejected/expired token should not linger.
     if (status === 401) clearToken()
+    if (
+      status === 403 &&
+      (data?.code === 'MODULE_DISABLED' || data?.code === 'MODULE_RESTRICTED') &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(new CustomEvent(PORTAL_MODULES_CHANGED_EVENT))
+    }
     return Promise.reject(
       new AuthApiError({
         message:

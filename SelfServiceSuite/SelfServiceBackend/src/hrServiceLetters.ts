@@ -62,6 +62,19 @@ export type HrServiceLetterRequest = {
   approvalRequired: boolean
 }
 
+export type WorkExperienceLetterRecord = {
+  requestNo: string
+  employeeNo: string
+  employeeName: string
+  employmentDate: string
+  exitDate: string
+  lastGrossPay: number
+  dateCreated: string
+  createdBy: string
+  emailSent: boolean
+  emailSentAt: string
+}
+
 const LABELS: Record<HrServiceLetterType, string> = {
   guarantee: 'Guarantee Letter',
   'external-company': 'Letter for External Company',
@@ -203,12 +216,26 @@ function isIsoDate(value: string) {
  * BC answers an unpublished web service with "Service ... was not found", which is a deployment
  * problem, not a user error — say so instead of leaking the raw SOAP fault.
  */
-function hrLettersCallError(error: unknown) {
+function hrLettersCallError(error: unknown, method?: string) {
   const message = String((error as { message?: unknown } | null)?.message ?? error ?? '')
-  if (/was not found|could not be found|not found/i.test(message)) {
+  if (
+    method &&
+    /method .* is invalid|unknown method|does not exist|operation .* is not valid/i.test(message)
+  ) {
     return Object.assign(
       new Error(
-        `The HR letters codeunit is not published in Business Central. Deploy the HR Letters extension and publish codeunit 52110 as the web service "${HR_LETTERS_SERVICE_NAME}".`,
+        `The Business Central web service "${HR_LETTERS_SERVICE_NAME}" does not expose "${method}" yet. Publish the latest AL extension and retry.`,
+      ),
+      { status: 503, code: 'HR_LETTERS_METHOD_MISSING' },
+    )
+  }
+  if (/was not found|could not be found|not found/i.test(message)) {
+    if (method && /GetEmployeeWorkExperienceLetters|GetWorkExperienceLetterPdf/i.test(method) && /work experience letter/i.test(message)) {
+      return error
+    }
+    return Object.assign(
+      new Error(
+        `The HR letters codeunit is not published in Business Central. Deploy the HR Letters extension and publish codeunit 52141 as the web service "${HR_LETTERS_SERVICE_NAME}".`,
       ),
       { status: 503, code: 'HR_LETTERS_SERVICE_MISSING' },
     )
@@ -220,7 +247,7 @@ async function callLettersSoap(method: string, params: Record<string, unknown>) 
   try {
     return await callSoapMethod(method, params, hrLettersSoapEndpoint)
   } catch (error) {
-    throw hrLettersCallError(error)
+    throw hrLettersCallError(error, method)
   }
 }
 
@@ -447,4 +474,95 @@ export async function decideHrServiceLetterApproval(input: {
     })
   }
   return listHrServiceLetterApprovals(input.approverUserId)
+}
+
+function normalizeWorkExperienceRow(raw: unknown): WorkExperienceLetterRecord | null {
+  if (!raw || typeof raw !== 'object') return null
+  const row = raw as Record<string, unknown>
+  const grossPayRaw = Number(row.lastGrossPay ?? 0)
+  return {
+    requestNo: String(row.requestNo ?? '').trim(),
+    employeeNo: String(row.employeeNo ?? '').trim(),
+    employeeName: String(row.employeeName ?? '').trim(),
+    employmentDate: String(row.employmentDate ?? '').trim(),
+    exitDate: String(row.exitDate ?? '').trim(),
+    lastGrossPay: Number.isFinite(grossPayRaw) ? grossPayRaw : 0,
+    dateCreated: String(row.dateCreated ?? '').trim(),
+    createdBy: String(row.createdBy ?? '').trim(),
+    emailSent:
+      row.emailSent === true ||
+      ['true', '1', 'yes'].includes(String(row.emailSent ?? '').trim().toLowerCase()),
+    emailSentAt: String(row.emailSentAt ?? '').trim(),
+  }
+}
+
+export function parseWorkExperienceLetterRows(value: unknown): WorkExperienceLetterRecord[] {
+  if (!value) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(String(value))
+  } catch {
+    throw Object.assign(new Error('Business Central returned invalid work experience letter data.'), {
+      status: 502,
+    })
+  }
+  if (!Array.isArray(parsed)) return []
+  return parsed
+    .map(normalizeWorkExperienceRow)
+    .filter((row): row is WorkExperienceLetterRecord => row !== null)
+    .sort((left, right) => {
+      const dateCmp = right.dateCreated.localeCompare(left.dateCreated)
+      if (dateCmp !== 0) return dateCmp
+      return right.requestNo.localeCompare(left.requestNo, undefined, { numeric: true })
+    })
+}
+
+export function sanitizeExperienceLetterFileName(requestNo: string): string {
+  const safe = requestNo.trim().replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '')
+  return `WorkExperience_${safe || 'letter'}.pdf`
+}
+
+export async function listEmployeeWorkExperienceLetters(employeeNo: string) {
+  const cleanEmployeeNo = employeeNo.trim()
+  if (!cleanEmployeeNo) {
+    throw Object.assign(new Error('Employee number is required.'), { status: 400 })
+  }
+  const result = await callLettersSoap('GetEmployeeWorkExperienceLetters', {
+    employeeNo: cleanEmployeeNo,
+  })
+  return parseWorkExperienceLetterRows(result.returnValue)
+}
+
+export async function getEmployeeWorkExperienceLetterPdf(requestNo: string, employeeNo: string) {
+  const cleanRequestNo = requestNo.trim()
+  const cleanEmployeeNo = employeeNo.trim()
+  if (!cleanEmployeeNo) {
+    throw Object.assign(new Error('Employee number is required.'), { status: 400 })
+  }
+  if (!cleanRequestNo) {
+    throw Object.assign(new Error('Work experience letter request number is required.'), {
+      status: 422,
+    })
+  }
+  const result = await callLettersSoap('GetWorkExperienceLetterPdf', {
+    requestNo: cleanRequestNo,
+    employeeNo: cleanEmployeeNo,
+  })
+  const base64 = String(result.returnValue ?? '').replace(/\s+/g, '')
+  if (!base64) {
+    throw Object.assign(new Error('Business Central returned an empty work experience letter PDF.'), {
+      status: 502,
+    })
+  }
+  const buffer = Buffer.from(base64, 'base64')
+  if (buffer.length === 0 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+    throw Object.assign(new Error('Business Central did not return a valid PDF document.'), {
+      status: 502,
+    })
+  }
+  return {
+    fileName: sanitizeExperienceLetterFileName(cleanRequestNo),
+    contentType: 'application/pdf',
+    buffer,
+  }
 }

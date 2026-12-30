@@ -2,6 +2,11 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { z } from 'zod'
 import { callSoapMethod, fetchOData, fetchODataCount, odataString, deriveCodeunitSoapUrl, codeunitSoapNamespace, type ODataRecord } from './bcClient.js'
 import { requireAuth } from './auth.js'
+import {
+  fetchEmployeeRecordFast,
+  isHeadOfficeEmployee,
+  isHeadOfficeFromEmployeeRecord,
+} from './employeeProfile.js'
 import { approvalTableFilter, approvalModuleFromEntry, resolveApprovalModuleFromEntry, approvalTableIdsFor, type ApprovalTableKey } from './approvalTableIds.js'
 import {
   findFrontendModuleSpec,
@@ -76,7 +81,7 @@ function normalizeAuthGender(gender: string | undefined | null): 'Male' | 'Femal
  * BC. When it is blank we fall back to the type's name so Paternity stays
  * male-only and Maternity/Prenatal stay female-only regardless of the BC data.
  */
-function leaveTypeGenderRestriction(row: ODataRecord): 'Male' | 'Female' | '' {
+export function leaveTypeGenderRestriction(row: ODataRecord): 'Male' | 'Female' | '' {
   const raw = String((row.Gender ?? (row as Record<string, unknown>).gender) ?? '')
     .trim()
     .toLowerCase()
@@ -87,7 +92,7 @@ function leaveTypeGenderRestriction(row: ODataRecord): 'Male' | 'Female' | '' {
     row.Code ?? (row as Record<string, unknown>).code ?? ''
   }`.toLowerCase()
   if (/patern/.test(name)) return 'Male'
-  if (/matern|pre-?natal|ante-?natal/.test(name)) return 'Female'
+  if (/matern|pre-?natal|ante-?natal|postnatal|post-?natal/.test(name)) return 'Female'
   return ''
 }
 
@@ -97,10 +102,14 @@ function leaveTypeGenderRestriction(row: ODataRecord): 'Male' | 'Female' | '' {
  * keep every type rather than risk hiding the correct one — so if a female still
  * sees Paternity, her Gender is not set on the BC HR-Employee card.
  */
-function leaveTypeMatchesGender(row: ODataRecord, userGender: 'Male' | 'Female' | '') {
+export function leaveTypeMatchesGender(row: ODataRecord, userGender: 'Male' | 'Female' | '') {
   const restriction = leaveTypeGenderRestriction(row)
   if (!restriction || !userGender) return true
   return restriction === userGender
+}
+
+export function normalizeEmployeeGender(gender: string | undefined | null): 'Male' | 'Female' | '' {
+  return normalizeAuthGender(gender)
 }
 
 function yearWindow(now = new Date()) {
@@ -899,16 +908,26 @@ async function tryCancelLeaveSoap(
     })
   }
 
+  let lastBcError = ''
   for (const params of paramSets) {
     const method = 'action' in params ? 'LeaveApplication' : 'CancelLeaveApplication'
     try {
       const result = await callSoapMethod(method, params)
-      if (soapCancelOk(result.returnValue)) return true
-    } catch {
+      if (soapCancelOk(result.returnValue)) return { ok: true as const, error: '' }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message &&
+        !/parameter .* (?:is null|not provided)|cannot be cancelled or was not found|cannot be discarded or was not found/i.test(
+          error.message,
+        )
+      ) {
+        lastBcError = error.message
+      }
       // try the next BC parameter shape
     }
   }
-  return false
+  return { ok: false as const, error: lastBcError }
 }
 
 async function cancelLeaveApplicationInBc(
@@ -917,11 +936,14 @@ async function cancelLeaveApplicationInBc(
   row: ODataRecord,
 ) {
   const docCandidates = expandLeaveCancelDocumentNos(portalNo, row)
+  let lastBcError = ''
 
   for (const candidate of docCandidates) {
-    if (await tryCancelLeaveSoap(user, candidate, row)) {
+    const attempt = await tryCancelLeaveSoap(user, candidate, row)
+    if (attempt.ok) {
       return
     }
+    if (attempt.error) lastBcError = attempt.error
   }
 
   if (leaveIsOpenInBc(row)) {
@@ -933,18 +955,22 @@ async function cancelLeaveApplicationInBc(
           tableID: 50532,
         })
         if (!soapCancelOk(approval.returnValue)) continue
-        if (await tryCancelLeaveSoap(user, candidate, row, { cancelOnly: true })) {
+        const attempt = await tryCancelLeaveSoap(user, candidate, row, { cancelOnly: true })
+        if (attempt.ok) {
           return
         }
+        if (attempt.error) lastBcError = attempt.error
       } catch {
         // try the next document number alias
       }
     }
   }
 
-  const message = leaveIsOpenInBc(row)
-    ? 'This leave draft could not be discarded. Verify the application in Business Central or contact support.'
-    : 'Leave application could not be cancelled.'
+  const message =
+    lastBcError ||
+    (leaveIsOpenInBc(row)
+      ? 'This leave draft could not be discarded. Verify the application in Business Central or contact support.'
+      : 'Leave application could not be cancelled.')
   throw Object.assign(new Error(message), { status: 422 })
 }
 
@@ -1114,10 +1140,17 @@ export function normalizeLeaveStartDate(value: string) {
   return formatBcSoapDate(value)
 }
 
-export function parseLeaveDatesReturn(rawValue: unknown) {
+export type LeaveReturnSession = 'Morning' | 'Afternoon' | ''
+
+export function parseLeaveDatesReturn(rawValue: unknown): {
+  endDate: string
+  returnDate: string
+  returnSession?: LeaveReturnSession
+} {
   const raw = String(rawValue ?? '').trim()
   let endDate = ''
   let returnDate = ''
+  let returnSession: LeaveReturnSession = ''
   if (!raw) return { endDate, returnDate }
   for (const segment of raw.split('#')) {
     const eq = segment.indexOf('=')
@@ -1126,8 +1159,17 @@ export function parseLeaveDatesReturn(rawValue: unknown) {
     const value = segment.slice(eq + 1).trim()
     if (key === 'enddate') endDate = value
     if (key === 'returndate') returnDate = value
+    if (key === 'returnsession') {
+      const normalized = value.toLowerCase()
+      if (normalized === 'afternoon') returnSession = 'Afternoon'
+      else if (normalized === 'morning') returnSession = 'Morning'
+    }
   }
-  if (endDate) return { endDate, returnDate }
+  if (endDate) {
+    return returnSession
+      ? { endDate, returnDate, returnSession }
+      : { endDate, returnDate }
+  }
 
   // Some BC builds return a single date string instead of key=value pairs.
   if (/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(raw) || /^\d{4}-\d{2}-\d{2}/.test(raw)) {
@@ -1155,12 +1197,16 @@ function addCalendarDays(iso: string, days: number) {
   return toIsoDate(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate())
 }
 
+/**
+ * Hijra working week includes Saturday. Only Sunday is a default non-working day
+ * when BC leave calendar has no line for the date.
+ */
 function isWeekendIso(iso: string) {
   const parts = parseIsoDateParts(iso)
   if (!parts) return false
   const date = new Date(Date.UTC(parts.year, parts.month - 1, parts.day))
   const dow = date.getUTCDay()
-  return dow === 0 || dow === 6
+  return dow === 0
 }
 
 /** Ignore BC zero/blank sentinel dates (0001-01-01). */
@@ -1200,28 +1246,116 @@ function nextWorkingDayIso(iso: string) {
   return cursor
 }
 
-/** Local calendar fallback when BC GetLeaveDates returns nothing. */
-export function computeLeaveDatesFallback(startDate: string, noOfDays: number, halfDay: string) {
+function isoDayOfWeek(iso: string) {
+  const parts = parseIsoDateParts(iso)
+  if (!parts) return -1
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay()
+}
+
+/** Local calendar fallback when BC GetLeaveDates returns nothing (or older BC lacks HO Saturday half-day). */
+export function computeLeaveDatesFallback(
+  startDate: string,
+  noOfDays: number,
+  halfDay: string,
+  options?: { isHeadOffice?: boolean; includeNonWorking?: boolean },
+): { endDate: string; returnDate: string; returnSession?: LeaveReturnSession } {
   const start = formatBcSoapDate(startDate)
   if (!start) return { endDate: '', returnDate: '' }
 
   const half = halfDayOptionValue(halfDay)
   if (half === 1 || half === 2 || noOfDays <= 0.5) {
-    // Morning leave returns the employee for the afternoon of the same day.
-    // Evening leave consumes the rest of the selected day, so the employee
-    // returns on the next working day.
+    // Head Office works Saturday morning only (0.5 day, no Saturday afternoon shift).
+    // Half-day leave on Saturday consumes the full Saturday working shift, so the
+    // employee returns on the next working day (Monday morning).
+    const isHoSaturdayHalfDay =
+      Boolean(options?.isHeadOffice) && isoDayOfWeek(start) === 6
+    const afternoon = half !== 2 && !isHoSaturdayHalfDay
+    const returnDate = afternoon ? start : nextWorkingDayIso(start)
+    return options
+      ? {
+          endDate: start,
+          returnDate,
+          returnSession: afternoon ? 'Afternoon' : 'Morning',
+        }
+      : { endDate: start, returnDate }
+  }
+
+  if (options?.includeNonWorking) {
+    const calendarSpan = Math.max(1, Math.ceil(noOfDays))
+    const endDate = addCalendarDays(start, calendarSpan - 1)
     return {
-      endDate: start,
-      returnDate: half === 2 ? nextWorkingDayIso(start) : start,
+      endDate,
+      returnDate: nextWorkingDayIso(endDate),
+      returnSession: 'Morning',
     }
   }
 
-  const calendarSpan = Math.max(1, Math.ceil(noOfDays))
-  const endDate = addCalendarDays(start, calendarSpan - 1)
-  return {
-    endDate,
-    returnDate: nextWorkingDayIso(endDate),
+  const isHeadOffice = options?.isHeadOffice ?? false
+  let remaining = Math.max(0.5, Number(noOfDays) || 0)
+  let cursor = start
+  let endDate = start
+  let returnDate = nextWorkingDayIso(start)
+  let returnSession: LeaveReturnSession = 'Morning'
+  let guard = 0
+
+  while (remaining > 0 && guard < 400) {
+    guard += 1
+    const dow = isoDayOfWeek(cursor)
+    if (dow !== 0) {
+      const capacity = dow === 6 && isHeadOffice ? 0.5 : 1
+      endDate = cursor
+      if (remaining > capacity) {
+        remaining -= capacity
+        cursor = addCalendarDays(cursor, 1)
+      } else {
+        // Fractional leftover on a full working day (e.g. 0.5 day after a Head Office
+        // Saturday half-day) finishes at midday, so return is that same afternoon.
+        if (remaining < capacity && capacity >= 1) {
+          returnDate = cursor
+          returnSession = 'Afternoon'
+        } else {
+          returnDate = nextWorkingDayIso(cursor)
+          returnSession = 'Morning'
+        }
+        remaining = 0
+      }
+    } else {
+      cursor = addCalendarDays(cursor, 1)
+    }
   }
+
+  return options
+    ? { endDate, returnDate, returnSession }
+    : { endDate, returnDate }
+}
+
+/**
+ * BC GetLeaveDates can jump weeks/months when the leave calendar is sparse
+ * (FindFirst on the next "working" line). Reject clearly absurd results so the
+ * portal falls back to local calendar math (UAT: 1 day from 11 Apr → return 11 May).
+ */
+export function leaveDatesArePlausible(
+  startDate: string,
+  noOfDays: number,
+  endDate: string,
+  returnDate: string,
+  halfDay = '0',
+) {
+  const start = formatBcSoapDate(startDate)
+  const end = formatBcSoapDate(endDate)
+  const ret = formatBcSoapDate(returnDate) || end
+  if (!start || !end) return false
+  if (end < start) return false
+  if (ret && ret < end) return false
+
+  const half = halfDayOptionValue(halfDay)
+  const applied = Math.max(0.5, Number(noOfDays) || 0)
+  // Allow weekends + a generous public-holiday buffer; anything beyond is calendar junk.
+  const maxSpanDays = Math.ceil(applied) + (half === 0 ? 21 : 7)
+  const latestAllowed = addCalendarDays(start, Math.max(maxSpanDays, 1))
+  if (end > latestAllowed) return false
+  if (ret && ret > addCalendarDays(latestAllowed, 7)) return false
+  return true
 }
 
 async function resolveLeaveDatesFromBc(
@@ -1233,13 +1367,43 @@ async function resolveLeaveDatesFromBc(
 ) {
   const start = normalizeLeaveStartDate(startDate)
   const half = halfDayOptionValue(halfDay)
+  // Compute Head Office status live on Saturday / half-day calculations so a stale
+  // JWT session token or non-empty HO/HQ/Head Office branch label never misroutes
+  // a Head Office Saturday morning leave to Saturday afternoon.
+  let isHeadOffice = isHeadOfficeEmployee({
+    branchCode: user.branchCode,
+    branchName: user.branchName,
+  })
+  let liveBranchDebug = ''
+  if (isoDayOfWeek(start) === 6 || half === 1 || half === 2) {
+    try {
+      const liveEmployee = await fetchEmployeeRecordFast(user.employeeNo)
+      if (liveEmployee) {
+        isHeadOffice = isHeadOfficeFromEmployeeRecord(liveEmployee)
+        liveBranchDebug =
+          ` bcDim3="${String(liveEmployee.GlobalDimension3Code ?? '')}"` +
+          ` bcBranchName="${String(liveEmployee.Branch_Name ?? liveEmployee['Branch- Name'] ?? liveEmployee.BranchName ?? '')}"` +
+          ` bcBranchEntryNo="${String(liveEmployee.BranchEntryNo ?? liveEmployee.Branch_Entry_No ?? '')}"`
+      }
+    } catch {
+      // Keep branch-based HO check derived from session user.
+    }
+  }
+  const fallback = computeLeaveDatesFallback(start, noOfDays, halfDay, { isHeadOffice })
   // A half-day leave is confined to the selected day. Morning leave returns on
-  // that day; evening leave returns on the next working day. Resolve this locally
+  // that day; evening leave returns on the next working day (and for Head Office
+  // staff, Saturday morning also returns Monday morning). Resolve this locally
   // because Business Central can incorrectly move the half-day end date forward.
   if (half === 1 || half === 2) {
+    logDiagnostic(
+      `[leave-dates] half-day emp=${user.employeeNo} start=${start} dow=${isoDayOfWeek(start)}` +
+        ` half=${half} isHO=${isHeadOffice} sessionBranch="${user.branchCode ?? ''}/${user.branchName ?? ''}"` +
+        `${liveBranchDebug} -> end=${fallback.endDate} return=${fallback.returnDate} session=${fallback.returnSession ?? ''}`,
+    )
     return {
-      endDate: start,
-      returnDate: half === 2 ? nextWorkingDayIso(start) : start,
+      endDate: fallback.endDate,
+      returnDate: fallback.returnDate,
+      returnSession: fallback.returnSession,
       source: 'fallback' as const,
     }
   }
@@ -1283,14 +1447,39 @@ async function resolveLeaveDatesFromBc(
           formatBcSoapDate(parsed.returnDate) ||
           parsed.returnDate ||
           nextWorkingDayIso(end)
-        return { endDate: end, returnDate: ret, source: 'bc' as const }
+        if (leaveDatesArePlausible(start, noOfDays, end, ret, halfDay)) {
+          // Older BC builds without ReturnSession push a Head Office post-Saturday
+          // half-day return into the next day instead of same-day afternoon, or keep a
+          // Saturday half-day return on Saturday afternoon when HO is closed Saturday PM.
+          if (
+            isHeadOffice &&
+            ((fallback.returnSession === 'Afternoon' &&
+              fallback.returnDate === end &&
+              ret > end &&
+              !parsed.returnSession) ||
+              (isoDayOfWeek(start) === 6 && noOfDays <= 0.5 && ret === end))
+          ) {
+            return {
+              endDate: fallback.endDate,
+              returnDate: fallback.returnDate,
+              returnSession: fallback.returnSession,
+              source: 'fallback' as const,
+            }
+          }
+          const returnSession: LeaveReturnSession =
+            parsed.returnSession || (ret === end ? 'Afternoon' : 'Morning')
+          return { endDate: end, returnDate: ret, returnSession, source: 'bc' as const }
+        }
+        logDiagnostic(
+          `[leave-dates] rejecting implausible BC dates emp=${user.employeeNo} ` +
+            `start=${start} days=${noOfDays} end=${end} return=${ret} — using fallback`,
+        )
       }
     } catch {
       // Try the next BC parameter strategy.
     }
   }
 
-  const fallback = computeLeaveDatesFallback(start, noOfDays, halfDay)
   return { ...fallback, source: 'fallback' as const }
 }
 
@@ -1545,10 +1734,39 @@ export function buildStaffRouter() {
             ? body.isApprove
             : String(body.isApprove ?? '').toLowerCase() === 'true'
 
+      let resolvedEntryNo: string | number = body.entryNo
+      let resolvedApproverId = user.userID
+      if (!resolvedEntryNo || !resolvedApproverId) {
+        const openEntries = (await fetchOData('QyApprovalEntry', {
+          $filter: `DocumentNo eq '${odataString(body.docNo)}' and Status eq 'Open'`,
+          $top: 20,
+        }).catch(() => [])) as ODataRecord[] | null
+        const candidates = new Set(
+          [user.userID, user.employeeNo]
+            .map((v) => String(v ?? '').trim().toUpperCase())
+            .filter(Boolean),
+        )
+        const stripDomain = (v: string) => (v.includes('\\') ? v.split('\\').pop() ?? v : v)
+        const matched = (Array.isArray(openEntries) ? openEntries : []).find((row) => {
+          const approver = fieldText(row, ['ApproverID', 'Approver_ID']).trim().toUpperCase()
+          if (!approver) return false
+          return (
+            candidates.has(approver) ||
+            [...candidates].some((c) => stripDomain(c) === stripDomain(approver))
+          )
+        })
+        if (matched) {
+          if (!resolvedEntryNo) {
+            resolvedEntryNo = fieldText(matched, ['EntryNo', 'Entry_No']) || body.entryNo
+          }
+          resolvedApproverId = fieldText(matched, ['ApproverID', 'Approver_ID']) || resolvedApproverId
+        }
+      }
+
       const result = await callSoapMethod('DocumentApproval', {
-        entryNo: body.entryNo,
+        entryNo: resolvedEntryNo,
         docNo: body.docNo,
-        userID: user.userID,
+        userID: resolvedApproverId,
         isApprove,
         comments: body.comment || body.comments || '',
       })
@@ -1889,7 +2107,8 @@ export function buildStaffRouter() {
 
       const startAsDate = new Date(`${formatBcSoapDate(startDate)}T12:00:00`)
       const day = startAsDate.getDay()
-      const isWeekend = !Number.isNaN(startAsDate.getTime()) && (day === 0 || day === 6)
+      // Saturday is a working day at Hijra; only Sunday blocks leave start.
+      const isWeekend = !Number.isNaN(startAsDate.getTime()) && day === 0
 
       if (!type || !start || !Number.isFinite(days) || days <= 0) {
         res.status(422).json({
@@ -1907,6 +2126,7 @@ export function buildStaffRouter() {
         res.status(422).json({
           endDate: '',
           returnDate: '',
+          returnSession: '',
           isWeekend,
           message:
             'Could not calculate leave dates. Verify the start date, applied days, and leave balance.',
@@ -1917,6 +2137,7 @@ export function buildStaffRouter() {
       res.json({
         endDate: resolved.endDate,
         returnDate: resolved.returnDate,
+        returnSession: resolved.returnSession ?? '',
         isWeekend,
       })
     }),
@@ -2452,11 +2673,8 @@ async function waitForLeavePendingInBc(
           message: 'Leave application is already pending approval.',
           status: 'Pending Approval',
           requestId: `leave-${body.no}`,
-          // Reuse the real BC approval entries already fetched above instead of
-          // passing [] — an empty array forces resolveLeaveApprovalStepsAsync
-          // down its department/HOD-chain fallback, which shows a misleading
-          // "Awaiting approver assignment" placeholder even when BC already has
-          // a genuine, correctly-assigned approval entry for this document.
+          // Reuse the real BC approval entries. An empty list hides the workflow
+          // approver that Business Central already assigned.
           approvalSteps: await resolveLeaveApprovalStepsAsync(row, existingApprovalEntries, body.no, {
             employeeNo: user.employeeNo,
             userID: user.userID,

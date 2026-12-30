@@ -2,8 +2,10 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import bcrypt from 'bcryptjs'
 import { randomBytes, randomInt } from 'node:crypto'
 import { callSoapMethod, fetchOData, odataString, type ODataRecord } from './bcClient.js'
+import { employeeAnnualLeaveBalance } from './leaveBalance.js'
 import { config } from './config.js'
 import { signAuthToken, verifyAuthToken } from './jwt.js'
+import { isPortalAdmin, withPortalAdminRole } from './portalModules.js'
 
 /**
  * Session shape used by the React Self-Service Portal.
@@ -29,8 +31,12 @@ export interface AuthUser {
   mustChangePassword: boolean
   department: string
   departmentName: string
+  /** District code when the employee sits under District (not Department) in the organogram. */
+  district?: string
   branchCode: string
   branchName: string
+  /** True for Head Office staff (no branch assignment); drives Saturday half-day leave & attendance rules. */
+  isHeadOffice?: boolean
   jobTitle: string
   jobGrade: string
   placeOfDuty: string
@@ -41,6 +47,7 @@ export interface AuthUser {
   permissionDepartments: string[]
   imprestNo: string
   monthlySalaryBase?: number
+  isSupervisor?: boolean
   HOD: boolean
   CEO: boolean
   canApprove: boolean
@@ -139,10 +146,16 @@ interface BcEmployee {
   Password?: string
   CellPhoneNumber?: string
   Gender?: string
+  Sex?: string
   GlobalDimension1Code?: string
   GlobalDimension2Code?: string
+  GlobalDimension2Name?: string
+  GlobalDimension3Code?: string
+  GlobalDimension3Name?: string
   DepartmentName?: string
   BranchName?: string
+  Branch_Name?: string
+  'Branch- Name'?: string
   CustomerNo?: string
   JobID?: string
   JobTitle?: string
@@ -151,6 +164,12 @@ interface BcEmployee {
   ResponsibilityCenter?: string
   ManagerNo?: string
   SupervisorNo?: string
+  SupervisorUserID?: string
+  HODUserID?: string
+  IsSupervisor?: boolean | string | number
+  Supervisor?: boolean | string | number
+  IsHOD?: boolean | string | number
+  Is_HOD?: boolean | string | number
   EMail?: string
   Email?: string
   LeaveBalance?: number
@@ -175,13 +194,18 @@ function employeeFieldText(record: Record<string, unknown>, keys: string[], fall
 import {
   configuredJobTitleByEmployeeNo,
   employeeAccountNoFromRecord,
+  employeeSalaryBaseFromRecord,
   fetchEmployeeCustomerAccountNo,
   fetchEmployeeRecordFast,
   fetchEmployeeSalaryBase,
+  fetchEmployeeSalaryBaseFast,
   fetchMergedEmployeeRecord,
+  isHeadOfficeEmployee,
+  isHeadOfficeFromEmployeeRecord,
   resolveAuthUserJobTitle,
   resolveEmployeeJobTitle,
   resolveEmployeeJobTitleByNo,
+  resolveEmployeeOrgDisplayFields,
 } from './employeeProfile.js'
 
 export { resolveEmployeeJobTitle } from './employeeProfile.js'
@@ -217,6 +241,7 @@ export async function refreshAuthUserProfile(
       ...user,
       ...(accountNumber ? { accountNumber, imprestNo: accountNumber } : {}),
       ...(jobTitle ? { jobTitle } : {}),
+      ...(fast ? { isHeadOffice: isHeadOfficeFromEmployeeRecord(fast) } : {}),
     }
   }
 
@@ -282,33 +307,7 @@ function employeeIsActive(employee: BcEmployee) {
 }
 
 function employeeLeaveBalanceFromRecord(record: Record<string, unknown>) {
-  const preferredKeys = [
-    'EarnedLeaveDays',
-    'Earned_Leave_Days',
-    'AnnualLeaveBalance',
-    'Annual_Leave_Balance',
-    'Annual_Leave_balance',
-    'AnnualLeavebalance',
-    'LeaveBalance',
-    'Leave_Balance',
-  ]
-  for (const key of preferredKeys) {
-    const value = record[key]
-    if (value !== undefined && value !== null && String(value).trim() !== '') {
-      const parsed = Number(value)
-      if (Number.isFinite(parsed)) return parsed
-    }
-  }
-  for (const [key, value] of Object.entries(record)) {
-    if (value === undefined || value === null || String(value).trim() === '') continue
-    const normalized = key.toLowerCase().replace(/[_\s]/g, '')
-    if (!['annualleavebalance', 'leavebalance', 'earnedleavedays', 'earnedleave'].includes(normalized)) {
-      continue
-    }
-    const parsed = Number(value)
-    if (Number.isFinite(parsed)) return parsed
-  }
-  return 0
+  return employeeAnnualLeaveBalance(record as ODataRecord) ?? 0
 }
 
 function firstEmployeeField(employee: BcEmployee, names: string[]) {
@@ -431,19 +430,104 @@ async function fetchUserSetup(staffNo: string): Promise<BcUserSetup | null> {
   return Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
 }
 
-async function isHeadOfDepartment(employeeNo: string) {
-  if (config.HOD_GRANT_ALL_AUTHENTICATED) return true
-  if (config.HOD_OVERRIDE_EMPNOS.includes(employeeNo)) return true
+async function fetchHodDimensionCodes(employeeNo: string): Promise<string[]> {
   const filters = [
-    `Staff_No eq '${odataString(employeeNo)}' and Dimension_Code eq 'DEPARTMENTS'`,
-    `StaffNo eq '${odataString(employeeNo)}' and DimensionCode eq 'DEPARTMENTS'`,
+    `Staff_No eq '${odataString(employeeNo)}'`,
+    `StaffNo eq '${odataString(employeeNo)}'`,
   ]
+  const codes = new Set<string>()
   for (const filter of filters) {
-    const rows = (await fetchOData('QyDimensionValues', { $filter: filter, $top: 1 }).catch(
+    const rows = (await fetchOData('QyDimensionValues', { $filter: filter, $top: 50 }).catch(
       () => [],
     )) as Array<Record<string, unknown>>
-    if (Array.isArray(rows) && rows.length > 0) return true
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const code = String(row.Code ?? '').trim()
+      if (code) codes.add(code)
+    }
   }
+  return [...codes]
+}
+
+function stripDomainPrefix(value: string) {
+  const trimmed = value.trim().toUpperCase()
+  const idx = trimmed.lastIndexOf('\\')
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed
+}
+
+function isTruthyFlag(value: unknown): boolean {
+  if (value === true || value === 1) return true
+  const normalized = String(value ?? '').trim().toLowerCase()
+  return normalized === 'true' || normalized === 'yes' || normalized === '1'
+}
+
+async function hasHodAssignedStaff(userID: string, employeeNo: string): Promise<boolean> {
+  const candidates = [...new Set([userID, employeeNo].map((v) => v.trim()).filter(Boolean))]
+  for (const candidate of candidates) {
+    const empRows = (await fetchOData('QyHREmployee', {
+      $filter: `Status ne 'InActive' and HODUserID eq '${odataString(candidate)}'`,
+      $top: 5,
+    }).catch(() => [])) as Array<Record<string, unknown>>
+    for (const row of Array.isArray(empRows) ? empRows : []) {
+      const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
+      if (reportEmpNo && reportEmpNo !== employeeNo) return true
+    }
+  }
+  return false
+}
+
+async function hasSupervisorDirectReports(userID: string, employeeNo: string): Promise<boolean> {
+  const candidates = [...new Set([userID, employeeNo].map((v) => v.trim()).filter(Boolean))]
+  const normalizedCandidates = new Set(candidates.map(stripDomainPrefix).filter(Boolean))
+  if (candidates.length === 0) return false
+
+  // Primary BC filter: HR-Employee."Supervisor No." = current employeeNo.
+  if (employeeNo.trim()) {
+    const bySupervisorNo = (await fetchOData('QyHREmployee', {
+      $filter: `Status ne 'InActive' and SupervisorNo eq '${odataString(employeeNo.trim())}'`,
+      $top: 5,
+    }).catch(() => [])) as Array<Record<string, unknown>>
+    for (const row of Array.isArray(bySupervisorNo) ? bySupervisorNo : []) {
+      const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
+      if (reportEmpNo && reportEmpNo !== employeeNo) return true
+    }
+  }
+
+  for (const candidate of candidates) {
+    const [setupRows, empRows] = await Promise.all([
+      fetchOData('QyUserSetup', {
+        $filter: `ApproverID eq '${odataString(candidate)}'`,
+        $top: 20,
+      }).catch(() => []),
+      fetchOData('QyHREmployee', {
+        $filter: `Status ne 'InActive' and SupervisorUserID eq '${odataString(candidate)}'`,
+        $top: 5,
+      }).catch(() => []),
+    ])
+    for (const row of Array.isArray(setupRows) ? (setupRows as Array<Record<string, unknown>>) : []) {
+      const reportEmpNo = String(row.EmployeeNo ?? '').trim()
+      const reportUserId = String(row.UserID ?? '').trim()
+      if ((reportEmpNo && reportEmpNo !== employeeNo) || (reportUserId && reportUserId !== userID)) {
+        return true
+      }
+    }
+    for (const row of Array.isArray(empRows) ? (empRows as Array<Record<string, unknown>>) : []) {
+      const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
+      if (reportEmpNo && reportEmpNo !== employeeNo) return true
+    }
+  }
+
+  // Case/domain-insensitive fallback on User Setup (e.g. HIJRA\user vs user).
+  const allSetup = (await fetchOData('QyUserSetup', { $top: 1000 }).catch(() => [])) as Array<Record<string, unknown>>
+  for (const row of Array.isArray(allSetup) ? allSetup : []) {
+    const approver = stripDomainPrefix(String(row.ApproverID ?? row.Approver_ID ?? ''))
+    if (!approver || !normalizedCandidates.has(approver)) continue
+    const reportEmpNo = String(row.EmployeeNo ?? '').trim()
+    const reportUserId = String(row.UserID ?? '').trim()
+    if ((reportEmpNo && reportEmpNo !== employeeNo) || (reportUserId && reportUserId !== userID)) {
+      return true
+    }
+  }
+
   return false
 }
 
@@ -465,18 +549,53 @@ async function buildAuthUser(employee: BcEmployee, userSetup: BcUserSetup): Prom
   const isCEO =
     employee.JobID === 'JOB_003' || config.CEO_OVERRIDE_EMPNOS.includes(employeeNo)
   const userID = String(userSetup.UserID ?? '')
-  const [isHOD, hasEntries] = await Promise.all([
-    isHeadOfDepartment(employeeNo),
+  const [hodDimensionCodes, hasHodAssigned, hasDirectReports, hasEntries] = await Promise.all([
+    fetchHodDimensionCodes(employeeNo),
+    hasHodAssignedStaff(userID, employeeNo),
+    hasSupervisorDirectReports(userID, employeeNo),
     hasApprovalEntries(userID),
   ])
+  const empRec = employee as Record<string, unknown>
+  const hasExplicitHodFlag = 'IsHOD' in empRec || 'Is_HOD' in empRec
+  const isEmployeeHodFlag = isTruthyFlag(empRec.IsHOD ?? empRec.Is_HOD)
+  const isEmployeeSupervisorFlag = isTruthyFlag(empRec.IsSupervisor ?? empRec.Supervisor)
+  const isHOD =
+    config.HOD_GRANT_ALL_AUTHENTICATED ||
+    config.HOD_OVERRIDE_EMPNOS.includes(employeeNo) ||
+    isEmployeeHodFlag ||
+    hasHodAssigned ||
+    (!hasExplicitHodFlag && hodDimensionCodes.length > 0)
+  const isSupervisor = isEmployeeSupervisorFlag || hasDirectReports
   const roles = ['staff']
+  if (isSupervisor) roles.push('lineManager')
   if (isHOD) roles.push('hod')
   if (isCEO) roles.push('ceo')
-  const department = employee.GlobalDimension1Code ?? ''
+  if (isPortalAdmin({ employeeNo })) roles.push('portalAdmin')
+  const districtCode = employeeFieldText(employee as Record<string, unknown>, ['District'])
+  const department = employeeFieldText(employee as Record<string, unknown>, [
+    'GlobalDimension2Code',
+    'Global_Dimension_2_Code',
+    'ShortcutDimension2Code',
+    'Shortcut_Dimension_2_Code',
+    'DepartmentCode',
+    'Department',
+    'District',
+    // Sector / GD1 last — only if no department/district dimension is set on the card.
+    'GlobalDimension1Code',
+    'Global_Dimension_1_Code',
+  ])
   const accountNumber = employeeAccountNoFromRecord(employee as Record<string, unknown>)
-  const gender = employee.Gender ?? ''
+  const monthlySalaryBase = employeeSalaryBaseFromRecord(employee as Record<string, unknown>)
+  const genderRaw = String(employee.Gender ?? employee.Sex ?? '').trim()
+  const genderLower = genderRaw.toLowerCase()
+  const gender =
+    genderLower === '1' || /^(m|male|man)/i.test(genderRaw)
+      ? 'Male'
+      : genderLower === '2' || /^(f|female|woman)/i.test(genderRaw)
+        ? 'Female'
+        : genderRaw
   const email = String(employee.EMail ?? employee.Email ?? '').trim()
-  const canApprove = isHOD || isCEO || Boolean(userSetup.ApproverID) || hasEntries
+  const canApprove = isHOD || isCEO || isSupervisor || Boolean(userSetup.ApproverID) || hasEntries
   const rawJobTitle = employeeFieldText(employee as Record<string, unknown>, [
     'JobTitle',
     'Job_Title',
@@ -494,13 +613,47 @@ async function buildAuthUser(employee: BcEmployee, userSetup: BcUserSetup): Prom
   const jobTitle =
     resolvedJobTitle || configuredJobTitleByEmployeeNo(employeeNo) || ''
 
+  const org = await resolveEmployeeOrgDisplayFields(employee as Record<string, unknown>, {
+    departmentName:
+      employee.DepartmentName ??
+      employeeFieldText(employee as Record<string, unknown>, [
+        'DepartmentName',
+        'Department_Name',
+        'GlobalDimension2Name',
+      ]) ??
+      '',
+    branchCode: employee.GlobalDimension3Code ?? '',
+    branchName: employee.BranchName ?? '',
+    placeOfDuty: employee.PlaceOfDuty ?? '',
+    responsibleCenter: employee.ResponsibilityCenter ?? '',
+  })
+
+  const resolvedBranchCode = org.branchCode || (employee.GlobalDimension3Code ?? '')
+  const resolvedBranchName =
+    org.branchName ||
+    (employee.Branch_Name ??
+      employee['Branch- Name'] ??
+      employee.BranchName ??
+      employee.GlobalDimension3Name ??
+      '')
+  const branchEntryNo = Number(
+    (employee as Record<string, unknown>).BranchEntryNo ??
+      (employee as Record<string, unknown>).Branch_Entry_No ??
+      0,
+  )
+  const isHeadOffice = isHeadOfficeEmployee({
+    branchCode: resolvedBranchCode,
+    branchName: resolvedBranchName,
+    branchEntryNo,
+  })
+
   return {
     employeeNo,
     name: employee.FirstName ?? employeeNo,
     displayName: displayName || employeeNo,
     userID,
     roles,
-    role: isCEO ? 'ceo' : isHOD ? 'hod' : 'staff',
+    role: isCEO ? 'ceo' : isHOD ? 'hod' : isSupervisor ? 'lineManager' : 'staff',
     email,
     phoneNumber: employee.CellPhoneNumber ?? '',
     gender,
@@ -508,10 +661,15 @@ async function buildAuthUser(employee: BcEmployee, userSetup: BcUserSetup): Prom
     userCategory: 'staff',
     isChangedPassword: Boolean(employee.ChangedPassword),
     mustChangePassword: !Boolean(employee.ChangedPassword),
-    department,
-    departmentName: employee.DepartmentName ?? department,
-    branchCode: employee.GlobalDimension2Code ?? '',
-    branchName: employee.BranchName ?? employee.GlobalDimension2Code ?? '',
+    department: org.departmentCode || districtCode || department || hodDimensionCodes[0] || '',
+    departmentName:
+      org.departmentName ||
+      org.district ||
+      (employee.DepartmentName ?? (department || hodDimensionCodes[0] || '')),
+    district: org.district || districtCode || undefined,
+    branchCode: resolvedBranchCode,
+    branchName: resolvedBranchName,
+    isHeadOffice,
     jobTitle,
     jobGrade: employee.JobGrade ?? '',
     placeOfDuty: employee.PlaceOfDuty ?? '',
@@ -519,8 +677,16 @@ async function buildAuthUser(employee: BcEmployee, userSetup: BcUserSetup): Prom
     managerEmployeeNo: employee.ManagerNo ?? employee.SupervisorNo ?? '',
     leaveBalance: employeeLeaveBalanceFromRecord(employee as Record<string, unknown>),
     responsibleCenter: employee.ResponsibilityCenter ?? '',
-    permissionDepartments: department ? [department] : [],
+    permissionDepartments: [
+      ...new Set(
+        [org.departmentCode, districtCode, department, org.district, ...hodDimensionCodes].filter(
+          (value): value is string => Boolean(String(value ?? '').trim()),
+        ),
+      ),
+    ],
     imprestNo: accountNumber,
+    ...(monthlySalaryBase > 0 ? { monthlySalaryBase } : {}),
+    isSupervisor,
     HOD: isHOD,
     CEO: isCEO,
     canApprove,
@@ -773,12 +939,49 @@ export function buildAuthRouter() {
     })
   })
 
+  const liveProfileRefreshCache = new Map<string, { user: AuthUser; at: number }>()
+  const LIVE_PROFILE_REFRESH_TTL_MS = 15_000
+
   const currentUser = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const existing = req.session.authUser!
-      const refreshed = jobTitleNeedsRefresh(existing.jobTitle)
-        ? await refreshAuthUserProfile(existing, 'full')
-        : existing
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true'
+      const cached = liveProfileRefreshCache.get(existing.employeeNo)
+
+      let refreshed: AuthUser = existing
+      if (!forceRefresh && cached && Date.now() - cached.at < LIVE_PROFILE_REFRESH_TTL_MS) {
+        refreshed = cached.user
+      } else {
+        try {
+          const [freshEmployee, freshUserSetup] = await Promise.all([
+            fetchEmployee(existing.employeeNo),
+            fetchUserSetup(existing.employeeNo),
+          ])
+          if (freshEmployee) {
+            const rebuilt = await buildAuthUser(freshEmployee, freshUserSetup ?? {})
+            refreshed = {
+              ...existing,
+              ...rebuilt,
+              isNotified: existing.isNotified,
+            }
+          }
+        } catch {
+          // If BC is transiently unreachable, keep existing session user and try lightweight enrichment.
+        }
+        if (jobTitleNeedsRefresh(refreshed.jobTitle)) {
+          refreshed = await refreshAuthUserProfile(refreshed, 'full')
+        }
+        if (!(Number(refreshed.monthlySalaryBase) > 0)) {
+          const monthlySalaryBase = await fetchEmployeeSalaryBaseFast(refreshed.employeeNo, {
+            customerNo: refreshed.imprestNo || refreshed.accountNumber,
+          })
+          if (monthlySalaryBase > 0) refreshed = { ...refreshed, monthlySalaryBase }
+        }
+        refreshed = withPortalAdminRole(refreshed)
+        liveProfileRefreshCache.set(existing.employeeNo, { user: refreshed, at: Date.now() })
+      }
+
+      refreshed = withPortalAdminRole(refreshed)
       req.session.authUser = refreshed
       res.json({ user: refreshed, token: signAuthToken(refreshed) })
     } catch (error) {

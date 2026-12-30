@@ -23,6 +23,7 @@ import { StatusBadge } from '@/components/shared/StatusBadge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useAuth } from '@/hooks/useAuth'
 import { usePermissions } from '@/hooks/usePermissions'
+import { usePortalModules } from '@/hooks/usePortalModules'
 import { approverRoles, type PortalRole } from '@/config/roles'
 import { formatCurrency, formatDateTime } from '@/utils/formatters'
 import type { PortalRequest } from '@/types/erp.types'
@@ -126,6 +127,7 @@ const tiles: DashboardTile[] = [
 
 export function Dashboard() {
   const { employee, isAuthenticated, bootstrapped } = useAuth()
+  const { isPathEnabled } = usePortalModules()
   const { has, canApprove, primaryRoleLabel, capabilitySummary, quickLinks } = usePermissions()
   const apiBase = resolveApiBaseUrl()
   const canFetchSummary =
@@ -146,9 +148,11 @@ export function Dashboard() {
         ? BACKEND_NOT_CONFIGURED
         : null
   const visibleTiles = tiles.filter((tile) => {
+    if (!isPathEnabled(tile.href)) return false
     if (tile.requiresApproval) return canApprove
     return !tile.roles || has(tile.roles)
   })
+  const visibleQuickLinks = quickLinks.filter((link) => isPathEnabled(link.href))
   const pendingCount = tileValues.pendingApprovals ?? 0
 
   const activityColumns: DataTableColumn<PortalRequest>[] = [
@@ -217,11 +221,11 @@ export function Dashboard() {
             </div>
           </div>
 
-          {quickLinks.length > 0 ? (
+          {visibleQuickLinks.length > 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
               <h2 className="mb-3 text-sm font-semibold text-[var(--portal-navy)]">Quick actions for your role</h2>
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {quickLinks.map((link) => (
+                {visibleQuickLinks.map((link) => (
                   <Link
                     key={link.href}
                     to={link.href}

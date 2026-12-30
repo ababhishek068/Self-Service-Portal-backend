@@ -57,14 +57,13 @@ export function ResetPassword() {
       subtitle={`Enter the latest token sent for ${staffNo || 'your staff account'} and choose a new password.`}
     >
       <form className="space-y-5 p-5 sm:p-6" onSubmit={submit}>
-        {sentMessage ? (
-          <div className="rounded border-l-4 border-emerald-500 bg-emerald-50 px-3 py-2 text-sm text-emerald-700" role="status">
-            {sentMessage}
-          </div>
-        ) : null}
         {error ? (
           <div className="rounded border-l-4 border-red-500 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
             {error}
+          </div>
+        ) : sentMessage ? (
+          <div className="rounded border-l-4 border-emerald-500 bg-emerald-50 px-3 py-2 text-sm text-emerald-700" role="status">
+            {sentMessage}
           </div>
         ) : null}
 

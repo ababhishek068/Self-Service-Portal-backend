@@ -5,7 +5,7 @@ import type { BadgeStatus } from '@/types/erp.types'
 const variants: Record<string, 'green' | 'red' | 'yellow' | 'gray' | 'blue' | 'orange'> = {
   Approved: 'green',
   Pass: 'green',
-  Posted: 'red',
+  Posted: 'green',
   Synced: 'green',
   Rejected: 'red',
   Fail: 'red',

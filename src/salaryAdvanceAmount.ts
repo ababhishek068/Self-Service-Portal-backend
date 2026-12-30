@@ -89,6 +89,35 @@ export function salaryAdvanceLinesTotal(lines: ODataRecord[], header: ODataRecor
   )
 }
 
+/** Lightweight amount for approval queue — no line fetch; uses requester payroll salary. */
+export async function resolveSalaryAdvanceQueueAmount(
+  header: ODataRecord,
+  lines: ODataRecord[] = [],
+) {
+  const percentage = resolveSalaryAdvancePercentage(lines[0] ?? {}, header)
+  if (percentage <= 0) return 0
+
+  const staffNo = String(
+    header.StaffID ??
+      header.Staff_ID ??
+      header.StaffNo ??
+      header.Staff_No ??
+      header.EmployeeNo ??
+      header.Employee_No ??
+      '',
+  ).trim()
+  if (!staffNo) return 0
+
+  const customerNo = String(header.CustomerNo ?? header.Customer_No ?? '').trim()
+  const salaryBase = await fetchEmployeeSalaryBaseForAdvance(
+    staffNo,
+    { customerNo, header, lines },
+    { skipDocumentHints: true },
+  )
+  if (salaryBase <= 0) return 0
+  return Math.round(((salaryBase * percentage) / 100) * 100) / 100
+}
+
 /** Resolve display amounts for salary-advance lines when BC leaves Amount at zero on drafts. */
 export async function enrichSalaryAdvanceLines(
   header: ODataRecord,
@@ -112,15 +141,20 @@ export async function enrichSalaryAdvanceLines(
             header,
             lines,
           },
-          { fast: context.fast },
+          { fast: context.fast, skipDocumentHints: true },
         )
 
   const headerForMapping = injectSalaryAdvanceSalaryHint(header, salaryBase)
   let mappedLines = lines.map((line) => mapSalaryAdvanceLine(line, headerForMapping))
 
-  if (salaryAdvanceLinesTotal(mappedLines as ODataRecord[], headerForMapping) <= 0 && lines.length > 0) {
+  if (lines.length > 0) {
     const percentage = resolveSalaryAdvancePercentage(lines[0] as ODataRecord, header)
-    if (percentage > 0) {
+    if (percentage > 0 && salaryBase > 0) {
+      mappedLines = applySalaryAdvanceComputedAmount(lines, headerForMapping, salaryBase)
+    } else if (
+      salaryAdvanceLinesTotal(mappedLines as ODataRecord[], headerForMapping) <= 0 &&
+      percentage > 0
+    ) {
       let soapAmount = 0
       if (!context.skipSoap && context.docNo) {
         soapAmount = await fetchSalaryAdvanceAmountViaSoap({
@@ -132,8 +166,6 @@ export async function enrichSalaryAdvanceLines(
       }
       if (soapAmount > 0) {
         mappedLines = lines.map((line) => stampAdvanceAmount(line, soapAmount))
-      } else if (salaryBase > 0) {
-        mappedLines = applySalaryAdvanceComputedAmount(lines, headerForMapping, salaryBase)
       }
     }
   }

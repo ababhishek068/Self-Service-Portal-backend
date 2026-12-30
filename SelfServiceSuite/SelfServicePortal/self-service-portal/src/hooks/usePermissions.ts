@@ -40,6 +40,7 @@ export function usePermissions() {
       canApprove,
       isCEO: roles.includes('ceo'),
       isHOD: roles.includes('hod'),
+      isSupervisor: roles.includes('lineManager') || Boolean(employee?.isSupervisor),
       isFinance: roles.includes('finance'),
       isHR: roles.includes('hr'),
       canViewLeaveBalanceReport: hasAnyRole(roles, leaveBalanceReportRoles),
@@ -51,5 +52,5 @@ export function usePermissions() {
         link.href === '/approvals' ? canApprove : hasAnyRole(roles, link.roles),
       ),
     }
-  }, [employee?.canApprove, employee?.roles])
+  }, [employee?.canApprove, employee?.isSupervisor, employee?.roles])
 }

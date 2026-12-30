@@ -18,6 +18,9 @@ export function Login() {
   const [staffNo, setStaffNo] = useState('')
   const [password, setPassword] = useState('')
   const [localError, setLocalError] = useState<string | null>(null)
+  const [passwordResetNotice, setPasswordResetNotice] = useState<string | null>(
+    () => (location.state as { passwordResetMessage?: string } | null)?.passwordResetMessage ?? null,
+  )
   const [dialogOpen, setDialogOpen] = useState(false)
   const [selectedMode, setSelectedMode] = useState<SignInMode>(() => {
     try {
@@ -33,6 +36,12 @@ export function Login() {
       navigate('/', { replace: true })
     }
   }, [bootstrapped, isAuthenticated, navigate])
+
+  useEffect(() => {
+    if (location.state && 'passwordResetMessage' in (location.state as object)) {
+      window.history.replaceState({}, document.title)
+    }
+  }, [location.state])
 
   useEffect(() => {
     if (!dialogOpen) return
@@ -52,6 +61,7 @@ export function Login() {
     }
     setDialogOpen(false)
     setLocalError(null)
+    setPasswordResetNotice(null)
 
     if (mode === 'ad') {
       setLocalError('Active Directory sign-in is not configured yet. Choose Application User or BC365 User.')
@@ -68,6 +78,7 @@ export function Login() {
   const handleFormSubmit = (event: FormEvent) => {
     event.preventDefault()
     setLocalError(null)
+    setPasswordResetNotice(null)
 
     if (!staffNo.trim() || !password) {
       setLocalError('Staff number and password are required.')
@@ -78,8 +89,6 @@ export function Login() {
   }
 
   const displayError = localError ?? error
-  const passwordResetMessage =
-    (location.state as { passwordResetMessage?: string } | null)?.passwordResetMessage
   const selectedLabel =
     signInModeOptions.find((option) => option.id === selectedMode)?.label ?? signInModeOptions[0].label
 
@@ -118,14 +127,13 @@ export function Login() {
           </div>
 
           <form className="space-y-4 p-4 sm:p-6" onSubmit={handleFormSubmit}>
-            {passwordResetMessage ? (
-              <div className="rounded border-l-4 border-emerald-500 bg-emerald-50 px-3 py-2 text-sm text-emerald-700" role="status">
-                {passwordResetMessage}
-              </div>
-            ) : null}
             {displayError ? (
               <div className="rounded border-l-4 border-red-500 bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
                 {displayError}
+              </div>
+            ) : passwordResetNotice ? (
+              <div className="rounded border-l-4 border-emerald-500 bg-emerald-50 px-3 py-2 text-sm text-emerald-700" role="status">
+                {passwordResetNotice}
               </div>
             ) : null}
 
@@ -136,7 +144,11 @@ export function Login() {
                 autoComplete="username"
                 inputMode="text"
                 value={staffNo}
-                onChange={(event) => setStaffNo(event.target.value)}
+                onChange={(event) => {
+                  setStaffNo(event.target.value)
+                  if (localError) setLocalError(null)
+                  if (passwordResetNotice) setPasswordResetNotice(null)
+                }}
                 disabled={submitting}
                 required
               />
@@ -149,7 +161,11 @@ export function Login() {
                 type="password"
                 autoComplete="current-password"
                 value={password}
-                onChange={(event) => setPassword(event.target.value)}
+                onChange={(event) => {
+                  setPassword(event.target.value)
+                  if (localError) setLocalError(null)
+                  if (passwordResetNotice) setPasswordResetNotice(null)
+                }}
                 disabled={submitting}
                 required
               />

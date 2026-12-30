@@ -211,10 +211,22 @@ export function statusFromBc(raw: string) {
   return raw.trim() || 'Open'
 }
 
-/** ESS transfer orders use ApprovalStatus; leave uses the same when Status stays Open. */
+/**
+ * Transfer orders keep their workflow state on ApprovalStatus.
+ * Leave Status is the document state (Open / Pending Approval / Approved).
+ * The separate leave "Approval Status" option is only Open/Approved/Posted and
+ * must not hide Pending Approval.
+ */
 export function documentStatusFromBc(row: ODataRecord, requestType: PortalModuleKey) {
-  if (requestType === 'transferOrder' || requestType === 'leave') {
+  if (requestType === 'transferOrder') {
     return text(row, ['ApprovalStatus', 'Approval_Status', 'Status', 'DocumentStatus'])
+  }
+  if (requestType === 'leave') {
+    const approvalStatus = text(row, ['ApprovalStatus', 'Approval_Status']).trim().toLowerCase()
+    if (approvalStatus === 'pending approval' || approvalStatus === 'pending') {
+      return text(row, ['ApprovalStatus', 'Approval_Status'])
+    }
+    return text(row, ['Status', 'DocumentStatus', 'ApprovalStatus', 'Approval_Status'])
   }
   return text(row, ['Status', 'DocumentStatus', 'ApprovalStatus'])
 }
@@ -349,18 +361,6 @@ function leaveApprovalEntryIsActive(entry: ODataRecord) {
   return rawStatus.includes('pending')
 }
 
-function leaveApprovalEntryTimestamp(entry: ODataRecord) {
-  const raw = text(entry, [
-    'DateTimeSentforApproval',
-    'Date_Time_Sent_for_Approval',
-    'DateTimeSentForApproval',
-    'CreatedDateTime',
-    'Created_Date_Time',
-  ])
-  const parsed = Date.parse(raw)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
 function leaveApprovalEntryNumber(entry: ODataRecord) {
   const parsed = Number(text(entry, ['EntryNo', 'Entry_No']))
   return Number.isFinite(parsed) ? parsed : null
@@ -436,28 +436,55 @@ export function currentLeaveApplicationApprovalEntries(
  * Approval Entry retains every submission/cancellation cycle for a document.
  * Use only the newest cycle when resolving the current leave state.
  */
+function leaveApprovalEntrySequence(entry: ODataRecord) {
+  const parsed = Number(text(entry, ['SequenceNo', 'Sequence_No']))
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+function leaveApprovalEntryClosedCycle(entry: ODataRecord) {
+  const status = text(entry, ['Status']).trim().toLowerCase()
+  return (
+    status === 'canceled' ||
+    status === 'cancelled' ||
+    status === 'rejected' ||
+    status === 'approved'
+  )
+}
+
+/**
+ * Approval Entry keeps every send/cancel cycle, and BC does not stamp the same
+ * DateTime Sent for Approval on every sequence. Keep the whole current workflow
+ * (every approver in the hierarchy). Drop only a previous cycle.
+ */
 export function latestLeaveApprovalCycleEntries(entries: ODataRecord[]) {
   if (entries.length <= 1) return [...entries]
 
-  const timed = entries
-    .map((entry) => ({ entry, timestamp: leaveApprovalEntryTimestamp(entry) }))
-    .filter((item): item is { entry: ODataRecord; timestamp: number } => item.timestamp !== null)
-  if (timed.length > 0) {
-    const latestTimestamp = Math.max(...timed.map((item) => item.timestamp))
-    return timed
-      .filter((item) => item.timestamp === latestTimestamp)
-      .map((item) => item.entry)
+  const ordered = [...entries].sort((left, right) => {
+    const leftNo = leaveApprovalEntryNumber(left)
+    const rightNo = leaveApprovalEntryNumber(right)
+    if (leftNo === null && rightNo === null) return 0
+    if (leftNo === null) return 1
+    if (rightNo === null) return -1
+    return leftNo - rightNo
+  })
+
+  let cycleStart = 0
+  for (let index = 1; index < ordered.length; index += 1) {
+    const previous = ordered[index - 1]!
+    const current = ordered[index]!
+    const previousSequence = leaveApprovalEntrySequence(previous)
+    const sequence = leaveApprovalEntrySequence(current)
+    if (
+      sequence === 1 &&
+      previousSequence !== null &&
+      (previousSequence > 1 || leaveApprovalEntryClosedCycle(previous))
+    ) {
+      cycleStart = index
+    }
   }
 
-  const numbered = entries
-    .map((entry) => ({ entry, entryNo: leaveApprovalEntryNumber(entry) }))
-    .filter((item): item is { entry: ODataRecord; entryNo: number } => item.entryNo !== null)
-  if (numbered.length > 0) {
-    const latestEntryNo = Math.max(...numbered.map((item) => item.entryNo))
-    return numbered.filter((item) => item.entryNo === latestEntryNo).map((item) => item.entry)
-  }
-
-  return [...entries]
+  const currentCycle = ordered.slice(cycleStart)
+  return currentCycle.length > 0 ? currentCycle : [...entries]
 }
 
 function leaveApprovalCycleStatus(entries: ODataRecord[]) {
@@ -474,11 +501,13 @@ function leaveApprovalCycleStatus(entries: ODataRecord[]) {
 }
 
 function leaveHeaderTerminalStatus(row: ODataRecord) {
-  for (const key of ['Status', 'DocumentStatus', 'ApprovalStatus', 'Approval_Status']) {
-    const raw = row[key]
-    if (raw === undefined || raw === null || String(raw).trim() === '') continue
-    const mapped = statusFromBc(String(raw))
-    if (mapped === 'Approved' || mapped === 'Rejected' || mapped === 'Cancelled') return mapped
+  const documentStatus = statusFromBc(text(row, ['Status', 'DocumentStatus']))
+  // Pending Approval on the leave header wins. The other Approval Status
+  // option can already say Approved while the direct approver has not acted.
+  if (documentStatus === 'Pending Approval') return ''
+  if (documentStatus === 'Posted') return 'Approved'
+  if (documentStatus === 'Approved' || documentStatus === 'Rejected' || documentStatus === 'Cancelled') {
+    return documentStatus
   }
   return ''
 }
@@ -521,6 +550,11 @@ function leaveHeaderSignalsPending(row: ODataRecord) {
  * approval entries). BC is the single source of truth — nothing is stored locally.
  */
 export function resolveLeaveStatus(row: ODataRecord, approvalEntries: ODataRecord[] = []) {
+  const documentStatus = statusFromBc(text(row, ['Status', 'DocumentStatus']))
+  // The employee has sent the leave and it is waiting. Do not show Approved
+  // just because an approval entry or the Approval Status option says so.
+  if (documentStatus === 'Pending Approval') return 'Pending Approval'
+
   const headerTerminal = leaveHeaderTerminalStatus(row)
   if (headerTerminal) return headerTerminal
 

@@ -10,7 +10,8 @@ export const listTransferOrders = () => listModuleRequests(transferConfig)
 
 export const createMaintenanceRequest = (payload: MaintenanceRequestForm) => {
   const isVehicleService = payload.requestType === '2'
-  const { requestorName: _requestorName, ...body } = payload
+  const body = { ...payload }
+  delete (body as Partial<MaintenanceRequestForm>).requestorName
   return createModuleRequest(maintenanceConfig, {
     ...body,
     // A vehicle is also a Fixed Asset in BC. Vehicle service therefore keeps

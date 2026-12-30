@@ -345,7 +345,7 @@ export const transportHeaderSchema = z.object({
   commencement: z.string().min(2, 'Trip origin / starting location is required'),
   destination: z.string().min(1, 'Destination is required'),
   dateOfTrip: dateField,
-  responsibilityCenter: z.string().min(1, 'Responsibility center is required'),
+  responsibilityCenter: optionalText,
   noOfDays: z.coerce.number().positive('No. of days is required'),
   noOfPassengers: z.coerce.number().positive('No. of passengers is required'),
   purpose: z.string().min(3, 'Purpose of the trip is required'),
@@ -617,7 +617,11 @@ export const trainingRequestSchema = z
     quarter: z.string().min(1, 'Quarter is required'),
     priority: z.string().min(1, 'Priority is required'),
     vendor: optionalText,
-    estimatedBudget: z.coerce.number().min(0).default(0),
+    estimatedBudget: z.preprocess((value) => {
+      if (value === undefined || value === null) return 0
+      const raw = String(value).replace(/[^0-9.-]/g, '').trim()
+      return raw === '' ? 0 : Number(raw)
+    }, z.number().min(0, 'Estimated budget cannot be negative').default(0)),
     remark: optionalText,
   })
   .superRefine((data, ctx) => {

@@ -17,6 +17,8 @@ export type PortalRole =
   | 'ictAdmin'
   | 'audit'
   | 'ceo'
+  /** SSP Administration (module toggles + audit log), from PORTAL_ADMIN_EMPNOS on the backend. */
+  | 'portalAdmin'
 
 /** Every authenticated user is at least a staff member. */
 export const DEFAULT_ROLE: PortalRole = 'staff'
@@ -31,12 +33,13 @@ export const allRoles: PortalRole[] = [
   'ictAdmin',
   'audit',
   'ceo',
+  'portalAdmin',
 ]
 
 /** Human-readable label for each role (shown in the UI). */
 export const roleLabels: Record<PortalRole, string> = {
   staff: 'Staff',
-  lineManager: 'Line Manager',
+  lineManager: 'Supervisor / Line Manager',
   hod: 'Head of Department',
   finance: 'Finance',
   hr: 'HR',
@@ -44,6 +47,7 @@ export const roleLabels: Record<PortalRole, string> = {
   ictAdmin: 'ICT Admin',
   audit: 'Audit',
   ceo: 'CEO',
+  portalAdmin: 'Portal Admin',
 }
 
 /** Short label for compact spaces such as the top bar badge. */
@@ -57,6 +61,7 @@ export const roleShortLabels: Record<PortalRole, string> = {
   ictAdmin: 'ICT',
   audit: 'Audit',
   ceo: 'CEO',
+  portalAdmin: 'Admin',
 }
 
 /**
@@ -103,6 +108,9 @@ const roleAliases: Record<string, PortalRole> = {
   ceo: 'ceo',
   executive: 'ceo',
   exec: 'ceo',
+  portaladmin: 'portalAdmin',
+  'portal admin': 'portalAdmin',
+  sspadmin: 'portalAdmin',
 }
 
 function normaliseRoleToken(value: string): PortalRole | null {
@@ -116,6 +124,7 @@ function normaliseRoleToken(value: string): PortalRole | null {
 interface RoleSource {
   roles?: string[] | null
   role?: string | null
+  isSupervisor?: boolean
   HOD?: boolean
   CEO?: boolean
 }
@@ -138,6 +147,7 @@ export function deriveRoles(source: RoleSource): PortalRole[] {
   }
 
   // Legacy flags as a fallback so existing backends keep working.
+  if (source.isSupervisor) collected.add('lineManager')
   if (source.HOD) collected.add('hod')
   if (source.CEO) collected.add('ceo')
 
@@ -157,6 +167,6 @@ export function canApprove(userRoles: PortalRole[] | undefined): boolean {
 /** The most senior role a user holds — used for the single role badge. */
 export function primaryRole(userRoles: PortalRole[] | undefined): PortalRole {
   if (!userRoles?.length) return DEFAULT_ROLE
-  const seniority: PortalRole[] = ['ceo', 'hod', 'finance', 'hr', 'procurement', 'ictAdmin', 'audit', 'lineManager', 'staff']
+  const seniority: PortalRole[] = ['ceo', 'hod', 'finance', 'hr', 'procurement', 'ictAdmin', 'audit', 'lineManager', 'portalAdmin', 'staff']
   return seniority.find((role) => userRoles.includes(role)) ?? DEFAULT_ROLE
 }

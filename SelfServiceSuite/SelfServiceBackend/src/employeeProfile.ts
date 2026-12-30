@@ -107,6 +107,59 @@ export function employeeAccountNoFromRecord(record: Record<string, unknown>) {
   return employeeFieldText(record, EMPLOYEE_ACCOUNT_NO_FIELDS)
 }
 
+/**
+ * Mirrors BC AL IsHeadOfficeDesignation() in HRLeaveApplication / HRAttendanceLedger:
+ * recognizes HO, HQ, and Head Office (ignoring case, spaces, and punctuation).
+ */
+export function isHeadOfficeDesignation(location: unknown): boolean {
+  const normalized = String(location ?? '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '')
+  return normalized === 'HO' || normalized === 'HQ' || normalized === 'HEADOFFICE'
+}
+
+/**
+ * Mirrors BC AL IsHeadOfficeEmployee() / IsHeadOfficeStaff():
+ *  - Explicit HO / HQ / Head Office branch code or name → true
+ *  - Any other non-blank branch code, branch name, or Branch Entry No. > 0 → false
+ *  - All branch fields blank → true (Head Office staff)
+ */
+export function isHeadOfficeEmployee(input: {
+  branchCode?: unknown
+  branchName?: unknown
+  branchEntryNo?: unknown
+}): boolean {
+  const branchCode = String(input.branchCode ?? '').trim()
+  const branchName = String(input.branchName ?? '').trim()
+  const branchEntryNo = Number(input.branchEntryNo ?? 0)
+  if (isHeadOfficeDesignation(branchCode) || isHeadOfficeDesignation(branchName)) {
+    return true
+  }
+  if (branchCode || branchName || (Number.isFinite(branchEntryNo) && branchEntryNo > 0)) {
+    return false
+  }
+  return true
+}
+
+export function isHeadOfficeFromEmployeeRecord(record: Record<string, unknown>): boolean {
+  return isHeadOfficeEmployee({
+    branchCode: employeeFieldText(record, [
+      'GlobalDimension3Code',
+      'Global_Dimension_3_Code',
+      'BranchCode',
+      'Branch_Code',
+    ]),
+    branchName: employeeFieldText(record, [
+      'Branch_Name',
+      'Branch- Name',
+      'BranchName',
+      'GlobalDimension3Name',
+      'Global_Dimension_3_Name',
+    ]),
+    branchEntryNo: record.BranchEntryNo ?? record.Branch_Entry_No ?? 0,
+  })
+}
+
 export const EMPLOYEE_SALARY_BASE_FIELDS = [
   'BasicSalary',
   'Basic_Salary',

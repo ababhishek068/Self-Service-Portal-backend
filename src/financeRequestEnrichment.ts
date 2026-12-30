@@ -328,7 +328,9 @@ export type FinanceEnrichmentHints = {
   imprestNo?: string
 }
 
-export function isFinanceDetailModule(module: string): module is PortalModuleKey {
+export function isFinanceDetailModule(
+  module: string,
+): module is 'imprest' | 'imprestSurrender' | 'staffClaim' | 'pettyCash' {
   return FINANCE_DETAIL_MODULES.has(module as PortalModuleKey)
 }
 

@@ -32,7 +32,20 @@ export interface AssignedAsset {
   status: string
 }
 
+export interface JobResponsibility {
+  code: string
+  jobId: string
+  description: string
+  remarks: string
+  startDate: string
+  endDate: string
+}
+
 export interface EmployeeProfileDetails {
+  fullName?: string
+  email?: string
+  placeOfDuty?: string
+  responsibleCenter?: string
   jobTitle?: string
   departmentName?: string
   departmentCode?: string
@@ -66,6 +79,7 @@ export interface EmployeeProfileDetails {
   employmentHistory: EmploymentRecord[]
   qualifications: Qualification[]
   assignedAssets: AssignedAsset[]
+  jobResponsibilities?: JobResponsibility[]
 }
 
 export const defaultProfileDetails: EmployeeProfileDetails = {

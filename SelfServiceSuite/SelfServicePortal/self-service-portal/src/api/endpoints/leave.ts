@@ -122,6 +122,7 @@ export async function fetchRelievers(): Promise<Array<{ value: string; label: st
 export interface LeaveDates {
   endDate: string
   returnDate: string
+  returnSession?: 'Morning' | 'Afternoon' | ''
   isWeekend: boolean
 }
 
@@ -330,14 +331,25 @@ export async function fetchLeaveApprovalRoute(): Promise<PortalRequest['approval
   return steps
 }
 
+export async function listTeamMembersForStatement(): Promise<
+  Array<{ employeeNo: string; employee: string }>
+> {
+  requireAuthApiUrl()
+  const { rows } = await authGet<{ rows: Array<{ employeeNo: string; employee: string }> }>(
+    '/api/hod/department-staff',
+  )
+  return Array.isArray(rows) ? rows : []
+}
+
 export async function downloadLeaveStatement(
   leaveType: string,
   onProgress?: (progress: number) => void,
   viewer?: Window | null,
+  employeeNo?: string,
 ): Promise<void> {
   requireAuthApiUrl()
   const response = await authHttp.get<Blob>('/api/leave/statement', {
-    params: { leaveType },
+    params: { leaveType, ...(employeeNo ? { employeeNo } : {}) },
     responseType: 'blob',
     onDownloadProgress: (event) => {
       if (event.total) onProgress?.(Math.min(95, Math.round((event.loaded / event.total) * 95)))
@@ -353,7 +365,7 @@ export async function downloadLeaveStatement(
   // Still save a copy to the user's Downloads folder.
   const link = document.createElement('a')
   link.href = url
-  link.download = `leave-statement-${leaveType}.pdf`
+  link.download = `leave-statement-${employeeNo ? `${employeeNo}-` : ''}${leaveType}.pdf`
   document.body.appendChild(link)
   link.click()
   link.remove()

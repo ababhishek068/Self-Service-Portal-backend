@@ -78,6 +78,15 @@ const envSchema = z.object({
     (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined),
     z.string().optional(),
   ),
+  /** Employee figures (card leave balance) codeunit — CuPortalEmployeeData.GetLeaveBalance. */
+  BC_SOAP_EMPLOYEE_DATA_CODEUNIT_URL: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined),
+    z.string().url().optional(),
+  ),
+  BC_SOAP_EMPLOYEE_DATA_NAMESPACE: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined),
+    z.string().optional(),
+  ),
   BC_SOAP_ATTACHMENTS_CODEUNIT_URL: z.preprocess(
     (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined),
     z.string().url().optional(),
@@ -98,10 +107,13 @@ const envSchema = z.object({
   BC_DOMAIN: z.string().optional().default(''),
   BC_NAV_USER: z.string().optional().default(''),
   BC_NAV_PASSWORD: z.string().optional().default(''),
+  /** IANA timezone for attendance clocks (HIJRA Ethiopia = Africa/Addis_Ababa, UTC+3). */
+  BC_COMPANY_TIMEZONE: z.string().optional().default('Africa/Addis_Ababa'),
 
   SESSION_SECRET: z.string().min(1).default('hijra-self-service-dev-secret-change-me'),
   JWT_SECRET: z.string().min(32).default('hijra-self-service-jwt-dev-secret-change-me'),
-  JWT_TTL_SECONDS: z.coerce.number().int().positive().default(60 * 60 * 8),
+  // 2-hour hard token expiry; the portal also enforces 10-min idle auto-logout.
+  JWT_TTL_SECONDS: z.coerce.number().int().positive().default(60 * 60 * 2),
   LOG_API_REQUESTS: z
     .string()
     .optional()
@@ -128,6 +140,21 @@ const envSchema = z.object({
 
   HOD_OVERRIDE_EMPNOS: csvList,
   CEO_OVERRIDE_EMPNOS: csvList,
+  /** Employee Nos allowed to open the SSP Administration area (module toggles + audit log). */
+  PORTAL_ADMIN_EMPNOS: csvList,
+  /**
+   * Folder for module settings and the module audit log. Blank uses
+   * %ProgramData%\HijraSSP\port-<PORT> on Windows (survives suite upgrades) or ./data elsewhere.
+   */
+  PORTAL_DATA_DIR: z.string().optional().default(''),
+  /** How often open portal sessions re-read module visibility (seconds). */
+  PORTAL_MODULES_REFRESH_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
+  /**
+   * Optional allow-list of HR employee Nos who can be assigned as maintenance technicians
+   * even when Job Title does not match technician/mechanic/facilities patterns.
+   * Example: 018,002,E0083
+   */
+  BC_MAINTENANCE_TECHNICIAN_EMPNOS: csvList,
   /** Extra BC OData page names for employee/job title resolution (comma-separated). */
   BC_EMPLOYEE_ODATA_EXTRA_SERVICES: csvList,
   BC_JOB_ODATA_EXTRA_SERVICES: csvList,

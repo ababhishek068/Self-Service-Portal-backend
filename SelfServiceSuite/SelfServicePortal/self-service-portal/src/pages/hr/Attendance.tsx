@@ -31,23 +31,58 @@ function attendanceHours(value?: string) {
   return Number.isFinite(numeric) ? numeric.toFixed(2) : raw
 }
 
+function lateInLabel(row: AttendanceRow) {
+  if (!isRecordedAttendanceTime(row.timeIn)) return '—'
+  const mins = Number(row.minLate ?? 0)
+  if (row.lateArrival || mins > 0) {
+    return mins > 0 ? `Late ${mins} min` : 'Late'
+  }
+  return 'On time'
+}
+
+function earlyOutLabel(row: AttendanceRow) {
+  if (!isRecordedAttendanceTime(row.timeOut)) return '—'
+  const mins = Number(row.earlyDepartureMin ?? 0)
+  if (row.earlyDeparture || mins > 0) {
+    return mins > 0 ? `Early ${mins} min` : 'Early'
+  }
+  return row.isSaturdayHalfDay ? 'On time (HO Half-Day)' : 'On time'
+}
+
+function lateOutLabel(row: AttendanceRow) {
+  if (!isRecordedAttendanceTime(row.timeOut)) return '—'
+  const mins = Number(row.lateDepartureMin ?? 0)
+  if (row.lateDeparture || mins > 0) {
+    return mins > 0 ? `Late ${mins} min` : 'Late'
+  }
+  return 'On time'
+}
+
 export function Attendance() {
-  const { isHOD } = usePermissions()
+  const { isHOD, isSupervisor, isCEO } = usePermissions()
+  const canViewTeamAttendance = isHOD || isSupervisor || isCEO
   const queryClient = useQueryClient()
   const [confirmSignOut, setConfirmSignOut] = useState(false)
   const [lastMacAddress, setLastMacAddress] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [teamSearch, setTeamSearch] = useState('')
+  const [activeTab, setActiveTab] = useState<'team' | 'mine'>(canViewTeamAttendance ? 'team' : 'mine')
+  const [selectedMember, setSelectedMember] = useState<{ employeeNo: string; staffName: string } | null>(null)
   const toast = useToast()
 
   const attendanceQuery = useQuery({
     queryKey: ['attendance', 'mine'],
-    queryFn: listAttendanceRecords,
+    queryFn: () => listAttendanceRecords(),
+  })
+  const memberHistoryQuery = useQuery({
+    queryKey: ['attendance', 'member', selectedMember?.employeeNo ?? ''],
+    queryFn: () => listAttendanceRecords(selectedMember?.employeeNo),
+    enabled: Boolean(selectedMember?.employeeNo),
   })
   const teamAttendanceQuery = useQuery({
     queryKey: ['attendance', 'team'],
     queryFn: listTeamAttendanceRecords,
-    enabled: isHOD,
+    enabled: canViewTeamAttendance,
     staleTime: 15_000,
     refetchInterval: 60_000,
   })
@@ -72,14 +107,29 @@ export function Attendance() {
       signedIn: hodTeamRows.filter((row) => attendanceStatus(row) === 'Signed In').length,
       signedOut: hodTeamRows.filter((row) => attendanceStatus(row) === 'Signed Out').length,
       notSignedIn: hodTeamRows.filter((row) => attendanceStatus(row) === 'Not Signed In').length,
+      lateIn: hodTeamRows.filter((row) => Boolean(row.lateArrival || (row.minLate ?? 0) > 0)).length,
+      earlyOut: hodTeamRows.filter((row) => Boolean(row.earlyDeparture || (row.earlyDepartureMin ?? 0) > 0)).length,
+      lateOut: hodTeamRows.filter((row) => Boolean(row.lateDeparture || (row.lateDepartureMin ?? 0) > 0)).length,
     }),
     [hodTeamRows],
   )
   const now = new Date()
-  const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  const todayKey = now.toLocaleDateString('en-CA', { timeZone: 'Africa/Addis_Ababa' })
+  const yesterdayKey = new Date(now.getTime() - 24 * 60 * 60 * 1000).toLocaleDateString('en-CA', {
+    timeZone: 'Africa/Addis_Ababa',
+  })
   const todayRecord = rows.find((row) => row.date.slice(0, 10) === todayKey)
   const signedInToday = isRecordedAttendanceTime(todayRecord?.timeIn)
   const signedOutToday = isRecordedAttendanceTime(todayRecord?.timeOut)
+  const openPreviousRecord = !todayRecord
+    ? rows.find(
+        (row) =>
+          row.date.slice(0, 10) === yesterdayKey &&
+          isRecordedAttendanceTime(row.timeIn) &&
+          !isRecordedAttendanceTime(row.timeOut),
+      )
+    : undefined
+  const canSignOut = (signedInToday && !signedOutToday) || Boolean(openPreviousRecord)
 
   const signIn = async () => {
     setSubmitting(true)
@@ -124,11 +174,26 @@ export function Attendance() {
       const signedAt = result.timeOut || new Date().toISOString()
       queryClient.setQueryData<AttendanceRow[]>(['attendance', 'mine'], (rows) => {
         const list = [...(rows ?? [])]
-        const index = list.findIndex((row) => row.date.slice(0, 10) === todayKey)
+        const targetIndex = list.findIndex((row) => row.date.slice(0, 10) === todayKey)
+        const index =
+          targetIndex >= 0
+            ? targetIndex
+            : list.findIndex(
+                (row) =>
+                  row.date.slice(0, 10) === yesterdayKey &&
+                  isRecordedAttendanceTime(row.timeIn) &&
+                  !isRecordedAttendanceTime(row.timeOut),
+              )
         if (index < 0) return list
         list[index] = {
           ...list[index],
           timeOut: signedAt,
+          checkOutDate: result.checkOutDate || todayKey,
+          earlyDeparture: result.earlyDeparture ?? list[index].earlyDeparture,
+          earlyDepartureMin: result.earlyDepartureMin ?? list[index].earlyDepartureMin,
+          lateDeparture: result.lateDeparture ?? list[index].lateDeparture,
+          lateDepartureMin: result.lateDepartureMin ?? list[index].lateDepartureMin,
+          comments: result.comments || list[index].comments,
           status: 'Signed Out',
         }
         return list
@@ -144,18 +209,53 @@ export function Attendance() {
   }
 
   const columns: DataTableColumn<AttendanceRow>[] = [
-    { id: 'date', header: 'Date', cell: (row) => row.date },
+    {
+      id: 'date',
+      header: 'Date',
+      cell: (row) => (row.isSaturdayHalfDay ? `${row.date} (Sat HO Half-Day)` : row.date),
+    },
     { id: 'staff', header: 'Staff Name', cell: (row) => row.staffName },
     { id: 'status', header: 'Status', cell: (row) => <StatusBadge status={attendanceStatus(row)} /> },
     { id: 'in', header: 'Time In', cell: (row) => formatAttendanceClock(row.timeIn) },
     { id: 'out', header: 'Time Out', cell: (row) => formatAttendanceClock(row.timeOut) },
     { id: 'hours', header: 'Hours Worked', cell: (row) => attendanceHours(row.hoursWorked) },
     {
+      id: 'lateIn',
+      header: 'Late In',
+      cell: (row) => (
+        <span className={row.lateArrival || (row.minLate ?? 0) > 0 ? 'font-medium text-amber-700' : 'text-slate-600'}>
+          {lateInLabel(row)}
+        </span>
+      ),
+    },
+    {
+      id: 'earlyOut',
+      header: 'Early Out',
+      cell: (row) => (
+        <span className={row.earlyDeparture || (row.earlyDepartureMin ?? 0) > 0 ? 'font-medium text-amber-700' : 'text-slate-600'}>
+          {earlyOutLabel(row)}
+        </span>
+      ),
+    },
+    {
+      id: 'lateOut',
+      header: 'Late Sign-Out',
+      cell: (row) => (
+        <span className={row.lateDeparture || (row.lateDepartureMin ?? 0) > 0 ? 'font-medium text-amber-700' : 'text-slate-600'}>
+          {lateOutLabel(row)}
+        </span>
+      ),
+    },
+    {
       id: 'mac',
       header: 'MAC Address',
       cell: (row) => formatAttendanceMac(row.macAddress || row.location),
     },
-    { id: 'comments', header: 'Comments', cell: (row) => row.comments },
+    {
+      id: 'comments',
+      header: 'Comments',
+      cell: (row) => String(row.comments || '').replace(/early by -(\d+) minutes/gi, 'early by $1 minutes'),
+    },
   ]
 
   const teamColumns: DataTableColumn<AttendanceRow>[] = [
@@ -179,11 +279,60 @@ export function Attendance() {
       cell: (row) => attendanceHours(row.hoursWorked),
     },
     {
+      id: 'lateIn',
+      header: 'Late In',
+      cell: (row) => (
+        <span className={row.lateArrival || (row.minLate ?? 0) > 0 ? 'font-medium text-amber-700' : 'text-slate-600'}>
+          {lateInLabel(row)}
+        </span>
+      ),
+    },
+    {
+      id: 'earlyOut',
+      header: 'Early Out',
+      cell: (row) => (
+        <span className={row.earlyDeparture || (row.earlyDepartureMin ?? 0) > 0 ? 'font-medium text-amber-700' : 'text-slate-600'}>
+          {earlyOutLabel(row)}
+        </span>
+      ),
+    },
+    {
+      id: 'lateOut',
+      header: 'Late Sign-Out',
+      cell: (row) => (
+        <span className={row.lateDeparture || (row.lateDepartureMin ?? 0) > 0 ? 'font-medium text-amber-700' : 'text-slate-600'}>
+          {lateOutLabel(row)}
+        </span>
+      ),
+    },
+    {
       id: 'mac',
       header: 'MAC Address',
       cell: (row) => formatAttendanceMac(row.macAddress || row.location),
     },
     { id: 'comments', header: 'Comments', cell: (row) => row.comments || '—' },
+    {
+      id: 'history',
+      header: 'History',
+      cell: (row) =>
+        row.employeeNo ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              setSelectedMember({
+                employeeNo: String(row.employeeNo),
+                staffName: row.staffName || String(row.employeeNo),
+              })
+            }
+          >
+            View History
+          </Button>
+        ) : (
+          '—'
+        ),
+    },
   ]
 
   return (
@@ -208,12 +357,14 @@ export function Attendance() {
             type="button"
             variant="action"
             className="rounded-full px-5"
-            disabled={submitting || !signedInToday || signedOutToday}
+            disabled={submitting || !canSignOut}
             onClick={() => setConfirmSignOut(true)}
           >
             {signedOutToday
               ? `Signed out ${formatAttendanceClock(todayRecord?.timeOut)}`
-              : 'Sign-out Today'}
+              : openPreviousRecord
+                ? 'Sign-out Previous Shift'
+                : 'Sign-out Today'}
           </Button>
         </div>
       }
@@ -224,21 +375,84 @@ export function Attendance() {
         </p>
       ) : null}
 
-      <DataTable
-        rows={rows}
-        columns={columns}
-        getRowId={(row) => row.id}
-        emptyTitle="No attendance records yet. Use Sign-in Today to record your attendance."
-        selectedRowId={rows.find((row) => row.highlight)?.id}
-      />
+      {canViewTeamAttendance ? (
+        <div className="mb-4 flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+          <Button
+            type="button"
+            size="sm"
+            variant={activeTab === 'team' ? 'action' : 'outline'}
+            onClick={() => setActiveTab('team')}
+          >
+            {isHOD ? 'Department Attendance' : 'Team Attendance'}
+            {hodTeamRows.length > 0 ? ` (${hodTeamRows.length})` : ''}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={activeTab === 'mine' ? 'action' : 'outline'}
+            onClick={() => {
+              setSelectedMember(null)
+              setActiveTab('mine')
+            }}
+          >
+            My Attendance ({rows.length})
+          </Button>
+        </div>
+      ) : null}
 
-      {isHOD ? (
-        <div className="mt-6">
+      {!canViewTeamAttendance || activeTab === 'mine' ? (
+        <DataTable
+          rows={rows}
+          columns={columns}
+          getRowId={(row) => row.id}
+          emptyTitle="No attendance records yet. Use Sign-in Today to record your attendance."
+          selectedRowId={rows.find((row) => row.highlight)?.id}
+        />
+      ) : null}
+
+      {canViewTeamAttendance && activeTab === 'team' ? (
+        selectedMember ? (
+          <div>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--portal-navy)]">
+                  Attendance History — {selectedMember.staffName} ({selectedMember.employeeNo})
+                </h3>
+                <p className="mt-1 text-sm text-slate-600">
+                  Full sign-in and sign-out history for this staff member.
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setSelectedMember(null)}
+              >
+                Back to Team Today
+              </Button>
+            </div>
+            <DataTable
+              rows={memberHistoryQuery.data ?? []}
+              columns={columns}
+              getRowId={(row) => row.id}
+              emptyTitle={
+                memberHistoryQuery.isLoading
+                  ? 'Loading attendance history...'
+                  : 'No attendance records found for this staff member.'
+              }
+            />
+          </div>
+        ) : (
+        <div>
           <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
             <div>
-              <h3 className="text-sm font-semibold text-[var(--portal-navy)]">HOD — Department Attendance Today</h3>
+              <h3 className="text-sm font-semibold text-[var(--portal-navy)]">
+                {isHOD ? 'HOD — Department Attendance Today' : 'Team Attendance Today'}
+              </h3>
               <p className="mt-1 text-sm text-slate-600">
-                Every active department staff member is shown, including staff who have not signed in.
+                {isHOD
+                  ? 'Every active staff member reporting to you is shown, including staff who have not signed in.'
+                  : 'Every active direct report assigned to you is shown, including staff who have not signed in.'}
               </p>
             </div>
             <Button
@@ -252,12 +466,15 @@ export function Attendance() {
             </Button>
           </div>
 
-          <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
             {[
-              ['Department Staff', teamSummary.total],
+              ['Team Staff', teamSummary.total],
               ['Currently Signed In', teamSummary.signedIn],
               ['Completed / Signed Out', teamSummary.signedOut],
               ['Not Signed In', teamSummary.notSignedIn],
+              ['Late Arrivals', teamSummary.lateIn],
+              ['Early Departures', teamSummary.earlyOut],
+              ['Late Sign-Outs', teamSummary.lateOut],
             ].map(([label, value]) => (
               <div key={String(label)} className="rounded-lg border border-slate-200 bg-white px-4 py-3 shadow-sm">
                 <p className="text-xs font-medium uppercase tracking-wide text-slate-500">{label}</p>
@@ -292,13 +509,14 @@ export function Attendance() {
             compact
             emptyTitle={
               teamAttendanceQuery.isLoading
-                ? 'Loading department attendance...'
+                ? 'Loading team attendance...'
                 : teamSearch
-                  ? 'No department staff match the search.'
-                  : 'No active department staff were found for this HOD.'
+                  ? 'No team staff match the search.'
+                  : 'No active staff were found reporting to you.'
             }
           />
         </div>
+        )
       ) : null}
 
       {confirmSignOut ? (

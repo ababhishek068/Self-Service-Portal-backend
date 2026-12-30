@@ -3,14 +3,20 @@ import { MultiStepRequestPage } from '@/components/shared/MultiStepRequestPage'
 import { listModuleRequests } from '@/api/endpoints/requestEndpoint'
 import { passengerTypeOptions, transportRequestTypeOptions } from '@/data/essOptions'
 import { transportHeaderSchema, transportPassengerLineSchema } from '@/schemas/requestSchemas'
+import { useAuth } from '@/hooks/useAuth'
 import { useLookupOptions } from '@/hooks/useLookupOptions'
 
 const today = formatISO(new Date(), { representation: 'date' })
 const module = { module: 'transport', entity: 'selfServiceTransportRequests' } as const
 
 export function TransportRequest() {
-  const responsibilityCenters = useLookupOptions('responsibility-centers')
+  const { employee } = useAuth()
   const employees = useLookupOptions('employees')
+  const autoResponsibilityCenter =
+    employee?.responsibleCenter ||
+    employee?.departmentCode ||
+    employee?.branchCode ||
+    ''
 
   return (
     <MultiStepRequestPage
@@ -40,13 +46,14 @@ export function TransportRequest() {
         commencement: '',
         destination: '',
         dateOfTrip: today,
-        responsibilityCenter: '',
+        responsibilityCenter: autoResponsibilityCenter,
         noOfDays: 1,
         noOfPassengers: 1,
         purpose: '',
       }}
       buildHeaderPayload={(values) => ({
         ...values,
+        responsibilityCenter: autoResponsibilityCenter || String(values.responsibilityCenter ?? ''),
         tripDate: values.dateOfTrip,
         transportType: values.requestType,
         title: String(values.purpose || 'Transport Requisition'),
@@ -56,7 +63,7 @@ export function TransportRequest() {
         { name: 'commencement', label: 'Trip Origin / Starting From', type: 'text', valuePaths: ['Commencement', 'CommenceFrom', 'StartingFrom'] },
         { name: 'destination', label: 'Destination', type: 'text', valuePaths: ['Destination'] },
         { name: 'dateOfTrip', label: 'Date of Trip', type: 'date', valuePaths: ['Date_of_Trip', 'DateOfTrip'] },
-        { name: 'responsibilityCenter', label: 'Responsibility Center', type: 'select', options: responsibilityCenters.options, valuePaths: ['Responsibility_Center', 'ResponsibilityCenter'] },
+        { name: 'responsibilityCenter', label: 'Responsibility Center (Auto-filled)', type: 'text', readOnly: true, valuePaths: ['Responsibility_Center', 'ResponsibilityCenter'] },
         { name: 'noOfDays', label: 'No. of Days', type: 'number', valuePaths: ['No_of_Days_Requested', 'NoOfDays'] },
         { name: 'noOfPassengers', label: 'No. of Passengers', type: 'number', valuePaths: ['No_Of_Passangers', 'NoOfPassengers'] },
         { name: 'purpose', label: 'Purpose of the Trip', type: 'textarea', valuePaths: ['Purpose_of_Trip', 'PurposeOfTrip', 'Purpose'] },
@@ -71,6 +78,12 @@ export function TransportRequest() {
         { label: 'No. of Days', paths: ['payload.No_of_Days_Requested', 'payload.NoOfDays'] },
         { label: 'No. of Passengers', paths: ['payload.No_Of_Passangers', 'payload.NoOfPassengers'] },
         { label: 'Purpose', paths: ['payload.Purpose_of_Trip', 'payload.PurposeOfTrip', 'payload.Purpose'] },
+        { label: 'Vehicle Allocated', paths: ['payload.Vehicle_Allocated', 'payload.VehicleAllocated'] },
+        { label: 'Driver Allocated', paths: ['payload.Driver_Allocated', 'payload.DriverAllocated'] },
+        { label: 'Driver Name', paths: ['payload.Driver_Name', 'payload.DriverName'] },
+        { label: 'External Vehicle / Carrier', paths: ['payload.External_Vehicle', 'payload.ExternalVehicle'] },
+        { label: 'External Driver', paths: ['payload.External_Driver', 'payload.ExternalDriver'] },
+        { label: 'Fuel Card No.', paths: ['payload.Fuel_Card_No', 'payload.FuelCardNo'] },
         { label: 'Status', paths: ['request.status'], format: 'status' },
       ]}
       line={{

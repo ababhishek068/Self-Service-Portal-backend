@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.0.3.297"
+VERSION="1.0.3.304"
 AL_INSTALLED_VERSION="1.0.5.173"
 AL_PATCH_VERSION="${AL_INSTALLED_VERSION}"
 BUNDLE="HIJRA-${VERSION}-COMPLETE-SUITE-FINAL"
@@ -165,33 +165,41 @@ Petty cash request Employee Name; settlement hide Pay Mode + Branch/Department o
 Also includes 295: surrender ERP sync, sector, budget approver queue
 EOF
 
-cat > "$ROOT/START-HIJRA-PORTAL.bat" << BAT
-@echo off
-setlocal
-title Hijra Self Service Portal v${VERSION}
-cd /d "%~dp0SelfServiceSuite\SelfServiceBackend"
+# ABH-style start / stop / diagnose / autostart at suite root + deploy\windows
+mkdir -p "$ROOT/deploy/windows"
+for f in \
+  START-HIJRA-PORTAL.bat \
+  STOP-HIJRA-PORTAL.bat \
+  DIAGNOSE-HIJRA-PORTAL.bat \
+  FORCE-START-NOW.bat \
+  COPY-BC-ENV-FROM-WORKING.bat \
+  START-HIJRA-PORTAL-ONBOOT.bat \
+  kill-port.bat \
+  INSTALL-AUTOSTART.ps1 \
+  INSTALL-AUTOSTART.bat
+do
+  cp "$SUITE/SelfServiceBackend/deploy/windows/$f" "$ROOT/deploy/windows/"
+  cp "$SUITE/SelfServiceBackend/deploy/windows/$f" "$ROOT/$f"
+done
+# Keep short names users expect at zip root
+cp "$ROOT/START-HIJRA-PORTAL.bat" "$ROOT/START.bat"
+cp "$ROOT/STOP-HIJRA-PORTAL.bat" "$ROOT/STOP.bat"
+cp "$ROOT/FORCE-START-NOW.bat" "$ROOT/START-NOW.bat"
+cat > "$ROOT/INSTALL-AUTOSTART-README.txt" << 'EOF'
+HIJRA portal start / stop / autostart (same pattern as ABH)
+==========================================================
+1. Extract this COMPLETE SUITE zip on the Windows portal server
+2. Copy the working .env into SelfServiceSuite\SelfServiceBackend\.env
+   (UAT and prod each have their own folder + .env; START/STOP use ONLY that PORT=)
+3. Double-click START-HIJRA-PORTAL.bat (or START.bat)
+   - Opens a server window, waits for /api/health, opens browser
+4. Stop with STOP-HIJRA-PORTAL.bat (or STOP.bat) — kills only the .env PORT
+5. Diagnose with DIAGNOSE-HIJRA-PORTAL.bat
+6. Autostart after reboot: right-click INSTALL-AUTOSTART.bat → Run as administrator
 
-if not exist ".env" (
-  echo.
-  echo  [!] .env NOT FOUND — copy your existing .env from backup
-  pause
-  exit /b 1
-)
-
-if not exist "node_modules" (
-  echo Installing backend dependencies ^(first run only^)...
-  call npm install --omit=dev --no-audit --no-fund
-)
-
-echo.
-echo ==========================================================
-echo   HIJRA SELF SERVICE PORTAL  v${VERSION} FINAL
-echo   http://YOUR-SERVER-IP:4000
-echo ==========================================================
-echo.
-node dist\server.js
-pause
-BAT
+Task name: "Hijra Self Service Portal"
+Log: portal-autostart.log (suite root)
+EOF
 
 cat > "$ROOT/VERIFY-DEPLOY.bat" << BAT
 @echo off

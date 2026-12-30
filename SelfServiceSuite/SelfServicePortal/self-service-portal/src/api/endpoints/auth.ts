@@ -41,6 +41,7 @@ export interface AuthUser {
   phoneNumber: string
   gender: string
   userCategory: 'staff' | 'farmer'
+  isSupervisor?: boolean
   HOD: boolean
   CEO: boolean
   canApprove?: boolean
@@ -86,6 +87,7 @@ function toEmployee(user: AuthUser): Employee {
     roles,
     isCEO: roles.includes('ceo') || Boolean(user.CEO),
     isHOD: roles.includes('hod') || Boolean(user.HOD),
+    isSupervisor: Boolean(user.isSupervisor),
     canApprove: Boolean(user.canApprove),
   }
 }
@@ -157,11 +159,12 @@ export async function logoutRequest(): Promise<void> {
   }
 }
 
-export async function fetchCurrentUser(): Promise<Employee | null> {
+export async function fetchCurrentUser(options?: { force?: boolean }): Promise<Employee | null> {
   requireAuthApiUrl()
   if (!getToken()) return null
   try {
-    const { user, token } = await authGet<{ user: AuthUser; token?: string }>('/api/auth/me')
+    const suffix = options?.force ? '?refresh=1' : ''
+    const { user, token } = await authGet<{ user: AuthUser; token?: string }>(`/api/auth/me${suffix}`)
     if (token) setToken(token)
     return toEmployee(user)
   } catch {

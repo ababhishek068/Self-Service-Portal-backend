@@ -94,21 +94,15 @@ codeunit 50049 "Staff Portal Codeunit"
     procedure DocumentApproval(entryNo: Integer; docNo: Code[100]; userID: Code[100]; isApprove: Boolean; comments: Text[250]) return_value: Boolean
     begin
         return_value := false;
-        TbApprovalEntry.Reset;
-        TbApprovalEntry.SetRange("Entry No.", entryNo);
-        TbApprovalEntry.SetRange("Document No.", docNo);
-        TbApprovalEntry.SetRange("Approver ID", userID);
-        TbApprovalEntry.SetRange(Status, TbApprovalEntry.Status::Open);
-        if TbApprovalEntry.FindFirst() then begin
-            if isApprove = true then
-                CuApprovalsManagement.ApproveApprovalRequests(TbApprovalEntry)
-            else
-                CuApprovalsManagement.RejectApprovalRequests(TbApprovalEntry);
-            DocumentApprovalComments(docNo, comments, userID, TbApprovalEntry."Document Type", TbApprovalEntry."Record ID to Approve", TbApprovalEntry."Sequence No.", TbApprovalEntry."Table ID");
-            return_value := true;
-        end else begin
+        ClearPortalLeaveSend();
+        if not FindOpenApprovalEntry(entryNo, docNo, userID, TbApprovalEntry) then
             Error('Record to approve not found.');
-        end;
+
+        if comments <> '' then
+            DocumentApprovalComments(docNo, comments, TbApprovalEntry."Approver ID", TbApprovalEntry."Document Type", TbApprovalEntry."Record ID to Approve", TbApprovalEntry."Sequence No.", TbApprovalEntry."Table ID");
+
+        ProcessPortalApprovalDecision(TbApprovalEntry, isApprove);
+        return_value := true;
     end;
 
     procedure LeaveDocumentApproval(entryNo: Integer; docNo: Code[100]; userID: Code[100]; isApprove: Boolean; comments: Text[250]; leaveReliever: Code[30]) return_value: Boolean
@@ -116,33 +110,332 @@ codeunit 50049 "Staff Portal Codeunit"
         TbLeaveApp: Record "HR Leave Application";
     begin
         return_value := false;
-        TbApprovalEntry.Reset;
-        TbApprovalEntry.SetRange("Entry No.", entryNo);
-        TbApprovalEntry.SetRange("Document No.", docNo);
-        TbApprovalEntry.SetRange("Approver ID", userID);
-        TbApprovalEntry.SetRange(Status, TbApprovalEntry.Status::Open);
-        if TbApprovalEntry.FindFirst() then begin
-            if isApprove = true then begin
-                CuApprovalsManagement.ApproveApprovalRequests(TbApprovalEntry);
-                //first approver
-                if TbApprovalEntry."Sequence No." = 1 then begin
-                    TbLeaveApp.Reset;
-                    TbLeaveApp.SetRange(TbLeaveApp."Application Code", docNo);
-                    TbLeaveApp.SetRange(Status, TbLeaveApp.Status::"Pending Approval");
-                    if TbLeaveApp.FindFirst then begin
-                        TbLeaveApp.Reliever := leaveReliever;
-                        TbLeaveApp.Validate(Reliever);
-                        TbLeaveApp.Modify;
+        // A real approver must be allowed to post. Clear the portal-send flag first.
+        ClearPortalLeaveSend();
+        if not FindOpenApprovalEntry(entryNo, docNo, userID, TbApprovalEntry) then
+            Error('Record to approve not found.');
+
+        if comments <> '' then
+            DocumentApprovalComments(docNo, comments, TbApprovalEntry."Approver ID", TbApprovalEntry."Document Type", TbApprovalEntry."Record ID to Approve", TbApprovalEntry."Sequence No.", TbApprovalEntry."Table ID");
+
+        if isApprove and (TbApprovalEntry."Sequence No." = 1) and (leaveReliever <> '') then begin
+            TbLeaveApp.Reset();
+            TbLeaveApp.SetRange("Application Code", docNo);
+            TbLeaveApp.SetRange(Status, TbLeaveApp.Status::"Pending Approval");
+            if TbLeaveApp.FindFirst() then begin
+                TbLeaveApp.Reliever := leaveReliever;
+                TbLeaveApp.Validate(Reliever);
+                TbLeaveApp.Modify();
+            end;
+        end;
+
+        ProcessPortalApprovalDecision(TbApprovalEntry, isApprove);
+        return_value := true;
+    end;
+
+    local procedure FindOpenApprovalEntry(entryNo: Integer; docNo: Code[100]; userID: Code[100]; var Entry: Record "Approval Entry"): Boolean
+    var
+        CleanUser: Text;
+        CleanApprover: Text;
+    begin
+        if entryNo <> 0 then begin
+            Entry.Reset();
+            Entry.SetRange("Entry No.", entryNo);
+            Entry.SetRange("Document No.", docNo);
+            Entry.SetRange(Status, Entry.Status::Open);
+            if Entry.FindFirst() then
+                if (userID = '') or ApprovalUserMatches(Entry."Approver ID", userID) then
+                    exit(true);
+        end;
+
+        Entry.Reset();
+        Entry.SetRange("Document No.", docNo);
+        Entry.SetRange("Approver ID", userID);
+        Entry.SetRange(Status, Entry.Status::Open);
+        if Entry.FindFirst() then
+            exit(true);
+
+        CleanUser := NormalizePortalUserToken(userID);
+        Entry.Reset();
+        Entry.SetRange("Document No.", docNo);
+        Entry.SetRange(Status, Entry.Status::Open);
+        if Entry.FindSet() then
+            repeat
+                CleanApprover := NormalizePortalUserToken(Entry."Approver ID");
+                if (CleanUser <> '') and (CleanApprover = CleanUser) then
+                    exit(true);
+            until Entry.Next() = 0;
+
+        exit(false);
+    end;
+
+    local procedure NormalizePortalUserToken(RawUserId: Text): Text
+    var
+        Normalized: Text;
+    begin
+        Normalized := UpperCase(DelChr(RawUserId, '<>', ' '));
+        if StrPos(Normalized, '\') > 0 then
+            Normalized := CopyStr(Normalized, StrPos(Normalized, '\') + 1);
+        exit(Normalized);
+    end;
+
+    local procedure ApprovalUserMatches(ApproverId: Text; CandidateUserId: Text): Boolean
+    begin
+        if UpperCase(DelChr(ApproverId, '<>', ' ')) = UpperCase(DelChr(CandidateUserId, '<>', ' ')) then
+            exit(true);
+        exit(NormalizePortalUserToken(ApproverId) = NormalizePortalUserToken(CandidateUserId));
+    end;
+
+    local procedure SessionCanUseStandardApprovalsMgmt(ApprovalEntry: Record "Approval Entry"): Boolean
+    var
+        UserSetupRec: Record "User Setup";
+        SessionUser: Code[50];
+    begin
+        SessionUser := CopyStr(UserId, 1, MaxStrLen(SessionUser));
+        if ApprovalUserMatches(ApprovalEntry."Approver ID", SessionUser) then
+            exit(true);
+        if UserSetupRec.Get(SessionUser) then
+            if UserSetupRec."Approval Administrator" then
+                exit(true);
+        exit(false);
+    end;
+
+    local procedure ProcessPortalApprovalDecision(var ApprovalEntry: Record "Approval Entry"; IsApprove: Boolean)
+    var
+        RefreshedEntry: Record "Approval Entry";
+        SiblingEntry: Record "Approval Entry";
+        NextSeq: Integer;
+        FoundNext: Boolean;
+        LeaveApp: Record "HR Leave Application";
+    begin
+        if SessionCanUseStandardApprovalsMgmt(ApprovalEntry) then begin
+            if IsApprove then
+                CuApprovalsManagement.ApproveApprovalRequests(ApprovalEntry)
+            else
+                CuApprovalsManagement.RejectApprovalRequests(ApprovalEntry);
+        end;
+
+        // If SOAP ran as a non-admin service account (or standard workflow skipped),
+        // transition the Approval Entry directly so Approver actions never fail.
+        if RefreshedEntry.Get(ApprovalEntry."Entry No.") then
+            ApprovalEntry := RefreshedEntry;
+
+        if ApprovalEntry.Status = ApprovalEntry.Status::Open then begin
+            if IsApprove then
+                ApprovalEntry.Status := ApprovalEntry.Status::Approved
+            else
+                ApprovalEntry.Status := ApprovalEntry.Status::Rejected;
+            ApprovalEntry."Last Modified By User ID" := ApprovalEntry."Approver ID";
+            ApprovalEntry.Modify(true);
+
+            if IsApprove then begin
+                // Promote the next queued sequence step from Created -> Open if one exists.
+                SiblingEntry.Reset();
+                SiblingEntry.SetRange("Table ID", ApprovalEntry."Table ID");
+                SiblingEntry.SetRange("Document No.", ApprovalEntry."Document No.");
+                SiblingEntry.SetRange(Status, SiblingEntry.Status::Open);
+                if not SiblingEntry.FindFirst() then begin
+                    SiblingEntry.Reset();
+                    SiblingEntry.SetRange("Table ID", ApprovalEntry."Table ID");
+                    SiblingEntry.SetRange("Document No.", ApprovalEntry."Document No.");
+                    SiblingEntry.SetRange(Status, SiblingEntry.Status::Created);
+                    SiblingEntry.SetCurrentKey("Sequence No.");
+                    if SiblingEntry.FindFirst() then begin
+                        NextSeq := SiblingEntry."Sequence No.";
+                        FoundNext := false;
+                        SiblingEntry.SetRange("Sequence No.", NextSeq);
+                        if SiblingEntry.FindSet(true) then
+                            repeat
+                                SiblingEntry.Status := SiblingEntry.Status::Open;
+                                SiblingEntry.Modify(false);
+                                if not FoundNext and (ApprovalEntry."Table ID" = Database::"HR Leave Application") then begin
+                                    if LeaveApp.Get(ApprovalEntry."Document No.") then begin
+                                        LeaveApp."Approver ID" := CopyStr(SiblingEntry."Approver ID", 1, MaxStrLen(LeaveApp."Approver ID"));
+                                        LeaveApp.Modify(false);
+                                    end;
+                                    FoundNext := true;
+                                end;
+                            until SiblingEntry.Next() = 0;
                     end;
                 end;
-            end
-            else
-                CuApprovalsManagement.RejectApprovalRequests(TbApprovalEntry);
-            DocumentApprovalComments(docNo, comments, userID, TbApprovalEntry."Document Type", TbApprovalEntry."Record ID to Approve", TbApprovalEntry."Sequence No.", TbApprovalEntry."Table ID");
-            return_value := true;
-        end else begin
-            Error('Record to approve not found.');
+            end;
         end;
+
+        if not IsApprove then begin
+            // Cancel any remaining Open or queued Created entries so rejected docs leave the pending queue.
+            SiblingEntry.Reset();
+            SiblingEntry.SetRange("Table ID", ApprovalEntry."Table ID");
+            SiblingEntry.SetRange("Document No.", ApprovalEntry."Document No.");
+            SiblingEntry.SetFilter(Status, '%1|%2', SiblingEntry.Status::Open, SiblingEntry.Status::Created);
+            if SiblingEntry.FindSet(true) then
+                repeat
+                    SiblingEntry.Status := SiblingEntry.Status::Canceled;
+                    SiblingEntry.Modify(false);
+                until SiblingEntry.Next() = 0;
+        end;
+
+        FinalizeLeaveDecisionIfComplete(ApprovalEntry, IsApprove);
+        if not IsApprove then
+            FinalizeRejectedSourceDocument(ApprovalEntry)
+        else
+            FinalizeApprovedSourceDocument(ApprovalEntry);
+    end;
+
+    local procedure FinalizeRejectedSourceDocument(ApprovalEntry: Record "Approval Entry")
+    var
+        TrainingApp: Record "HR Training Applications";
+        PaymentHeader: Record "Payments Header";
+        ImprestH: Record "Imprest Header";
+        ClaimH: Record "Staff Claims Header";
+        ImpSurrender: Record "Imprest Surrender Header";
+        StoreReq: Record "Store Requistion Header";
+        PurchaseH: Record "Purchase Header";
+        InterBank: Record "InterBank Transfers";
+        FuelReq: Record "FLT-Fuel & Maintenance Req.";
+        StaffAdv: Record "Staff Advance Header";
+    begin
+        case ApprovalEntry."Table ID" of
+            Database::"HR Training Applications":
+                if TrainingApp.Get(ApprovalEntry."Document No.") then
+                    if TrainingApp.Status = TrainingApp.Status::"Pending Approval" then begin
+                        TrainingApp.Status := TrainingApp.Status::New;
+                        TrainingApp.Modify(false);
+                    end;
+            Database::"Payments Header":
+                if PaymentHeader.Get(ApprovalEntry."Document No.") then
+                    if PaymentHeader.Status = PaymentHeader.Status::"Pending Approval" then begin
+                        PaymentHeader.Status := PaymentHeader.Status::Cancelled;
+                        PaymentHeader.Modify(false);
+                    end;
+            Database::"Staff Claims Header":
+                if ClaimH.Get(ApprovalEntry."Document No.") then
+                    if ClaimH.Status = ClaimH.Status::"Pending Approval" then begin
+                        ClaimH.Status := ClaimH.Status::Cancelled;
+                        ClaimH.Modify(false);
+                    end;
+            Database::"Imprest Header":
+                if ImprestH.Get(ApprovalEntry."Document No.") then
+                    if ImprestH.Status = ImprestH.Status::"Pending Approval" then begin
+                        ImprestH.Status := ImprestH.Status::Cancelled;
+                        ImprestH.Modify(false);
+                    end;
+            Database::"Imprest Surrender Header":
+                if ImpSurrender.Get(ApprovalEntry."Document No.") then
+                    if ImpSurrender.Status = ImpSurrender.Status::"Pending Approval" then begin
+                        ImpSurrender.Status := ImpSurrender.Status::Cancelled;
+                        ImpSurrender.Modify(false);
+                    end;
+            Database::"Store Requistion Header":
+                if StoreReq.Get(ApprovalEntry."Document No.") then
+                    if StoreReq.Status = StoreReq.Status::"Pending Approval" then begin
+                        StoreReq.Status := StoreReq.Status::Cancelled;
+                        StoreReq.Modify(false);
+                    end;
+            Database::"Purchase Header":
+                begin
+                    PurchaseH.Reset();
+                    PurchaseH.SetRange("No.", ApprovalEntry."Document No.");
+                    if PurchaseH.FindFirst() then
+                        if PurchaseH.Status = PurchaseH.Status::"Pending Approval" then begin
+                            PurchaseH.Status := PurchaseH.Status::Open;
+                            PurchaseH.Modify(false);
+                        end;
+                end;
+            Database::"InterBank Transfers":
+                if InterBank.Get(ApprovalEntry."Document No.") then
+                    if InterBank.Status = InterBank.Status::"Pending Approval" then begin
+                        InterBank.Status := InterBank.Status::Cancelled;
+                        InterBank.Modify(false);
+                    end;
+            Database::"FLT-Fuel & Maintenance Req.":
+                if FuelReq.Get(ApprovalEntry."Document No.") then
+                    if FuelReq.Status = FuelReq.Status::"Pending Approval" then begin
+                        FuelReq.Status := FuelReq.Status::Cancelled;
+                        FuelReq.Modify(false);
+                    end;
+            Database::"Staff Advance Header":
+                if StaffAdv.Get(ApprovalEntry."Document No.") then
+                    if StaffAdv.Status = StaffAdv.Status::"Pending Approval" then begin
+                        StaffAdv.Status := StaffAdv.Status::Cancelled;
+                        StaffAdv.Modify(false);
+                    end;
+        end;
+    end;
+
+    local procedure FinalizeApprovedSourceDocument(ApprovalEntry: Record "Approval Entry")
+    var
+        PendingEntry: Record "Approval Entry";
+        TrainingApp: Record "HR Training Applications";
+    begin
+        PendingEntry.Reset();
+        PendingEntry.SetRange("Table ID", ApprovalEntry."Table ID");
+        PendingEntry.SetRange("Document No.", ApprovalEntry."Document No.");
+        PendingEntry.SetFilter(Status, '%1|%2', PendingEntry.Status::Open, PendingEntry.Status::Created);
+        if PendingEntry.FindFirst() then
+            exit;
+
+        if ApprovalEntry."Table ID" = Database::"HR Training Applications" then
+            if TrainingApp.Get(ApprovalEntry."Document No.") then
+                if TrainingApp.Status = TrainingApp.Status::"Pending Approval" then begin
+                    TrainingApp.Status := TrainingApp.Status::Approved;
+                    TrainingApp.Modify(false);
+                end;
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Approvals Mgmt.", 'OnApproveApprovalRequest', '', true, true)]
+    local procedure OnApproveLeaveApprovalRequest(var ApprovalEntry: Record "Approval Entry")
+    var
+        SendToken: Text;
+    begin
+        if ApprovalEntry."Table ID" <> Database::"HR Leave Application" then
+            exit;
+        if IsolatedStorage.Get('HIJRA-SSP-LEAVE-SEND', DataScope::Module, SendToken) then
+            if SendToken = ApprovalEntry."Document No." then
+                exit;
+        FinalizeLeaveDecisionIfComplete(ApprovalEntry, true);
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Approvals Mgmt.", 'OnRejectApprovalRequest', '', true, true)]
+    local procedure OnRejectLeaveApprovalRequest(var ApprovalEntry: Record "Approval Entry")
+    begin
+        if ApprovalEntry."Table ID" <> Database::"HR Leave Application" then
+            exit;
+        FinalizeLeaveDecisionIfComplete(ApprovalEntry, false);
+    end;
+
+    local procedure FinalizeLeaveDecisionIfComplete(ApprovalEntry: Record "Approval Entry"; IsApprove: Boolean)
+    var
+        LeaveApp: Record "HR Leave Application";
+        PendingEntry: Record "Approval Entry";
+    begin
+        if ApprovalEntry."Table ID" <> Database::"HR Leave Application" then
+            exit;
+        if ApprovalEntry."Document No." = '' then
+            exit;
+        if not LeaveApp.Get(ApprovalEntry."Document No.") then
+            exit;
+
+        if not IsApprove then begin
+            if LeaveApp.Status in [LeaveApp.Status::Open, LeaveApp.Status::"Pending Approval"] then begin
+                LeaveApp.Validate(Status, LeaveApp.Status::Rejected);
+                LeaveApp.Modify(true);
+            end;
+            exit;
+        end;
+
+        if LeaveApp.Posted or (LeaveApp.Status in [LeaveApp.Status::Posted, LeaveApp.Status::Rejected, LeaveApp.Status::Canceled]) then
+            exit;
+
+        // Release only once all workflow steps (Open and queued Created steps) have finished.
+        PendingEntry.Reset();
+        PendingEntry.SetRange("Table ID", Database::"HR Leave Application");
+        PendingEntry.SetRange("Document No.", LeaveApp."Application Code");
+        PendingEntry.SetFilter(Status, '%1|%2', PendingEntry.Status::Open, PendingEntry.Status::Created);
+        if PendingEntry.FindFirst() then
+            exit;
+
+        LeaveApp.Validate(Status, LeaveApp.Status::Approved);
+        LeaveApp.Modify(true);
     end;
 
     procedure DocumentApprovalComments(docNo: Code[100]; comments: Text[250]; userID: Code[100]; docType: Integer; recordID: RecordID; sequenceNo: Integer; tableID: Integer) return_value: Boolean
@@ -214,39 +507,7 @@ codeunit 50049 "Staff Portal Codeunit"
                 if TbHRLeaveRequisition."Start Date" = 0D then
                     TbHRLeaveRequisition."Start Date" := Dt2Date(deliveryDate);
             end else begin
-                TbHRLeaveRequisition."Start Date" := Dt2Date(startDate);
-                TbHRLeaveRequisition."End Date" := Dt2Date(endDate);
-
-                // Excel HR HB: return date must follow half-day type (0=Normal, 1=Morning, 2=Evening).
-                case whetherIsHalfDay of
-                    1:
-                        begin
-                            TbHRLeaveRequisition."Select Whether Half Day" :=
-                                TbHRLeaveRequisition."Select Whether Half Day"::"Half Day Morning";
-                            TbHRLeaveRequisition."Days Applied" := 0.5;
-                            TbHRLeaveRequisition."End Date" := Dt2Date(startDate);
-                            TbHRLeaveRequisition."Return Date" := Dt2Date(startDate);
-                        end;
-                    2:
-                        begin
-                            TbHRLeaveRequisition."Select Whether Half Day" :=
-                                TbHRLeaveRequisition."Select Whether Half Day"::"Half Day Evening";
-                            TbHRLeaveRequisition."Days Applied" := 0.5;
-                            TbHRLeaveRequisition."End Date" := Dt2Date(startDate);
-                            TbHRLeaveRequisition."Return Date" := CalcDate('<+1D>', Dt2Date(startDate));
-                            if Date2DWY(TbHRLeaveRequisition."Return Date", 1) = 6 then
-                                TbHRLeaveRequisition."Return Date" := CalcDate('<+2D>', Dt2Date(startDate));
-                            if Date2DWY(TbHRLeaveRequisition."Return Date", 1) = 7 then
-                                TbHRLeaveRequisition."Return Date" := CalcDate('<+1D>', TbHRLeaveRequisition."Return Date");
-                        end;
-                    else begin
-                        TbHRLeaveRequisition."Select Whether Half Day" :=
-                            TbHRLeaveRequisition."Select Whether Half Day"::Normal;
-                        TbHRLeaveRequisition."Days Applied" := daysApplied;
-                        if Dt2Date(endDate) <> 0D then
-                            TbHRLeaveRequisition."Return Date" := CalcDate('<+1D>', Dt2Date(endDate));
-                    end;
-                end;
+                ApplyPortalLeaveDatesSelection(TbHRLeaveRequisition, Dt2Date(startDate), Dt2Date(endDate), daysApplied, whetherIsHalfDay, false);
             end;
 
             if reliever <> '' then begin
@@ -305,46 +566,7 @@ codeunit 50049 "Staff Portal Codeunit"
                 TbHRLeaveRequisition."Reason for leave" := reason;
                 //  FIXME: Staff Portal: This field Stored the value of the current leave calendar.
                 // TbHRLeaveRequisition."Leave Period" := FnGetCurrentLeavePeriod();
-                TbHRLeaveRequisition."Days Applied" := daysApplied;
-                TbHRLeaveRequisition."Start Date" := Dt2Date(startDate);
-                TbHRLeaveRequisition."End Date" := Dt2Date(endDate);
-                // UAT 25/07/2026: must set Select Whether Half Day = Normal for full-day leave,
-                // otherwise BC approval posting deducts 0.5 (blank ≠ Normal).
-                case whetherIsHalfDay of
-                    1:
-                        begin
-                            TbHRLeaveRequisition."Select Whether Half Day" :=
-                                TbHRLeaveRequisition."Select Whether Half Day"::"Half Day Morning";
-                            TbHRLeaveRequisition."Days Applied" := 0.5;
-                            TbHRLeaveRequisition."End Date" := Dt2Date(startDate);
-                            TbHRLeaveRequisition."Return Date" := Dt2Date(startDate);
-                        end;
-                    2:
-                        begin
-                            TbHRLeaveRequisition."Select Whether Half Day" :=
-                                TbHRLeaveRequisition."Select Whether Half Day"::"Half Day Evening";
-                            TbHRLeaveRequisition."Days Applied" := 0.5;
-                            TbHRLeaveRequisition."End Date" := Dt2Date(startDate);
-                            TbHRLeaveRequisition."Return Date" := CalcDate('<+1D>', Dt2Date(startDate));
-                            if Date2DWY(TbHRLeaveRequisition."Return Date", 1) = 6 then
-                                TbHRLeaveRequisition."Return Date" := CalcDate('<+2D>', Dt2Date(startDate));
-                            if Date2DWY(TbHRLeaveRequisition."Return Date", 1) = 7 then
-                                TbHRLeaveRequisition."Return Date" := CalcDate('<+1D>', TbHRLeaveRequisition."Return Date");
-                        end;
-                    else begin
-                        TbHRLeaveRequisition."Select Whether Half Day" :=
-                            TbHRLeaveRequisition."Select Whether Half Day"::Normal;
-                        TbHRLeaveRequisition."Days Applied" := daysApplied;
-                        if TbHRLeaveRequisition."Start Date" <> 0D then
-                            TbHRLeaveRequisition.Validate("Start Date");
-                        TbHRLeaveRequisition."Days Applied" := daysApplied;
-                        if Dt2Date(endDate) <> 0D then
-                            TbHRLeaveRequisition."End Date" := Dt2Date(endDate);
-                        if TbHRLeaveRequisition."Return Date" = 0D then
-                            if Dt2Date(endDate) <> 0D then
-                                TbHRLeaveRequisition."Return Date" := CalcDate('<+1D>', Dt2Date(endDate));
-                    end;
-                end;
+                ApplyPortalLeaveDatesSelection(TbHRLeaveRequisition, Dt2Date(startDate), Dt2Date(endDate), daysApplied, whetherIsHalfDay, true);
                 if whetherIsHalfDay = 0 then
                     TbHRLeaveRequisition.Validate("Days Applied");
                 if reliever <> '' then begin
@@ -365,35 +587,115 @@ codeunit 50049 "Staff Portal Codeunit"
         end;
     end;
 
+    local procedure ApplyPortalLeaveDatesSelection(var LeaveReq: Record "HR Leave Application"; StartDt: Date; EndDt: Date; DaysVal: Decimal; HalfDayFlag: Integer; IsEdit: Boolean)
+    var
+        ComputedEnd: Date;
+        ComputedReturn: Date;
+        ReturnAfternoon: Boolean;
+    begin
+        LeaveReq."Start Date" := StartDt;
+        LeaveReq."End Date" := EndDt;
+        case HalfDayFlag of
+            1:
+                begin
+                    LeaveReq."Select Whether Half Day" := LeaveReq."Select Whether Half Day"::"Half Day Morning";
+                    LeaveReq."Days Applied" := 0.5;
+                end;
+            2:
+                begin
+                    LeaveReq."Select Whether Half Day" := LeaveReq."Select Whether Half Day"::"Half Day Evening";
+                    LeaveReq."Days Applied" := 0.5;
+                end;
+            else begin
+                LeaveReq."Select Whether Half Day" := LeaveReq."Select Whether Half Day"::Normal;
+                LeaveReq."Days Applied" := DaysVal;
+                if IsEdit and (LeaveReq."Start Date" <> 0D) then
+                    LeaveReq.Validate("Start Date");
+                LeaveReq."Days Applied" := DaysVal;
+            end;
+        end;
+
+        if (HalfDayFlag = 1) or (HalfDayFlag = 2) then begin
+            LeaveReq.DetermineLeaveDatesWithSession(StartDt, LeaveReq."Days Applied", ComputedEnd, ComputedReturn, ReturnAfternoon);
+            if ComputedEnd <> 0D then
+                LeaveReq."End Date" := ComputedEnd
+            else
+                LeaveReq."End Date" := StartDt;
+            if ComputedReturn <> 0D then
+                LeaveReq."Return Date" := ComputedReturn
+            else
+                LeaveReq."Return Date" := StartDt;
+        end else if IsEdit then begin
+            if EndDt <> 0D then
+                LeaveReq."End Date" := EndDt;
+            if (LeaveReq."Return Date" = 0D) and (EndDt <> 0D) then
+                LeaveReq."Return Date" := CalcDate('<+1D>', EndDt);
+        end else if EndDt <> 0D then
+            LeaveReq."Return Date" := CalcDate('<+1D>', EndDt);
+    end;
+
     procedure CancelLeaveApplication(employeeNo: Code[100]; requisitionNo: Code[100]) return_value: Boolean
     var
-        blnparam: Boolean;
+        Entry: Record "Approval Entry";
+        HasOpenEntry: Boolean;
+        CanCancel: Boolean;
     begin
         return_value := false;
         TbHRLeaveRequisition.Reset;
         TbHRLeaveRequisition.SetRange(TbHRLeaveRequisition."Application Code", requisitionNo);
         TbHRLeaveRequisition.SetRange("Employee No.", employeeNo);
-        TbHRLeaveRequisition.SetRange(Status, TbHRLeaveRequisition.Status::"Pending Approval");
-        if TbHRLeaveRequisition.FindFirst() then begin
+        if not TbHRLeaveRequisition.FindFirst() then
+            Error('Leave application cannot be cancelled or was not found');
+
+        if TbHRLeaveRequisition.Status = TbHRLeaveRequisition.Status::Open then begin
+            TbHRLeaveRequisition.Delete(true);
+            return_value := true;
+            exit;
+        end;
+
+        Entry.Reset();
+        Entry.SetRange("Table ID", Database::"HR Leave Application");
+        Entry.SetRange("Document No.", TbHRLeaveRequisition."Application Code");
+        Entry.SetFilter(Status, '%1|%2', Entry.Status::Open, Entry.Status::Created);
+        HasOpenEntry := Entry.FindFirst();
+
+        CanCancel := (TbHRLeaveRequisition.Status = TbHRLeaveRequisition.Status::"Pending Approval") or HasOpenEntry;
+        if not CanCancel then
+            Error('Leave application cannot be cancelled or was not found');
+
+        if TbHRLeaveRequisition.Status = TbHRLeaveRequisition.Status::"Pending Approval" then begin
             VarVariant := TbHRLeaveRequisition;
             if CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
                 CuCustomApprovals.OnCancelDocApprovalRequest(VarVariant);
-            return_value := true;
-        end else begin
-            // Also allow discarding Open drafts from the same SOAP entry point.
-            TbHRLeaveRequisition.Reset;
-            TbHRLeaveRequisition.SetRange(TbHRLeaveRequisition."Application Code", requisitionNo);
-            TbHRLeaveRequisition.SetRange("Employee No.", employeeNo);
-            TbHRLeaveRequisition.SetRange(Status, TbHRLeaveRequisition.Status::Open);
-            if TbHRLeaveRequisition.FindFirst() then begin
-                TbHRLeaveRequisition.Delete(true);
-                return_value := true;
-            end else
-                Error('Leave application cannot be cancelled or was not found');
         end;
+
+        // If the workflow has no cancel response line or left entries open (or header stuck from pre-fix),
+        // cancel the open entries and mark the leave Canceled cleanly.
+        Entry.Reset();
+        Entry.SetRange("Table ID", Database::"HR Leave Application");
+        Entry.SetRange("Document No.", TbHRLeaveRequisition."Application Code");
+        Entry.SetFilter(Status, '%1|%2', Entry.Status::Open, Entry.Status::Created);
+        if Entry.FindSet(true) then
+            repeat
+                Entry.Status := Entry.Status::Canceled;
+                Entry.Modify(false);
+            until Entry.Next() = 0;
+
+        if TbHRLeaveRequisition.Get(TbHRLeaveRequisition."Application Code") then
+            if TbHRLeaveRequisition.Status <> TbHRLeaveRequisition.Status::Canceled then begin
+                if TbHRLeaveRequisition.Status in [TbHRLeaveRequisition.Status::Approved, TbHRLeaveRequisition.Status::Posted] then
+                    RemoveLeaveAllocationForDocument(CopyStr(TbHRLeaveRequisition."Application Code", 1, 20));
+                TbHRLeaveRequisition.Status := TbHRLeaveRequisition.Status::Canceled;
+                TbHRLeaveRequisition.Posted := false;
+                TbHRLeaveRequisition.Modify(false);
+            end;
+
+        return_value := true;
     end;
 
     procedure RequestLeaveApproval(employeeNo: Code[100]; requisitionNo: Code[100]; tableID: Integer) return_value: Boolean
+    var
+        EmployeeUserId: Code[50];
     begin
         return_value := false;
         TbHRLeaveRequisition.Reset;
@@ -401,18 +703,253 @@ codeunit 50049 "Staff Portal Codeunit"
         TbHRLeaveRequisition.SetRange("Employee No.", employeeNo);
         TbHRLeaveRequisition.SetRange(Status, TbHRLeaveRequisition.Status::Open);
         if TbHRLeaveRequisition.FindFirst() then begin
+            // SOAP runs as the BC service account. Stamp the employee's BC User ID
+            // on the leave application so the approval workflow executes for the
+            // actual employee (not the service account).
+            EmployeeUserId := PortalLeaveRequesterUserId(employeeNo, TbHRLeaveRequisition."User ID");
+            if EmployeeUserId = '' then
+                Error('Employee %1 has no Business Central user. Map this employee in User Setup before requesting leave approval.', employeeNo);
+            StampLeaveRequesterForWorkflow(TbHRLeaveRequisition, EmployeeUserId);
+            TbHRLeaveRequisition.Modify(false);
             VarVariant := TbHRLeaveRequisition;
             if not CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
                 Error(
                     'Leave approval workflow is not enabled for %1. Ask the BC administrator to configure Approvals for HR Leave Application.',
                     requisitionNo);
+            MarkPortalLeaveSend(requisitionNo);
             CuCustomApprovals.OnSendDocForApproval(VarVariant);
-            return_value := true;
+            SyncLeaveApprovalEntriesFromWorkflow(requisitionNo, EmployeeUserId, TbHRLeaveRequisition.RecordId);
+            ClearPortalLeaveSend();
             Commit;
-            FnUpdateApprovalEntries(requisitionNo, TbHRLeaveRequisition."User ID", TbHRLeaveRequisition.RecordId);
+            return_value := true;
         end else begin
             Error('Leave application cannot be sent for approval or was not found');
         end;
+    end;
+
+    [EventSubscriber(ObjectType::Codeunit, Codeunit::"Approvals Mgmt.", 'OnPopulateApprovalEntryArgument', '', true, true)]
+    local procedure OnPopulateLeaveApprovalEntryArgument(RecRef: RecordRef; WorkflowStepInstance: Record "Workflow Step Instance"; var ApprovalEntryArgument: Record "Approval Entry")
+    var
+        LeaveApp: Record "HR Leave Application";
+    begin
+        if RecRef.Number = Database::"HR Leave Application" then begin
+            RecRef.SetTable(LeaveApp);
+            ApprovalEntryArgument."Document No." := LeaveApp."Application Code";
+            if LeaveApp."User ID" <> '' then
+                ApprovalEntryArgument."Sender ID" := LeaveApp."User ID";
+            if LeaveApp."Responsibility Center" <> '' then
+                ApprovalEntryArgument."Salespers./Purch. Code" := CopyStr(LeaveApp."Responsibility Center", 1, MaxStrLen(ApprovalEntryArgument."Salespers./Purch. Code"));
+        end;
+    end;
+
+    local procedure MarkPortalLeaveSend(ApplicationCode: Code[20])
+    begin
+        IsolatedStorage.Set('HIJRA-SSP-LEAVE-SEND', ApplicationCode, DataScope::Module);
+    end;
+
+    local procedure ClearPortalLeaveSend()
+    begin
+        if IsolatedStorage.Contains('HIJRA-SSP-LEAVE-SEND', DataScope::Module) then
+            IsolatedStorage.Delete('HIJRA-SSP-LEAVE-SEND', DataScope::Module);
+    end;
+
+    local procedure StampLeaveRequesterForWorkflow(var LeaveApp: Record "HR Leave Application"; EmployeeUserId: Code[50])
+    var
+        HREmployee: Record "HR-Employee";
+    begin
+        LeaveApp."User ID" := CopyStr(EmployeeUserId, 1, MaxStrLen(LeaveApp."User ID"));
+        if HREmployee.Get(LeaveApp."Employee No.") then begin
+            if HREmployee."Supervisor User ID" <> '' then
+                LeaveApp."Supervisor ID" := HREmployee."Supervisor User ID";
+            if (LeaveApp."Responsibility Center" = '') and (HREmployee."Responsibility Center" <> '') then
+                LeaveApp."Responsibility Center" := HREmployee."Responsibility Center";
+        end;
+        // Do not force-stamp Approver ID on the header before sending:
+        // the ERP approval workflow determines the approver (Workflow User Group,
+        // specific approver, or supervisor chain). SyncLeaveApprovalEntriesFromWorkflow
+        // updates Approver ID after the workflow entries are created.
+    end;
+
+    local procedure PortalLeaveRequesterUserId(EmployeeNo: Code[50]; CurrentUserId: Code[50]): Code[50]
+    var
+        HREmployee: Record "HR-Employee";
+        UserSetupRec: Record "User Setup";
+    begin
+        if EmployeeNo <> '' then begin
+            UserSetupRec.Reset();
+            UserSetupRec.SetRange("Employee No.", EmployeeNo);
+            if UserSetupRec.FindFirst() then
+                if not PortalUserIsServiceAccount(UserSetupRec."User ID") then
+                    exit(UserSetupRec."User ID");
+
+            UserSetupRec.Reset();
+            UserSetupRec.SetRange("User ID", EmployeeNo);
+            if UserSetupRec.FindFirst() then
+                if not PortalUserIsServiceAccount(UserSetupRec."User ID") then
+                    exit(UserSetupRec."User ID");
+
+            if HREmployee.Get(EmployeeNo) then
+                if not PortalUserIsServiceAccount(HREmployee."User ID") then
+                    exit(HREmployee."User ID");
+        end;
+        if not PortalUserIsServiceAccount(CurrentUserId) then
+            exit(CurrentUserId);
+        exit('');
+    end;
+
+    local procedure PortalUserIsServiceAccount(CheckUserId: Code[50]): Boolean
+    var
+        NormalizedUser: Text;
+        SessionUser: Text;
+    begin
+        if CheckUserId = '' then
+            exit(true);
+        NormalizedUser := UpperCase(DelChr(CheckUserId, '<>', ' '));
+        if StrPos(NormalizedUser, '\') > 0 then
+            NormalizedUser := CopyStr(NormalizedUser, StrPos(NormalizedUser, '\') + 1);
+
+        SessionUser := UpperCase(DelChr(UserId, '<>', ' '));
+        if StrPos(SessionUser, '\') > 0 then
+            SessionUser := CopyStr(SessionUser, StrPos(SessionUser, '\') + 1);
+
+        if NormalizedUser = SessionUser then
+            exit(true);
+        if NormalizedUser in ['ADMIN', 'ADMINISTRATOR', 'ERP', 'NAV', 'BC', 'SERVICE'] then
+            exit(true);
+        exit(false);
+    end;
+
+    local procedure PortalApproverOf(ForUserId: Code[50]): Code[50]
+    var
+        UserSetupRec: Record "User Setup";
+        HREmployee: Record "HR-Employee";
+    begin
+        if ForUserId = '' then
+            exit('');
+        UserSetupRec.Reset();
+        UserSetupRec.SetRange("User ID", ForUserId);
+        if UserSetupRec.FindFirst() and (UserSetupRec."Approver ID" <> '') then
+            exit(UserSetupRec."Approver ID");
+        HREmployee.Reset();
+        HREmployee.SetRange("User ID", ForUserId);
+        if HREmployee.FindFirst() and (HREmployee."Supervisor User ID" <> '') then
+            exit(HREmployee."Supervisor User ID");
+        exit('');
+    end;
+
+    local procedure PortalApproverAtSequence(StartUserId: Code[50]; SequenceNo: Integer): Code[50]
+    var
+        Approver: Code[50];
+        Step: Integer;
+    begin
+        Approver := StartUserId;
+        if SequenceNo < 1 then
+            SequenceNo := 1;
+        for Step := 1 to SequenceNo do begin
+            Approver := PortalApproverOf(Approver);
+            if Approver = '' then
+                exit('');
+        end;
+        exit(Approver);
+    end;
+
+    local procedure SyncLeaveApprovalEntriesFromWorkflow(ApplicationCode: Code[20]; EmployeeUserId: Code[50]; RecID: RecordID)
+    var
+        LeaveApp: Record "HR Leave Application";
+        Entry: Record "Approval Entry";
+        FirstOpenApprover: Code[50];
+        HasEntries: Boolean;
+    begin
+        if not LeaveApp.Get(ApplicationCode) then
+            exit;
+
+        // 1. Reopen approval entries if the SOAP service session auto-approved them.
+        Entry.Reset();
+        Entry.SetRange("Table ID", Database::"HR Leave Application");
+        Entry.SetRange("Record ID to Approve", LeaveApp.RecordId);
+        Entry.SetRange(Status, Entry.Status::Approved);
+        if not Entry.FindSet(true) then begin
+            Entry.Reset();
+            Entry.SetRange("Table ID", Database::"HR Leave Application");
+            Entry.SetRange("Document No.", LeaveApp."Application Code");
+            Entry.SetRange(Status, Entry.Status::Approved);
+        end;
+        if Entry.FindSet(true) then
+            repeat
+                if Entry."Sequence No." <= 1 then
+                    Entry.Status := Entry.Status::Open
+                else
+                    Entry.Status := Entry.Status::Created;
+                Entry.Modify(false);
+            until Entry.Next() = 0;
+
+        // 2. Read the workflow entries created by the ERP workflow engine.
+        // DO NOT overwrite Entry."Approver ID" if it was assigned by the ERP workflow
+        // (Workflow User Group, specific approver, or supervisor chain).
+        // Only set Sender ID to the employee, and only fallback Approver ID if the
+        // entry was left pointing to the SOAP service account itself.
+        Entry.Reset();
+        Entry.SetRange("Table ID", Database::"HR Leave Application");
+        Entry.SetRange("Record ID to Approve", LeaveApp.RecordId);
+        if not Entry.FindSet(true) then begin
+            Entry.Reset();
+            Entry.SetRange("Table ID", Database::"HR Leave Application");
+            Entry.SetRange("Document No.", LeaveApp."Application Code");
+            Entry.FindSet(true);
+        end;
+
+        HasEntries := false;
+        FirstOpenApprover := '';
+        if Entry.FindSet(true) then
+            repeat
+                HasEntries := true;
+                if Entry."Document No." = '' then
+                    Entry."Document No." := LeaveApp."Application Code";
+
+                if PortalUserIsServiceAccount(Entry."Sender ID") and (EmployeeUserId <> '') then
+                    Entry."Sender ID" := CopyStr(EmployeeUserId, 1, MaxStrLen(Entry."Sender ID"));
+
+                // If the workflow assigned a real user (Workflow User Group member,
+                // specific approver, or employee approver), KEEP IT UNTOUCHED!
+                // Only fallback if the workflow left Approver ID blank or assigned to service account.
+                if PortalUserIsServiceAccount(Entry."Approver ID") or (Entry."Approver ID" = '') then begin
+                    Entry."Approver ID" := PortalApproverAtSequence(EmployeeUserId, Entry."Sequence No.");
+                    if Entry."Approver ID" = '' then
+                        Entry."Approver ID" := PortalApproverOf(EmployeeUserId);
+                end;
+
+                if (Entry.Status = Entry.Status::Open) and (FirstOpenApprover = '') then
+                    FirstOpenApprover := Entry."Approver ID";
+
+                Entry.Modify(false);
+            until Entry.Next() = 0;
+
+        // 3. Keep leave document status as Pending Approval
+        if LeaveApp.Status in [LeaveApp.Status::Approved, LeaveApp.Status::Posted] then begin
+            RemoveLeaveAllocationForDocument(LeaveApp."Application Code");
+            LeaveApp.Get(ApplicationCode);
+            LeaveApp.Status := LeaveApp.Status::"Pending Approval";
+            LeaveApp.Posted := false;
+        end else if LeaveApp.Status = LeaveApp.Status::Open then begin
+            if HasEntries then
+                LeaveApp.Status := LeaveApp.Status::"Pending Approval";
+        end;
+
+        // 4. Update the header Approver ID to match the active workflow approver
+        if FirstOpenApprover <> '' then
+            LeaveApp."Approver ID" := CopyStr(FirstOpenApprover, 1, MaxStrLen(LeaveApp."Approver ID"));
+
+        LeaveApp.Modify(false);
+    end;
+
+    local procedure RemoveLeaveAllocationForDocument(ApplicationCode: Code[20])
+    var
+        Alloc: Record "HR Leave Allocation";
+    begin
+        Alloc.Reset();
+        Alloc.SetRange("Document No.", ApplicationCode);
+        while Alloc.FindFirst() do
+            Alloc.Delete();
     end;
 
     procedure GeneratePayslip(employeeNo: Code[100]; year: Integer; month: Integer; filenameFromApp: Text[200]) return_value: Text
@@ -2211,12 +2748,20 @@ codeunit 50049 "Staff Portal Codeunit"
     var
         supervisorId: Text;
         FLTTransportRequisition: Record "FLT-Transport Requisition";
+        FltMgtSetup: Record "FLT-Fleet Mgt Setup";
+        ResolvedNoSeries: Code[50];
     begin
         return_value := FALSE;
         FLTTransportRequisition.RESET;
         IF action = 'create' THEN BEGIN
             FLTTransportRequisition.INIT;
-            NextNo := CuNoSeriesMgt.GetNextNo(noSeries, 0D, TRUE);
+            ResolvedNoSeries := noSeries;
+            if FltMgtSetup.FindFirst() then
+                if FltMgtSetup."Transport Req No" <> '' then
+                    ResolvedNoSeries := FltMgtSetup."Transport Req No";
+            NextNo := CuNoSeriesMgt.GetNextNo(ResolvedNoSeries, TODAY, TRUE);
+            if NextNo = '' then
+                ERROR('Could not allocate Transport Requisition number from No. Series %1.', ResolvedNoSeries);
             TbEmployee.RESET;
             TbEmployee.SETRANGE(TbEmployee."No.", employeeNo);
 
@@ -2242,7 +2787,7 @@ codeunit 50049 "Staff Portal Codeunit"
             FLTTransportRequisition."Time Requested" := TIME;
             FLTTransportRequisition."Date of Trip" := dateOfTrip;
             FLTTransportRequisition."Purpose of Trip" := purpose;
-            FLTTransportRequisition."No. Series" := noSeries;
+            FLTTransportRequisition."No. Series" := ResolvedNoSeries;
             FLTTransportRequisition."Responsibility Center" := responsibilityCenter;
             FLTTransportRequisition."No of Days Requested" := noOfDays;
             FLTTransportRequisition."No Of Passangers" := noOfPassengers;
@@ -2687,10 +3232,6 @@ codeunit 50049 "Staff Portal Codeunit"
         MyInstream: InStream;
     begin
         return_value := '';
-        TbGeneralSetup.Get;
-        TbGeneralSetup.TestField("Portal Reports File Path");
-        FILESPATH := TbGeneralSetup."Portal Reports File Path";
-        filename := FILESPATH + filenameFromApp;
 
         HRLeaveAllocation.Reset();
         HRLeaveAllocation.SetRange("No.", employeeNo);
@@ -3579,12 +4120,17 @@ codeunit 50049 "Staff Portal Codeunit"
     procedure GetLeaveDates(empNo: Code[30]; leaveType: code[30]; startDate: Date; noOfDays: Decimal; whetherIsHalfDay: Integer) return_value: text
     var
         TbleaveApp: record "HR Leave Application";
+        EmpRec: Record "HR-Employee";
         returnDate: Date;
         endDate2: Date;
+        returnAfternoon: Boolean;
+        sessionLabel: Text;
     begin
         return_value := '';
         TbleaveApp.Init();
         TbleaveApp."Employee No." := empNo;
+        if EmpRec.Get(empNo) then
+            TbleaveApp."Branch Code" := EmpRec."Global Dimension 3 Code";
         TbleaveApp."Leave Type" := leaveType;
         TbleaveApp."Start Date" := startDate;
         TbleaveApp."Days Applied" := noOfDays;
@@ -3599,10 +4145,16 @@ codeunit 50049 "Staff Portal Codeunit"
                 TbleaveApp."Select Whether Half Day" := TbleaveApp."Select Whether Half Day"::Normal;
         end;
 
-        // TbleaveApp.Validate("Start Date");
-        returnDate := TbleaveApp.DetermineLeaveReturnDate(startDate, noOfDays);
-        endDate2 := TbleaveApp.DeterminethisLeaveEndDate(returnDate);
-        return_value := 'EndDate=' + format(endDate2) + '#ReturnDate=' + format(returnDate);
+        TbleaveApp.DetermineLeaveDatesWithSession(startDate, noOfDays, endDate2, returnDate, returnAfternoon);
+        if returnAfternoon then
+            sessionLabel := 'Afternoon'
+        else
+            sessionLabel := 'Morning';
+        // Format 9 = XML/ISO yyyy-mm-dd so the portal never misreads locale MM/DD vs DD/MM.
+        return_value :=
+            'EndDate=' + Format(endDate2, 0, 9) +
+            '#ReturnDate=' + Format(returnDate, 0, 9) +
+            '#ReturnSession=' + sessionLabel;
     end;
 
     // TODO: Staff Portal: Appraisal and performance type?
@@ -3699,41 +4251,67 @@ codeunit 50049 "Staff Portal Codeunit"
     var
         TbHrAtteLedg2: Record "HR Attendance Ledger";
         TbHrAtteLedg: Record "HR Attendance Ledger";
-        reportingTime: Time;
-        closingTime: Time;
-        timeDifference: Integer;
+        NowUtc: DateTime;
+        NowLocal: DateTime;
+        LocalDate: Date;
+        LocalTime: Time;
+        CleanLocation: Text;
+        PosTime: Integer;
+        PosDate: Integer;
+        TimeStr: Text;
+        DateStr: Text;
     begin
         return_value := '';
-        reportingTime := 083000T;
-        closingTime := 170000T;
-        //
+
+        // Hijra Bank operates in Ethiopia (East Africa Time, EAT, UTC+3, no DST).
+        // In Business Central Web Services, CurrentDateTime and TIME run in UTC.
+        // Convert UTC to local Ethiopian time (+3 hours = 10,800,000 milliseconds).
+        NowUtc := CurrentDateTime();
+        NowLocal := NowUtc + 10800000;
+        LocalDate := DT2Date(NowLocal);
+        LocalTime := DT2Time(NowLocal);
+
+        CleanLocation := location;
+        PosTime := StrPos(location, '|TIME:');
+        if PosTime > 0 then begin
+            TimeStr := CopyStr(location, PosTime + 6, 8);
+            if StrLen(TimeStr) >= 5 then
+                if Evaluate(LocalTime, TimeStr) then;
+            CleanLocation := CopyStr(location, 1, PosTime - 1);
+        end;
+
+        PosDate := StrPos(CleanLocation, '|DATE:');
+        if PosDate > 0 then begin
+            DateStr := CopyStr(CleanLocation, PosDate + 6, 10);
+            if StrLen(DateStr) = 10 then
+                if Evaluate(LocalDate, DateStr) then;
+            CleanLocation := CopyStr(CleanLocation, 1, PosDate - 1);
+        end;
+
         TbHrAtteLedg2.RESET();
         TbHrAtteLedg2.SETRANGE(TbHrAtteLedg2."Staff No.", employeeNo);
-        TbHrAtteLedg2.SETRANGE(TbHrAtteLedg2.Date, TODAY);
+        TbHrAtteLedg2.SETRANGE(TbHrAtteLedg2.Date, LocalDate);
         IF NOT TbHrAtteLedg2.FINDFIRST() THEN BEGIN
             IF (type = 'checkout') THEN
                 ERROR('You cannot checkout before checking in.');
             TbHRSetup.GET();
             TbHRSetup.TESTFIELD(TbHRSetup."Attendance Nos");
-            NextNo := CuNoSeriesMgt.GetNextNo(TbHRSetup."Attendance Nos", TODAY, TRUE);
+            NextNo := CuNoSeriesMgt.GetNextNo(TbHRSetup."Attendance Nos", LocalDate, TRUE);
             TbHrAtteLedg."No." := NextNo;
             TbHrAtteLedg."Staff No." := employeeNo;
             TbHrAtteLedg.VALIDATE("Staff No.");
-            TbHrAtteLedg.Date := TODAY;
-            TbHrAtteLedg."login date time" := CurrentDateTime;
-            TbHrAtteLedg."Time In" := TIME;
+            TbHrAtteLedg.Date := LocalDate;
+            TbHrAtteLedg."login date time" := NowLocal;
+            TbHrAtteLedg."Time In" := LocalTime;
             TbHrAtteLedg."Time Out" := 0T;
             TbHrAtteLedg."Hours Worked" := 0;
-            // TbHrAtteLedg."Signed in by" := myUserID;
-            timeDifference := ROUND((TbHrAtteLedg."Time In" - reportingTime) / 60000, 1, '=');
-            IF timeDifference > 0 THEN
-                return_value := 'Signed in late by ' + FORMAT(timeDifference) + ' minutes'
-            ELSE
-                return_value := 'Signed in on time';
-            TbHrAtteLedg."Location Coordinates" := location;
-            TbHrAtteLedg."Sign in Comments" := return_value;
+            TbHrAtteLedg.Source := TbHrAtteLedg.Source::Manual;
+            TbHrAtteLedg."Manually Corrected" := false;
+            TbHrAtteLedg.RecalculatePolicy();
+            TbHrAtteLedg.UpdatePolicyComments();
+            TbHrAtteLedg."Location Coordinates" := CopyStr(CleanLocation, 1, MaxStrLen(TbHrAtteLedg."Location Coordinates"));
             TbHrAtteLedg.INSERT(TRUE);
-            return_value := 'Signed in successfully - ' + return_value;
+            return_value := 'Signed in successfully - ' + TbHrAtteLedg."Sign in Comments";
         END ELSE BEGIN
             IF (type = 'checkin') THEN
                 ERROR('You have already signed in at %1', TbHrAtteLedg2."Time In");
@@ -3742,20 +4320,14 @@ codeunit 50049 "Staff Portal Codeunit"
             IF (type = 'checkout') AND (TbHrAtteLedg2."Time Out" <> 0T) THEN
                 ERROR('You have already signed out at %1', TbHrAtteLedg2."Time Out");
             TbHrAtteLedg2.VALIDATE("Staff No.");
-            TbHrAtteLedg2.Date := TODAY;
-            TbHrAtteLedg2."Time Out" := TIME;
-            TbHrAtteLedg2.VALIDATE("Time Out");
-            // TbHrAtteLedg2."Signed Out By" := myUserID;
-            timeDifference := ROUND((TbHrAtteLedg2."Time Out" - closingTime) / 60000, 1, '=');
-            IF timeDifference < 0 THEN
-                return_value := 'You have signed out early by ' + FORMAT(timeDifference) + ' minutes'
-            ELSE
-                return_value := 'Signed out on time';
-            TbHrAtteLedg2."Location Coordinates" := location;
-            TbHrAtteLedg2."Sign out Comments" := return_value;
-            // TbHrAtteLedg2.l
+            TbHrAtteLedg2.Date := LocalDate;
+            TbHrAtteLedg2."Time Out" := LocalTime;
+            TbHrAtteLedg2."Check Out Date" := LocalDate;
+            TbHrAtteLedg2.RecalculatePolicy();
+            TbHrAtteLedg2.UpdatePolicyComments();
+            TbHrAtteLedg2."Location Coordinates" := CopyStr(CleanLocation, 1, MaxStrLen(TbHrAtteLedg2."Location Coordinates"));
             TbHrAtteLedg2.MODIFY(TRUE);
-            return_value := 'Signed out successfully - ' + return_value;
+            return_value := 'Signed out successfully - ' + TbHrAtteLedg2."Sign out Comments";
         END;
 
     end;

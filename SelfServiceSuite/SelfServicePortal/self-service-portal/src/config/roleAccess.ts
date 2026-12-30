@@ -1,7 +1,7 @@
 import { approverRoles, type PortalRole } from '@/config/roles'
 
-/** Roles that can open department/HR oversight reports. */
-export const leaveBalanceReportRoles: PortalRole[] = ['hod', 'hr', 'ceo']
+/** Roles that can open department/team leave oversight reports (supervisors, HODs, HR, CEO). */
+export const leaveBalanceReportRoles: PortalRole[] = ['lineManager', 'hod', 'hr', 'ceo']
 
 /** Roles that can open store/facility usage reports. */
 export const storeUsageReportRoles: PortalRole[] = ['hod', 'procurement', 'ceo']
@@ -11,6 +11,9 @@ export const gatePassReportRoles: PortalRole[] = ['hod', 'procurement', 'audit',
 
 /** Roles that can open the ERP connector screen. */
 export const erpConnectorRoles: PortalRole[] = ['ictAdmin', 'ceo']
+
+/** Roles that can open SSP Administration (module management + audit log). */
+export const portalAdminRoles: PortalRole[] = ['portalAdmin']
 
 export interface RoleQuickLink {
   label: string
@@ -85,4 +88,5 @@ export const roleCapabilitySummary: Partial<Record<PortalRole, string>> = {
   ictAdmin: 'Staff self-service plus ERP connector tools.',
   audit: 'Staff self-service plus read-only audit reports.',
   ceo: 'Full executive access including payroll master roll and all reports.',
+  portalAdmin: 'Staff self-service plus SSP module management and the module audit log.',
 }

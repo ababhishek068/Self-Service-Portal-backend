@@ -98,7 +98,9 @@ export async function resolveSalaryAdvanceQueueAmount(
   if (percentage <= 0) return 0
 
   const staffNo = String(
-    header.StaffNo ??
+    header.StaffID ??
+      header.Staff_ID ??
+      header.StaffNo ??
       header.Staff_No ??
       header.EmployeeNo ??
       header.Employee_No ??

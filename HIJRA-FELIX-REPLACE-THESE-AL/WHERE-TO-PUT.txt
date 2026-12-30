@@ -1,0 +1,30 @@
+Put these 3 files into the Hijra AL project on the server, then package a NEW version.
+
+Server project:
+  C:\Users\erp\Desktop\apps_erp\hijraERP\Hijra
+
+1. StaffPortalCodeunit.Codeunit.al
+   Replace:
+   ...\NEWCHANGES\StaffPortalCodeunit.Codeunit.al
+   Codeunit 50049
+
+2. HRLeaveApplication.Table.al
+   Replace table 50532 "HR Leave Application"
+   Search the project for HRLeaveApplication.Table.al and overwrite that file.
+
+3. ApprovalManagementExt.Codeunit.al
+   Replace:
+   ...\NEWCHANGES\ApprovalManagementExt.Codeunit.al
+   Codeunit 50025
+
+Then in app.json set version higher than the installed one.
+Check Get-NAVAppInfo to find currently installed version, then increment by 1 (e.g. 1.0.5.683 or 1.0.5.684).
+
+Ctrl+Shift+P → AL: Package
+
+Then Administration Shell:
+  Publish-NAVApp ..._<NewVersion>.app
+  Sync-NAVApp -Version <NewVersion>
+  Start-NAVAppDataUpgrade -Version <NewVersion>
+
+Get-NAVAppInfo must show the installed version is <NewVersion>.

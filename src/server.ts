@@ -12,6 +12,7 @@ import { buildAuthRouter, csrfGuard, hydrateBearerAuth, requireAuth } from './au
 import { buildStaffRouter } from './staff.js'
 import { buildModulesRouter } from './staffModules.js'
 import { buildPortalApiRouter } from './portalApi.js'
+import { buildPortalModulesRouter, moduleSettings, portalModuleGuard } from './portalModules.js'
 import { apiRequestLogger, currentRequestId, integrationLogPath } from './requestLogger.js'
 
 const app = express()
@@ -51,6 +52,8 @@ app.use(
 // for the legacy ESS-compatible client.
 app.use('/api', hydrateBearerAuth)
 app.use('/api', csrfGuard)
+// Refuses API calls into modules an SSP administrator has switched off.
+app.use('/api', portalModuleGuard)
 
 function readBuildId() {
   try {
@@ -77,6 +80,7 @@ app.get('/api/config', (_req, res) => {
 // Auth + staff routes consumed by the React Self-Service Portal.
 // Mounted under /api so the SPA's `essClient` configuration works as-is.
 app.use('/api', buildAuthRouter())
+app.use('/api', buildPortalModulesRouter())
 // Per-module request routers (imprest, claim, store-requisition, …) are
 // mounted first so their stubs (overtime/travel) can reply 501
 // without going through the global `requireAuth` middleware that
@@ -345,6 +349,10 @@ app.listen(config.PORT, config.HOST, () => {
       : `React portal build not found at ${portalStaticDir}`,
   )
   console.log(`BC integration logs are written to ${integrationLogPath}`)
+  console.log(`SSP module settings: ${moduleSettings().paths.settingsFile}`)
+  if (config.PORTAL_ADMIN_EMPNOS.length === 0) {
+    console.warn('[portal-modules] PORTAL_ADMIN_EMPNOS is empty; nobody can open the SSP Administration area.')
+  }
 
   const odataCompany = decodeURIComponent(
     (config.BC_ODATA_BASE_URL.match(/Company\('([^']+)'\)/)?.[1] ?? '').replace(/\+/g, ' '),

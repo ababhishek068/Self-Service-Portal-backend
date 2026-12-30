@@ -27,7 +27,6 @@ import {
   fetchRelievers,
   cancelLeaveRequest,
   fetchLeaveRequestDetail,
-  fetchLeaveApprovalRoute,
   getLeaveBalance,
   getLeaveDates,
   listLeaveRequests,
@@ -101,6 +100,7 @@ function normalizeLeaveTypeCode(value: unknown) {
  */
 function effectiveLeaveStatus(request: PortalRequest | undefined): string {
   if (!request) return ''
+  if (request.status === 'Pending Approval') return request.status
   if (['Approved', 'Rejected', 'Cancelled'].includes(request.status)) return request.status
 
   const approvalStatuses = request.approvalSteps.map((step) => step.status)
@@ -239,11 +239,8 @@ export function LeaveRequest() {
   }
   const [searchParams, setSearchParams] = useSearchParams()
   const leaveListQuery = useQuery({ queryKey: ['hr', 'leave-list'], queryFn: listLeaveRequests })
-  const approvalRouteQuery = useQuery({
-    queryKey: ['hr', 'leave-approval-route'],
-    queryFn: fetchLeaveApprovalRoute,
-  })
   const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null)
+  const [pendingScrollToDetail, setPendingScrollToDetail] = useState(false)
   const [creationAttachments, setCreationAttachments] = useState<Attachment[]>([])
   const [creationAttachmentStates, setCreationAttachmentStates] = useState<Record<string, FileUploadItemState>>({})
   const [detailAction, setDetailAction] = useState<string | null>(null)
@@ -323,6 +320,7 @@ export function LeaveRequest() {
   const [startDateTime, setStartDateTime] = useState('')
   const [endDate, setEndDate] = useState('')
   const [returnDate, setReturnDate] = useState('')
+  const [returnSession, setReturnSession] = useState<'Morning' | 'Afternoon' | ''>('')
   const [datesLoading, setDatesLoading] = useState(false)
   const [reliever, setReliever] = useState('')
   const [reason, setReason] = useState('')
@@ -443,7 +441,6 @@ export function LeaveRequest() {
   // the page. Scroll the user straight to it so the next action is in front of them instead
   // of leaving them on the form wondering whether anything happened.
   const detailCardRef = useRef<HTMLDivElement>(null)
-  const [pendingScrollToDetail, setPendingScrollToDetail] = useState(false)
 
   useEffect(() => {
     if (!pendingScrollToDetail || !selectedRequestId) return
@@ -489,13 +486,19 @@ export function LeaveRequest() {
       .then((res) => {
         if (requestId !== leaveDatesRequestId.current) return
         if (res.isWeekend) {
-          setError('Leave start date cannot be on a weekend')
+          setError('Leave start date cannot be on a Sunday')
           if (isHourly) setStartDateTime('')
           else setStartDate('')
           return
         }
         setEndDate(res.endDate)
         setReturnDate(res.returnDate)
+        setReturnSession(
+          res.returnSession === 'Afternoon' ||
+            (res.endDate && res.returnDate && res.endDate === res.returnDate)
+            ? 'Afternoon'
+            : res.returnSession ?? '',
+        )
       })
       .catch((err: unknown) => {
         if (requestId !== leaveDatesRequestId.current) return
@@ -525,6 +528,7 @@ export function LeaveRequest() {
     setStartDateTime('')
     setEndDate('')
     setReturnDate('')
+    setReturnSession('')
     setReliever('')
     setFamilyMember('')
     setDeliveryDate('')
@@ -938,21 +942,22 @@ export function LeaveRequest() {
         const detail = await fetchLeaveRequestDetail(selected.requestNo)
         const mergedApprovalSteps =
           detail.approvalSteps.length > 0
-            ? detail.approvalSteps.map((step, index) => {
-                const previous = nextApprovalSteps[index]
+            ? detail.approvalSteps.map((step) => {
+                const previous = nextApprovalSteps.find(
+                  (candidate) =>
+                    candidate.actorEmployeeNo &&
+                    candidate.actorEmployeeNo === step.actorEmployeeNo,
+                )
                 if (
                   previous &&
                   previous.actorName &&
                   previous.actorName !== 'Awaiting approver assignment' &&
+                  previous.actorName !== previous.actorEmployeeNo &&
                   (!step.actorName ||
                     step.actorName === 'Awaiting approver assignment' ||
                     step.actorName === step.actorEmployeeNo)
                 ) {
-                  return {
-                    ...step,
-                    actorName: previous.actorName,
-                    actorEmployeeNo: step.actorEmployeeNo || ('actorEmployeeNo' in previous ? previous.actorEmployeeNo : undefined),
-                  }
+                  return { ...step, actorName: previous.actorName }
                 }
                 return step
               })
@@ -999,13 +1004,6 @@ export function LeaveRequest() {
     // Approval Entry yet, filtering that step made the entire workflow section
     // disappear (observed with Paternity Leave).
     if (selected.approvalSteps.length > 0) return selected.approvalSteps
-    const route = approvalRouteQuery.data ?? []
-    if (
-      route.length > 0 &&
-      ['Pending Approval', 'Approved', 'Rejected'].includes(selectedEffectiveStatus)
-    ) {
-      return route
-    }
     if (selectedEffectiveStatus === 'Pending Approval') {
       const pendingStep: ApprovalStep = {
         id: `leave-${selected.requestNo}-pending`,
@@ -1024,7 +1022,7 @@ export function LeaveRequest() {
       return [pendingStep]
     }
     return []
-  }, [selected, selectedEffectiveStatus, approvalRouteQuery.data])
+  }, [selected, selectedEffectiveStatus])
   const selectedIsMutable = selected
     ? ['Open', 'Draft', 'Pending Approval'].includes(selectedEffectiveStatus)
     : false
@@ -1223,7 +1221,17 @@ export function LeaveRequest() {
                     <div className="space-y-1.5">
                       <Label>Return Date</Label>
                       <p className="flex h-10 items-center text-sm font-semibold text-slate-700">
-                        {datesLoading ? <Skeleton className="h-5 w-32" /> : returnDate ? formatPretty(returnDate) : DASH}
+                        {datesLoading ? (
+                          <Skeleton className="h-5 w-32" />
+                        ) : returnDate ? (
+                          `${formatPretty(returnDate)}${
+                            returnSession === 'Afternoon' || (endDate && returnDate === endDate)
+                              ? ' (Afternoon)'
+                              : ''
+                          }`
+                        ) : (
+                          DASH
+                        )}
                       </p>
                     </div>
                   </>

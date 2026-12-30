@@ -43,7 +43,9 @@ export function useIdleLogout({
   const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const onLogoutRef = useRef(onLogout)
-  onLogoutRef.current = onLogout
+  useEffect(() => {
+    onLogoutRef.current = onLogout
+  }, [onLogout])
 
   const clearAllTimers = useCallback(() => {
     if (logoutTimerRef.current) clearTimeout(logoutTimerRef.current)

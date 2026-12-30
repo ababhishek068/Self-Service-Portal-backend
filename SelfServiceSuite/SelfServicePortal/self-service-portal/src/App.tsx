@@ -4,6 +4,7 @@ import {
   erpConnectorRoles,
   gatePassReportRoles,
   leaveBalanceReportRoles,
+  portalAdminRoles,
   storeUsageReportRoles,
 } from '@/config/roleAccess'
 import { MainContent } from '@/components/layout/MainContent'
@@ -58,6 +59,8 @@ import { GatePassLog } from '@/pages/reports/GatePassLog'
 import { LeaveBalanceReport } from '@/pages/reports/LeaveBalanceReport'
 import { StoreUsageReport } from '@/pages/reports/StoreUsageReport'
 import { ApiNetworkCheck } from '@/pages/dev/ApiNetworkCheck'
+import { ModuleAuditLog } from '@/pages/admin/ModuleAuditLog'
+import { ModuleManagement } from '@/pages/admin/ModuleManagement'
 
 function ProtectedLayout() {
   const { isAuthenticated, bootstrapped } = useAuth()
@@ -132,6 +135,7 @@ export default function App() {
         <Route path="hr/attendance" element={<Attendance />} />
         <Route path="hr/performance" element={<Performance />} />
         <Route path="hr/training-request" element={<TrainingRequest />} />
+        <Route path="hr/training-needs" element={<TrainingRequest />} />
         <Route path="hr/payslip" element={<Payslip />} />
         <Route path="hr/salary-advance" element={<SalaryAdvance />} />
         <Route path="hr/medical-claim" element={<StaffClaim medicalOnly />} />
@@ -158,6 +162,9 @@ export default function App() {
         <Route path="reports/leave-balance" element={<RoleRoute roles={leaveBalanceReportRoles}><LeaveBalanceReport /></RoleRoute>} />
         <Route path="reports/gate-pass-log" element={<RoleRoute roles={gatePassReportRoles}><GatePassLog /></RoleRoute>} />
         <Route path="reports/erp-connector" element={<RoleRoute roles={erpConnectorRoles}><ErpConnector /></RoleRoute>} />
+        <Route path="admin" element={<Navigate to="/admin/modules" replace />} />
+        <Route path="admin/modules" element={<RoleRoute roles={portalAdminRoles}><ModuleManagement /></RoleRoute>} />
+        <Route path="admin/audit-log" element={<RoleRoute roles={portalAdminRoles}><ModuleAuditLog /></RoleRoute>} />
         {import.meta.env.DEV ? <Route path="dev/api-check" element={<ApiNetworkCheck />} /> : null}
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import { AmbientLayer } from '@/components/layout/AmbientLayer'
 import { Footer } from '@/components/layout/Footer'
+import { ModuleGate } from '@/components/shared/ModuleGate'
 
 export function MainContent() {
   const location = useLocation()
@@ -16,7 +17,9 @@ export function MainContent() {
       <AmbientLayer />
       <div ref={scrollRef} className="portal-scrollbar-light relative z-10 min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         <div key={location.pathname} className="animate-page-in">
-          <Outlet />
+          <ModuleGate>
+            <Outlet />
+          </ModuleGate>
         </div>
       </div>
       {/* Global "Powered by" credit — shown on every authenticated screen. */}
