@@ -369,7 +369,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.331 — 2026-12-30 (Petty Cash Request submit amount fix & Division/Branch forwarding; HO Saturday half-day, Experience Letters PDF)'
+  'v1.0.3.332 — 2026-12-30 (Profile Employment History from Internal Employment History via CuPortalEmployeeData; Petty Cash Request fix)'
 
 interface LookupSpec {
   service: string
@@ -5333,7 +5333,15 @@ export function buildPortalApiRouter() {
         'InternalEmploymentHistory',
         'Internal_Employment_History',
       ]
-      const [employeeMerged, kin, historyRaw, qualifications, assets, jobRespSoap] = await Promise.all([
+      const employeeDataSoapEndpoint = {
+        url:
+          config.BC_SOAP_EMPLOYEE_DATA_CODEUNIT_URL ??
+          deriveCodeunitSoapUrl(config.BC_SOAP_CODEUNIT_URL, 'CuPortalEmployeeData'),
+        namespace:
+          config.BC_SOAP_EMPLOYEE_DATA_NAMESPACE ??
+          codeunitSoapNamespace('CuPortalEmployeeData'),
+      }
+      const [employeeMerged, kin, historyRaw, qualifications, assets, jobRespSoap, empHistorySoap] = await Promise.all([
         fetchMergedEmployeeRecord(authUser.employeeNo).catch(() => null),
         fetchOData('QyHREmployeeKin', {
           $filter: `EmployeeCode eq '${odataString(authUser.employeeNo)}'`,
@@ -5356,14 +5364,12 @@ export function buildPortalApiRouter() {
         callSoapMethod(
           'GetEmployeeJobResponsibilities',
           { employeeNo: authUser.employeeNo },
-          {
-            url:
-              config.BC_SOAP_EMPLOYEE_DATA_CODEUNIT_URL ??
-              deriveCodeunitSoapUrl(config.BC_SOAP_CODEUNIT_URL, 'CuPortalEmployeeData'),
-            namespace:
-              config.BC_SOAP_EMPLOYEE_DATA_NAMESPACE ??
-              codeunitSoapNamespace('CuPortalEmployeeData'),
-          },
+          employeeDataSoapEndpoint,
+        ).catch(() => null),
+        callSoapMethod(
+          'GetEmployeeEmploymentHistory',
+          { employeeNo: authUser.employeeNo },
+          employeeDataSoapEndpoint,
         ).catch(() => null),
       ])
       let employee = employeeMerged ?? {}
@@ -5592,46 +5598,66 @@ export function buildPortalApiRouter() {
           address: text(row, ['Address', 'KinAddress', 'Kin_Address']),
         })),
         employmentHistory: (() => {
-          const mapped = (Array.isArray(historyRaw) ? historyRaw : []).map((row) => {
-            const reason = text(row, [
-              'Reason_for_Change',
-              'ReasonForChange',
-              'Reason_For_Change',
-              'Type',
-              'EmploymentType',
-            ])
-            const company = text(row, [
-              'Company_Name',
-              'CompanyName',
-              'Employer',
-              'Organisation',
-              'Organization',
-            ])
-            const isInternal =
-              /promotion|demotion|transfer|employment|acting|temporary|delegation|internal/i.test(
-                `${reason} ${company}`,
-              ) || !company
-            return {
-              organisation: company || 'Hijra Bank',
-              position: text(row, ['Job_Title', 'JobTitle', 'Position', 'Job']),
-              fromDate: filterBcDate(text(row, ['From', 'FromDate', 'StartDate', 'From_Date'])),
-              toDate: filterBcDate(text(row, ['To_Date', 'ToDate', 'EndDate', 'To'])) || 'Present',
-              type: reason || (isInternal ? 'Internal' : 'External'),
+          let soapHistory: ODataRecord[] = []
+          const rawSoap = String(empHistorySoap?.returnValue ?? '').trim()
+          if (rawSoap) {
+            try {
+              const parsed = JSON.parse(rawSoap)
+              if (Array.isArray(parsed)) soapHistory = parsed as ODataRecord[]
+            } catch {
+              soapHistory = []
             }
-          })
-          const hasCurrent = mapped.some((row) => {
-            const to = String(row.toDate || '').trim().toLowerCase()
-            return !to || to === 'present' || to.startsWith('0001')
-          })
-          // UAT: when BC has no external history rows, still show the current role.
-          if (!hasCurrent) {
+          }
+          const sourceRows =
+            soapHistory.length > 0 ? soapHistory : Array.isArray(historyRaw) ? historyRaw : []
+          const mapped = sourceRows
+            .map((row) => {
+              const reason = text(row, [
+                'reasonForChange',
+                'Reason_for_Change',
+                'ReasonForChange',
+                'Reason_For_Change',
+                'Type',
+                'EmploymentType',
+              ])
+              const company = text(row, [
+                'companyName',
+                'Company_Name',
+                'CompanyName',
+                'Employer',
+                'Organisation',
+                'Organization',
+              ])
+              const isCurrent =
+                row.current === true ||
+                String(row.current ?? '').toLowerCase() === 'true'
+              const isInternal =
+                /promotion|demotion|transfer|employment|acting|temporary|delegation|internal/i.test(
+                  `${reason} ${company}`,
+                ) || !company
+              const rawTo = filterBcDate(
+                text(row, ['toDate', 'To_Date', 'ToDate', 'EndDate', 'To']),
+              )
+              return {
+                organisation: company || 'Hijra Bank',
+                position: text(row, ['jobTitle', 'Job_Title', 'JobTitle', 'Position', 'Job']),
+                fromDate: filterBcDate(
+                  text(row, ['fromDate', 'From', 'FromDate', 'StartDate', 'From_Date']),
+                ),
+                toDate: rawTo || 'Present',
+                type: reason || (isCurrent ? 'Current' : isInternal ? 'Internal' : 'External'),
+              }
+            })
+            .sort((left, right) => (left.fromDate || '').localeCompare(right.fromDate || ''))
+          // Only synthesize a single current-role row when BC has zero history records.
+          if (mapped.length === 0) {
             const organisation =
               text(employee, ['CompanyName', 'Company_Name', 'Company', 'Employer']) || 'Hijra Bank'
             const position =
               jobTitle ||
               text(employee, ['JobTitle', 'Job_Title', 'CurrentJobTitle'], authUser.jobTitle) ||
               '—'
-            mapped.unshift({
+            mapped.push({
               organisation,
               position,
               fromDate: dateOfJoin,

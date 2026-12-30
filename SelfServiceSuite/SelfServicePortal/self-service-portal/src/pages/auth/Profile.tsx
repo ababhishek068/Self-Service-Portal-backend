@@ -204,7 +204,16 @@ export function Profile() {
       ? ([{ id: 'from', header: 'From', cell: (row) => formatDate(row.fromDate) }] as DataTableColumn<EmploymentRecord>[])
       : []),
     ...(hasAny(historyRows, (r) => r.toDate)
-      ? ([{ id: 'to', header: 'To', cell: (row) => row.toDate }] as DataTableColumn<EmploymentRecord>[])
+      ? ([
+          {
+            id: 'to',
+            header: 'To',
+            cell: (row) =>
+              !row.toDate || row.toDate.toLowerCase() === 'present'
+                ? 'Present'
+                : formatDate(row.toDate),
+          },
+        ] as DataTableColumn<EmploymentRecord>[])
       : []),
     { id: 'type', header: 'Type', cell: (row) => row.type },
   ]
