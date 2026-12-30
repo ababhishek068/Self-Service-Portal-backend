@@ -65,8 +65,8 @@ export function PettyCashReplenishment() {
             : String(profile?.departmentCode ?? employee?.departmentCode ?? '').trim()
         const division =
           orgKind === 'district'
-            ? ''
-            : String(profile?.divisionCode ?? profile?.division ?? '').trim()
+            ? String(profile?.branchCode ?? employee?.branchCode ?? '').trim()
+            : String(profile?.divisionCode ?? profile?.division ?? profile?.branchCode ?? employee?.branchCode ?? '').trim()
         return createPettyCashReplenishment({
           ...(values as PettyCashReplenishmentForm),
           sector: '',

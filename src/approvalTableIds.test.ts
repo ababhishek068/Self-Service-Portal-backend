@@ -1236,6 +1236,34 @@ describe('HO Saturday half-day leave dates and posted status', () => {
   })
 })
 
+describe('interBankSubmitValidationValues', () => {
+  it('accepts Amount_2 / Amount / Request_Amt_LCY when Source_Amount is missing on OData', async () => {
+    const { interBankSubmitValidationValues } = await import('./staffModules.js')
+    assert.deepEqual(
+      interBankSubmitValidationValues({
+        Receiving_Account: 'BNK00001',
+        Amount_2: 50,
+      }),
+      { sourceAmount: 50, receivingAccount: 'BNK00001' },
+    )
+    assert.deepEqual(
+      interBankSubmitValidationValues({
+        ReceivingAccount: 'BNK00001',
+        Source_Amount: 0,
+        Request_Amt_LCY: 125.5,
+      }),
+      { sourceAmount: 125.5, receivingAccount: 'BNK00001' },
+    )
+    assert.deepEqual(
+      interBankSubmitValidationValues({
+        Receiving_Account: ' ',
+        Amount: 0,
+      }),
+      { sourceAmount: 0, receivingAccount: '' },
+    )
+  })
+})
+
 describe('attendance late sign-out and overnight checkout mapping', () => {
   const userFixture = {
     employeeNo: 'EMP-001',

@@ -369,7 +369,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.330 — 2026-12-30 (HO/HQ Saturday half-day leave & attendance detection aligned with BC AL; Profile Experience Letters, full approval history)'
+  'v1.0.3.331 — 2026-12-30 (Petty Cash Request submit amount fix & Division/Branch forwarding; HO Saturday half-day, Experience Letters PDF)'
 
 interface LookupSpec {
   service: string

@@ -958,23 +958,35 @@ const interBankTransfer: ModuleSpec = {
     cancel: 'CancelInterBankTransferRequest',
   },
   params: {
-    saveHeader: ({ req, user, no }) => ({
-      myUserId: user.userID,
-      staffNo: user.employeeNo,
-      myAction: no ? 'edit' : 'create',
-      // Leave org blank — AL stamps Sector/Department/Branch from Employee No only.
-      // Sending portal org codes made BC reject: Branch when Department already selected.
-      sector: '',
-      remarks: req.body?.remarks ?? '',
-      division: '',
-      department: '',
-      dateCreated: req.body?.dateCreated ?? '',
-      sourceAmount: Number(req.body?.sourceAmount ?? 0),
-      payingAccount: '',
-      receivingAmount: Number(req.body?.receivingAmount ?? req.body?.sourceAmount ?? 0),
-      receivingAccount: req.body?.receivingAccount ?? '',
-      interBankTransferNo: no,
-    }),
+    saveHeader: ({ req, user, no }) => {
+      // Forward the requester's Division/Branch and Department codes to AL (soft-assigned
+      // without Validate inside EnsureInterBankTransferDivision, so BC never triggers the
+      // "Branch when Department already selected" table error).
+      const divisionHint = String(req.body?.division ?? user.branchCode ?? '')
+        .trim()
+        .slice(0, 20)
+      const departmentHint = String(req.body?.department ?? user.department ?? '')
+        .trim()
+        .slice(0, 20)
+      const sectorHint = String(req.body?.sector ?? '')
+        .trim()
+        .slice(0, 20)
+      return {
+        myUserId: user.userID,
+        staffNo: user.employeeNo,
+        myAction: no ? 'edit' : 'create',
+        sector: sectorHint,
+        remarks: req.body?.remarks ?? '',
+        division: divisionHint,
+        department: departmentHint,
+        dateCreated: req.body?.dateCreated ?? '',
+        sourceAmount: Number(req.body?.sourceAmount ?? 0),
+        payingAccount: '',
+        receivingAmount: Number(req.body?.receivingAmount ?? req.body?.sourceAmount ?? 0),
+        receivingAccount: req.body?.receivingAccount ?? '',
+        interBankTransferNo: no,
+      }
+    },
     submit: ({ no }) => ({ docNo: no }),
     cancel: ({ no }) => ({ docNo: no, requisitionNo: no }),
   },
@@ -3322,6 +3334,45 @@ export async function assertAssetTransferToolNotAlreadyAssigned(
   }
 }
 
+/**
+ * Extracts requested amount and receiving account from PgInterBankTransfers OData rows.
+ * BC exposes Amount_2 / Amount2 / Amount / Request_Amt_LCY / Pay_Amt_LCY rather than
+ * Source_Amount on many tenants, so checking only Source_Amount wrongly blocks submission.
+ */
+export function interBankSubmitValidationValues(header: ODataRecord) {
+  const amountKeys = [
+    'Source_Amount',
+    'SourceAmount',
+    'Amount_2',
+    'Amount2',
+    'Receiving_Amount',
+    'ReceivingAmount',
+    'Request_Amt_LCY',
+    'RequestAmtLCY',
+    'Pay_Amt_LCY',
+    'PayAmtLCY',
+    'Amount',
+  ]
+  let sourceAmount = 0
+  for (const key of amountKeys) {
+    const raw = header[key]
+    if (raw === undefined || raw === null || raw === '') continue
+    const num = Number(raw)
+    if (Number.isFinite(num) && num > 0) {
+      sourceAmount = num
+      break
+    }
+  }
+  const receivingAccount = fieldText(header, [
+    'Receiving_Account',
+    'ReceivingAccount',
+    'Receiving Bank Account',
+    'Receiving_Bank_Account',
+    'ReceivingBankAccount',
+  ]).trim()
+  return { sourceAmount, receivingAccount }
+}
+
 export async function submitPortalModuleRequest(
   spec: ModuleSpec,
   user: AuthUser,
@@ -3357,8 +3408,7 @@ export async function submitPortalModuleRequest(
     await assertAssetTransferToolsChecklist(spec, user, no, header)
   }
   if (spec.module === 'inter-bank-transfer') {
-    const sourceAmount = Number(header.Source_Amount ?? header.SourceAmount ?? 0)
-    const receivingAccount = fieldText(header, ['Receiving_Account', 'ReceivingAccount'])
+    const { sourceAmount, receivingAccount } = interBankSubmitValidationValues(header)
     // HB 05/08/2026: paying bank account is not collected from the requester.
     if (sourceAmount <= 0 || !receivingAccount) {
       throw Object.assign(
