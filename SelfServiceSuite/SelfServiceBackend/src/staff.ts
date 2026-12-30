@@ -27,13 +27,22 @@ import { requireAuth } from './auth.js'
 import { sortNewestFirst } from './sortNewestFirst.js'
 import { approvalTableFilter, approvalModuleFromEntry, resolveApprovalModuleFromEntry, approvalTableIdsFor, type ApprovalTableKey } from './approvalTableIds.js'
 import {
+  canModifyAttachmentsBeforeApproval,
   findFrontendModuleSpec,
   getPortalModuleDocument,
   listPortalModuleLines,
   uploadPortalAttachment,
+  validatePortalAttachment,
 } from './staffModules.js'
 import {
+  isUuidLike,
+  listAttachmentAudit,
+  lookupRecordedAttachmentUploader,
+  recordAttachmentAudit,
+} from './attachmentAudit.js'
+import {
   resolveLeaveStatus,
+  resolveSentBackDetails,
   statusFromBc,
   documentStatusFromBc,
   leaveIsPendingInBc,
@@ -46,6 +55,7 @@ import {
   resolveLeaveApprovalStepsAsync,
   resolveLeaveApprovalRouteAsync,
 } from './leaveApprovalSteps.js'
+import { getLeaveFlexibleSchedule, saveLeaveFlexibleSchedule } from './leaveFlexibleSchedules.js'
 import { logDiagnostic } from './requestLogger.js'
 import { config } from './config.js'
 import { fetchEmployeeRecordWithCardFields } from './employeeProfile.js'
@@ -238,11 +248,13 @@ export function leaveApprovalSoapParams(employeeNo: string, requisitionNo: strin
 
 /**
  * A SOAP response can fail after BC has already committed the workflow entry
- * (for example while queueing notification email). The committed BC state is
- * authoritative, so a confirmed Pending Approval postcondition is success.
+ * (for example while queueing notification email), or an older/unmatched BC
+ * workflow can return truthy SOAP while leaving the document Open with zero
+ * approval entries. Always require BC postcondition confirmation before
+ * telling the requester that the leave entered approval.
  */
-export function leaveApprovalSubmissionAccepted(soapSucceeded: boolean, pendingConfirmedInBc: boolean) {
-  return soapSucceeded || pendingConfirmedInBc
+export function leaveApprovalSubmissionAccepted(_soapSucceeded: boolean, pendingConfirmedInBc: boolean) {
+  return pendingConfirmedInBc
 }
 
 /** Approval submission uses only the exact document numbers exposed by BC. */
@@ -1359,7 +1371,7 @@ async function fetchOwnedLeaveRow(user: ReturnType<typeof authUser>, no: string)
   return null
 }
 
-function mapLeaveAttachmentsSimple(rows: ODataRecord[]) {
+function mapLeaveAttachmentsSimple(rows: ODataRecord[], docNo = '', fallbackName = '') {
   return rows.map((row, index) => {
     const baseName = fieldText(row, ['FileName', 'Name'], `attachment-${index + 1}`)
     const extension = fieldText(row, ['FileExtension', 'Extension'])
@@ -1367,16 +1379,32 @@ function mapLeaveAttachmentsSimple(rows: ODataRecord[]) {
       extension && !baseName.toLowerCase().endsWith(`.${extension.toLowerCase()}`)
         ? `${baseName}.${extension}`
         : baseName
+    const id = fieldText(row, ['ID', 'Id', 'AttachmentID', 'Attachment_ID', 'EntryNo', 'Entry_No'], String(index + 1))
+    const recorded = docNo ? lookupRecordedAttachmentUploader(50532, docNo, 0, id, fileName) : null
+    const rawAttachedBy = fieldText(row, ['AttachedBy', 'Attached_By', 'User'])
+    const attachedBy =
+      recorded?.actorName ||
+      (rawAttachedBy && !isUuidLike(rawAttachedBy) ? rawAttachedBy : fallbackName || '')
     return {
-      id: fieldText(row, ['ID', 'Id', 'AttachmentID', 'Attachment_ID', 'EntryNo', 'Entry_No'], String(index + 1)),
+      id,
       fileName,
       fileType: fieldText(row, ['MimeType', 'ContentType'], 'application/octet-stream'),
       size: fieldNumber(row, ['FileSize', 'Size']),
       description: fieldText(row, ['Description'], baseName),
       progress: 100,
       uploadedAt: fieldText(row, ['AttachedDate', 'Date', 'CreatedAt'], ''),
+      ...(attachedBy ? { attachedBy } : {}),
     }
   })
+}
+
+function leaveHeaderIsOpen(row: ODataRecord) {
+  return ['Open', 'Draft', 'New'].includes(statusFromBc(documentStatusFromBc(row, 'leave')))
+}
+
+function leaveDraftEditable(row: ODataRecord, resolvedStatus: string) {
+  if (resolvedStatus === 'Open' || resolvedStatus === 'Draft') return true
+  return resolvedStatus === 'Returned' && leaveHeaderIsOpen(row)
 }
 
 async function buildLeavePortalDetail(
@@ -1388,6 +1416,12 @@ async function buildLeavePortalDetail(
 ) {
   const applicationCode = fieldText(row, ['ApplicationCode', 'Application_Code', 'No'], no)
   const status = resolveLeaveStatus(row, approvalEntries)
+  const headerStatus = statusFromBc(documentStatusFromBc(row, 'leave'))
+  const sentBack =
+    status === 'Returned' ? resolveSentBackDetails(approvalEntries, headerStatus) : null
+  const flexRecord = getLeaveFlexibleSchedule(applicationCode) || getLeaveFlexibleSchedule(no)
+  const baseReason = fieldText(row, ['Reasonforleave', 'Reason_for_leave', 'Reason', 'reason'])
+  const fullReason = flexRecord?.fullReason || baseReason
   const approvalSteps = await resolveLeaveApprovalStepsAsync(row, approvalEntries, applicationCode, {
     employeeNo: fieldText(row, ['EmployeeNo', 'Employee_No'], user.employeeNo),
     userID: user.userID,
@@ -1420,10 +1454,19 @@ async function buildLeavePortalDetail(
       EndDate: fieldText(row, ['EndDate', 'End_Date']),
       ReturnDate: fieldText(row, ['ReturnDate', 'Return_Date']),
       RelieverName: fieldText(row, ['RelieverName', 'Reliever_Name']),
-      Reason: fieldText(row, ['Reasonforleave', 'Reason_for_leave', 'Reason', 'reason']),
+      Reason: fullReason,
+      reason: fullReason,
+      fullReason,
+      flexibleSchedule: flexRecord?.flexibleSchedule ?? null,
+      ...(sentBack ? { sentBack } : {}),
     },
     approvalSteps,
-    attachments: mapLeaveAttachmentsSimple(attachments),
+    attachments: mapLeaveAttachmentsSimple(
+      attachments,
+      applicationCode,
+      fieldText(row, ['EmployeeName', 'StaffName'], user.displayName || user.employeeNo),
+    ),
+    attachmentHistory: listAttachmentAudit(50532, applicationCode),
   }
 }
 
@@ -2080,32 +2123,40 @@ export function buildStaffRouter() {
         )
       }
       res.json({
-        rows: list.map((row) => {
-          const applicationCode = fieldText(row, ['ApplicationCode', 'Application_Code', 'No'])
-          const docEntries = leaveApprovalEntriesForDocument(approvalsByDoc, applicationCode)
-          const senderMatches = senderIndex.get(normalizedLeaveKey(applicationCode)) ?? []
-          const approvalEntries = dedupeApprovalEntryList(docEntries, senderMatches)
-          const status = resolveLeaveStatus(row, approvalEntries)
-          if (leaveDebug) {
-            logDiagnostic(
-              `[leave-list]   ${logSafe(applicationCode)} status=${status} byDoc=${docEntries.length} bySender=${senderMatches.length} hdrStatus=${logSafe(row.Status ?? row.ApprovalStatus ?? '')}`,
+        rows: await Promise.all(
+          list.map(async (row) => {
+            const applicationCode = fieldText(row, ['ApplicationCode', 'Application_Code', 'No'])
+            const docEntries = leaveApprovalEntriesForDocument(approvalsByDoc, applicationCode)
+            const senderMatches = senderIndex.get(normalizedLeaveKey(applicationCode)) ?? []
+            const rawApprovalEntries = dedupeApprovalEntryList(docEntries, senderMatches)
+            const hasRejected = rawApprovalEntries.some(
+              (entry) => statusFromBc(fieldText(entry, ['Status'])) === 'Rejected',
             )
-          }
-          return {
-            ApplicationCode: applicationCode,
-            LeaveType: String(row.LeaveType ?? row.Leave_Type ?? ''),
-            LeaveTypeCode: String(row.LeaveTypeCode ?? row.Leave_Type_Code ?? row.LeaveType ?? ''),
-            ApplicationDate: String(row.ApplicationDate ?? row.Application_Date ?? ''),
-            DaysApplied:
-              Number(row.DaysApplied ?? row.Days_Applied ?? row.NoofDays ?? row.No_of_Days ?? 0) ||
-              undefined,
-            StartDate: String(row.StartDate ?? row.Start_Date ?? ''),
-            EndDate: String(row.EndDate ?? row.End_Date ?? ''),
-            ReturnDate: String(row.ReturnDate ?? row.Return_Date ?? ''),
-            RelieverName: String(row.RelieverName ?? row.Reliever_Name ?? ''),
-            Status: status,
-          }
-        }),
+            const approvalEntries = hasRejected
+              ? await enrichLeaveApprovalEntries(rawApprovalEntries)
+              : rawApprovalEntries
+            const status = resolveLeaveStatus(row, approvalEntries)
+            if (leaveDebug) {
+              logDiagnostic(
+                `[leave-list]   ${logSafe(applicationCode)} status=${status} byDoc=${docEntries.length} bySender=${senderMatches.length} hdrStatus=${logSafe(row.Status ?? row.ApprovalStatus ?? '')}`,
+              )
+            }
+            return {
+              ApplicationCode: applicationCode,
+              LeaveType: String(row.LeaveType ?? row.Leave_Type ?? ''),
+              LeaveTypeCode: String(row.LeaveTypeCode ?? row.Leave_Type_Code ?? row.LeaveType ?? ''),
+              ApplicationDate: String(row.ApplicationDate ?? row.Application_Date ?? ''),
+              DaysApplied:
+                Number(row.DaysApplied ?? row.Days_Applied ?? row.NoofDays ?? row.No_of_Days ?? 0) ||
+                undefined,
+              StartDate: String(row.StartDate ?? row.Start_Date ?? ''),
+              EndDate: String(row.EndDate ?? row.End_Date ?? ''),
+              ReturnDate: String(row.ReturnDate ?? row.Return_Date ?? ''),
+              RelieverName: String(row.RelieverName ?? row.Reliever_Name ?? ''),
+              Status: status,
+            }
+          }),
+        ),
       })
     }),
   )
@@ -2584,28 +2635,64 @@ export function buildStaffRouter() {
         return
       }
 
-      const approvalEntries = leaveApprovalEntriesForDocument(
-        await fetchLeaveApprovalEntriesByDocumentNos([no]),
-        no,
+      const approvalEntries = await enrichLeaveApprovalEntries(
+        leaveApprovalEntriesForDocument(
+          await fetchLeaveApprovalEntriesByDocumentNos([no]),
+          no,
+        ),
       )
+      const approvalSteps = await resolveLeaveApprovalStepsAsync(row, approvalEntries, no, {
+        employeeNo: fieldText(row, ['EmployeeNo', 'Employee_No'], user.employeeNo),
+        userID: user.userID,
+        department: user.department,
+      })
       const status = resolveLeaveStatus(row, approvalEntries)
-      if (status !== 'Open' && status !== 'Draft') {
+      if (!leaveDraftEditable(row, status) && !canModifyAttachmentsBeforeApproval(status, approvalSteps, row, 'leave')) {
         res.status(422).json({
           ok: false,
-          message: 'Attachments cannot be added after the request has been submitted for approval.',
+          message: 'Attachments are locked because this request has already received an approval.',
           code: 'ATTACHMENT_LOCKED',
         })
         return
       }
 
+      const validated = validatePortalAttachment(req.body ?? {})
       await uploadPortalAttachment(50532, no, req.body ?? {})
+      const actorName =
+        String(user.displayName ?? '').trim() ||
+        fieldText(row, ['EmployeeName', 'StaffName'], user.employeeNo) ||
+        user.employeeNo
       const attachments = (await fetchOData('QyDocumentAttachments', {
         $filter: `No eq '${odataString(no)}' and TableID eq 50532`,
       }).catch(() => [])) as ODataRecord[] | null
+      const mappedAttachments = mapLeaveAttachmentsSimple(
+        Array.isArray(attachments) ? attachments : [],
+        no,
+        actorName,
+      )
+      const matchedUploaded = mappedAttachments.find(
+        (item) => item.fileName.toLowerCase() === validated.fileName.toLowerCase(),
+      )
+      recordAttachmentAudit({
+        tableId: 50532,
+        docNo: no,
+        attachmentId: matchedUploaded?.id,
+        action: 'Uploaded',
+        fileName: validated.fileName,
+        description: validated.description,
+        actorEmployeeNo: user.employeeNo,
+        actorName,
+        actorUserId: user.userID,
+      })
 
       res.status(201).json({
         ok: true,
-        attachments: mapLeaveAttachmentsSimple(Array.isArray(attachments) ? attachments : []),
+        attachments: mapLeaveAttachmentsSimple(
+          Array.isArray(attachments) ? attachments : [],
+          no,
+          actorName,
+        ),
+        attachmentHistory: listAttachmentAudit(50532, no),
       })
     }),
   )
@@ -2656,12 +2743,14 @@ export function buildStaffRouter() {
         res.status(404).json({ ok: false, message: 'Leave application not found.' })
         return
       }
-      const approvalEntries = leaveApprovalEntriesForDocument(
-        await fetchLeaveApprovalEntriesByDocumentNos(expandLeaveCancelDocumentNos(no, row)),
-        no,
+      const approvalEntries = await enrichLeaveApprovalEntries(
+        leaveApprovalEntriesForDocument(
+          await fetchLeaveApprovalEntriesByDocumentNos(expandLeaveCancelDocumentNos(no, row)),
+          no,
+        ),
       )
       const status = resolveLeaveStatus(row, approvalEntries)
-      if (!['Open', 'Draft'].includes(status)) {
+      if (!leaveDraftEditable(row, status)) {
         res.status(422).json({
           ok: false,
           code: 'LEAVE_DELETE_NOT_ALLOWED',
@@ -2690,6 +2779,8 @@ export function buildStaffRouter() {
           isHalfDayLeave: z.union([z.literal('0'), z.literal('1'), z.literal('2')]).default('0'),
           reliever: z.string().optional().default(''),
           reason: z.string().min(1),
+          fullReason: z.string().optional(),
+          flexibleSchedule: z.array(z.any()).optional(),
           requisitionNo: z.string().optional().default(''),
           requestApproval: z.boolean().optional().default(true),
           endDate: z.string().optional().default(''),
@@ -2891,7 +2982,7 @@ export function buildStaffRouter() {
         startDate: formattedStartDate,
         endDate: formattedEndDate || formattedStartDate,
         returnDate: formattedReturnDate || formattedEndDate || formattedStartDate,
-        reason: body.reason,
+        reason: (body.reason || '').trim().slice(0, 50),
         reliever: body.reliever,
         myUserID: user.userID,
         leaveType: body.leaveType,
@@ -2911,6 +3002,21 @@ export function buildStaffRouter() {
               () => '',
             ))
           : body.requisitionNo || fromReturn
+
+      if (documentNo && (body.flexibleSchedule?.length || body.fullReason)) {
+        saveLeaveFlexibleSchedule({
+          documentNo,
+          employeeNo: user.employeeNo,
+          fullReason: body.fullReason || body.reason,
+          flexibleSchedule: body.flexibleSchedule || [],
+          appliedDays: body.appliedDays,
+          startDate: formattedStartDate,
+          endDate: formattedEndDate || formattedStartDate,
+          returnDate: formattedReturnDate || formattedEndDate || formattedStartDate,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        })
+      }
 
       let status = 'Open'
       if (documentNo && action === 'create' && body.requestApproval !== false) {
@@ -2970,13 +3076,15 @@ export function buildStaffRouter() {
         res.status(404).json({ ok: false, message: 'Leave application not found.' })
         return
       }
-      const status = resolveLeaveStatus(row)
-      if (status !== 'Pending Approval') {
+      const approvalEntries = await loadLeaveApprovalEntries(body.no, false, user)
+      const status = resolveLeaveStatus(row, approvalEntries)
+      const canReopen = status === 'Pending Approval' || (status === 'Returned' && !leaveHeaderIsOpen(row))
+      if (!canReopen) {
         res.status(422).json({
           ok: false,
           message:
-            ['Open', 'Draft'].includes(status)
-              ? 'This application is already a draft. Use Delete Draft to remove it permanently.'
+            leaveDraftEditable(row, status)
+              ? 'This application is already a draft. Update it or use Delete Draft to remove it permanently.'
               : 'Only a pending leave approval can be cancelled.',
         })
         return
@@ -3168,9 +3276,11 @@ async function waitForLeavePendingInBc(
         return
       }
 
-      const existingApprovalEntries = leaveApprovalEntriesForDocument(
-        await fetchLeaveApprovalEntriesByDocumentNos(expandLeaveCancelDocumentNos(body.no, row)),
-        body.no,
+      const existingApprovalEntries = await enrichLeaveApprovalEntries(
+        leaveApprovalEntriesForDocument(
+          await fetchLeaveApprovalEntriesByDocumentNos(expandLeaveCancelDocumentNos(body.no, row)),
+          body.no,
+        ),
       )
       const currentStatus = resolveLeaveStatus(row, existingApprovalEntries)
       if (currentStatus === 'Pending Approval') {
@@ -3188,7 +3298,7 @@ async function waitForLeavePendingInBc(
         })
         return
       }
-      if (!['Open', 'Draft'].includes(currentStatus)) {
+      if (!leaveDraftEditable(row, currentStatus)) {
         res.status(422).json({
           ok: false,
           message: `Leave application is already ${currentStatus.toLowerCase()}.`,
@@ -3205,18 +3315,11 @@ async function waitForLeavePendingInBc(
       const soap = await tryRequestLeaveApproval(user, candidates)
       // BC can commit the approval before a late SOAP fault/timeout is returned
       // (most commonly while notification email is being queued). Always read
-      // the postcondition before reporting failure to the requester.
+      // the postcondition before reporting success or failure to the requester.
       const wait = await waitForLeavePendingInBc(user, body.no, row)
-      if (!leaveApprovalSubmissionAccepted(soap.ok, wait.confirmed)) {
-        res.status(422).json({ ok: false, message: soap.message })
-        return
-      }
       const soapTrace = soap.ok
         ? soap.returnValue
-        : `SOAP response failed after BC confirmed Pending Approval: ${soap.message}`
-
-      // Ground-truth snapshot for this explicit action (low volume — one per
-      // click). Reveals whether BC actually created an approval entry.
+        : `SOAP response failed after BC poll: ${soap.message}`
       const diagnostic = await buildLeaveApprovalDiagnostic(
         user,
         body.no,
@@ -3231,6 +3334,26 @@ async function waitForLeavePendingInBc(
           `[leave-approval] senderDocs=${logSafe(JSON.stringify(diagnostic.senderDocs), 2000)}`,
         )
       }
+      const resolvedStatus = wait.row
+        ? resolveLeaveStatus(wait.row, wait.approvalEntries)
+        : wait.confirmed
+          ? 'Pending Approval'
+          : 'Open'
+
+      if (!leaveApprovalSubmissionAccepted(soap.ok, wait.confirmed)) {
+        res.status(422).json({
+          ok: false,
+          confirmedInBc: false,
+          status: resolvedStatus,
+          requestId: `leave-${body.no}`,
+          message: !soap.ok
+            ? soap.message
+            : 'Business Central did not move this leave application to Pending Approval or create an approval entry (still Open). Verify the Leave Approval Workflow and Approval User Setup in Business Central, then try again.',
+          diagnostic,
+        })
+        return
+      }
+
       const approvalSteps = wait.row
         ? await resolveLeaveApprovalStepsAsync(wait.row, wait.approvalEntries, body.no, {
             employeeNo: user.employeeNo,
@@ -3238,11 +3361,6 @@ async function waitForLeavePendingInBc(
             department: user.department,
           })
         : mapApprovalSteps(wait.approvalEntries)
-      const resolvedStatus = wait.row
-        ? resolveLeaveStatus(wait.row, wait.approvalEntries)
-        : wait.confirmed
-          ? 'Pending Approval'
-          : 'Open'
 
       if (!approvalSteps.length && wait.confirmed) {
         const fallbackSteps = wait.row

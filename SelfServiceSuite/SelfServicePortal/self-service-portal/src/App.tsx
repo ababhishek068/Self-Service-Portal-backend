@@ -1,9 +1,10 @@
-import { Navigate, Route, Routes, useParams } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { RoleRoute } from '@/components/shared/RoleRoute'
 import {
   erpConnectorRoles,
   gatePassReportRoles,
   leaveBalanceReportRoles,
+  portalAdminRoles,
   storeUsageReportRoles,
 } from '@/config/roleAccess'
 import { MainContent } from '@/components/layout/MainContent'
@@ -27,7 +28,9 @@ import { HodEmployeeDetail } from '@/pages/hod/HodEmployeeDetail'
 import { HodTeamRequests } from '@/pages/hod/HodTeamRequests'
 import { StaffOnLeave } from '@/pages/hod/StaffOnLeave'
 import { PurchaseRequisition } from '@/pages/facility/PurchaseRequisition'
+import { ForeignPurchaseRequest } from '@/pages/facility/ForeignPurchaseRequest'
 import { StoreRequisition } from '@/pages/facility/StoreRequisition'
+import { ServiceFacilityRequest } from '@/pages/facility/ServiceFacilityRequest'
 import { ImprestRequest } from '@/pages/finance/ImprestRequest'
 import { ImprestSurrender } from '@/pages/finance/ImprestSurrender'
 import { PettyCash } from '@/pages/finance/PettyCash'
@@ -40,6 +43,8 @@ import { LeaveStatement } from '@/pages/hr/LeaveStatement'
 import { EmployeeExit } from '@/pages/hr/EmployeeExit'
 import { HrServiceRequestLetters } from '@/pages/hr/HrServiceRequestLetters'
 import { Payslip } from '@/pages/hr/Payslip'
+import { ModuleAuditLog } from '@/pages/admin/ModuleAuditLog'
+import { ModuleManagement } from '@/pages/admin/ModuleManagement'
 import { ErpConnector } from '@/pages/reports/ErpConnector'
 import { GatePassLog } from '@/pages/reports/GatePassLog'
 import { LeaveBalanceReport } from '@/pages/reports/LeaveBalanceReport'
@@ -64,7 +69,8 @@ function GatePassRoute() {
 }
 
 function ProtectedLayout() {
-  const { isAuthenticated, bootstrapped } = useAuth()
+  const { isAuthenticated, bootstrapped, employee } = useAuth()
+  const location = useLocation()
   if (!bootstrapped) {
     return (
       <div className="portal-blocking-overlay fixed inset-0 z-[200] flex items-center justify-center bg-[var(--portal-content-bg)]">
@@ -85,6 +91,9 @@ function ProtectedLayout() {
     )
   }
   if (!isAuthenticated) return <Navigate to="/login" replace />
+  if (employee?.mustChangePassword && location.pathname !== '/change-password') {
+    return <Navigate to="/change-password" replace />
+  }
 
   return (
     <LayoutProvider>
@@ -121,22 +130,18 @@ export default function App() {
         <Route path="finance/staff-claim" element={<StaffClaim />} />
         <Route path="finance/medical-claim" element={<StaffClaim medicalOnly />} />
         <Route path="finance/payment-voucher" element={<PaymentVoucherPage />} />
+        <Route path="finance/coo-payment-approvals" element={<PaymentVoucherPage initialTab="coo" />} />
         <Route path="finance/petty-cash" element={<PettyCash />} />
         <Route path="finance/petty-cash-replenishment" element={<ComingSoon title="Petty Cash Replenishment" />} />
         <Route path="facility/store-requisition" element={<StoreRequisition />} />
+        <Route path="facility/service-facility-request" element={<ServiceFacilityRequest />} />
+        <Route path="facility/service-request" element={<Navigate to="/facility/service-facility-request" replace />} />
+        <Route path="facility/facility-request" element={<Navigate to="/facility/service-facility-request" replace />} />
         <Route path="facility/purchase-requisition" element={<Navigate to="/facility/local-purchase-request" replace />} />
         <Route path="facility/local-purchase-request" element={<PurchaseRequisition />} />
-        <Route
-          path="facility/foreign-purchase-request"
-          element={
-            <ComingSoon
-              title="Foreign Purchase"
-              description="Foreign purchase requisitions will be enabled in a later release. Use Local Purchase for domestic procurement requests."
-            />
-          }
-        />
+        <Route path="facility/foreign-purchase-request" element={<ForeignPurchaseRequest />} />
         <Route path="facility/fuel-request" element={<ComingSoon title="Fuel Requisition" />} />
-        <Route path="facility/transport-request" element={<ComingSoon title="Transport Requisition" />} />
+        <Route path="facility/transport-request" element={<Navigate to="/facility/service-facility-request" replace />} />
         <Route path="facility/transfer-order" element={<ComingSoon title="Transfer Orders" />} />
         <Route path="facility/work-tickets" element={<ComingSoon title="Work Tickets" />} />
         <Route path="facility/maintenance-request" element={<ComingSoon title="Maintenance Request" />} />
@@ -163,7 +168,7 @@ export default function App() {
         <Route path="hr/document-requisition" element={<Navigate to="/hr/request-letters" replace />} />
         <Route path="hr/overtime-work-request" element={<OvertimeWorkRequest />} />
         <Route path="hr/overtime-request" element={<OvertimeRequest />} />
-        <Route path="hr/travel-request" element={<ComingSoon title="Travel Request" />} />
+        <Route path="hr/travel-request" element={<Navigate to="/facility/service-facility-request" replace />} />
         <Route path="hr/request-letters" element={<HrServiceRequestLetters />} />
         <Route path="hr/request-letters/:letterType" element={<HrServiceRequestLetters />} />
         <Route path="hr/employee-exit" element={<EmployeeExit />} />
@@ -185,6 +190,9 @@ export default function App() {
         <Route path="reports/leave-balance" element={<RoleRoute roles={leaveBalanceReportRoles}><LeaveBalanceReport /></RoleRoute>} />
         <Route path="reports/gate-pass-log" element={<RoleRoute roles={gatePassReportRoles}><GatePassLog /></RoleRoute>} />
         <Route path="reports/erp-connector" element={<RoleRoute roles={erpConnectorRoles}><ErpConnector /></RoleRoute>} />
+        <Route path="admin" element={<Navigate to="/admin/modules" replace />} />
+        <Route path="admin/modules" element={<RoleRoute roles={portalAdminRoles}><ModuleManagement /></RoleRoute>} />
+        <Route path="admin/audit-log" element={<RoleRoute roles={portalAdminRoles}><ModuleAuditLog /></RoleRoute>} />
         {import.meta.env.DEV ? <Route path="dev/api-check" element={<ApiNetworkCheck />} /> : null}
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

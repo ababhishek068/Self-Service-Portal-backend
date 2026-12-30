@@ -60,7 +60,8 @@ export function AdvanceOutstandingNotice({
             <p className="font-semibold">You cannot submit a new advance yet</p>
             <p className="mt-0.5 text-rose-900">
               {outstanding.unsettledCount} of your advances are not settled, and the limit is {outstanding.maxUnsettled}. Settle at least
-              one of them and you can request again. An advance counts from submission until its settlement is posted.
+              one of them and you can request again. An advance counts from submission until its settlement is{' '}
+              {outstanding.advances.some((row) => row.stage === 'financeReview') ? 'closed.' : 'posted.'}
             </p>
             <AdvanceRows rows={outstanding.advances} />
             {showSettlementLink ? (
@@ -110,7 +111,7 @@ export function AdvanceSettleByNote({
 }) {
   const row = outstanding?.advances.find((item) => item.advanceNo === advanceNo)
   if (!row || !row.settlementDueDate) return null
-  if (row.stage === 'pendingApproval' || row.stage === 'settlementSubmitted') return null
+  if (row.stage === 'pendingApproval' || row.stage === 'settlementSubmitted' || row.stage === 'financeReview') return null
   const days = outstanding!.settlementDueDays
   if (row.overdue) {
     return (

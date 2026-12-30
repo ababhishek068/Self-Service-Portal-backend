@@ -407,6 +407,19 @@ export function sentBackApprovalEntry(approvalEntries: ODataRecord[]) {
   return latestTerminal ? sentBackEntryOfCycle(approvalEntries, latestTerminal) : undefined
 }
 
+/** Details of a sent-back approval round for display and reopen-gating in the portal. */
+export function resolveSentBackDetails(approvers: ODataRecord[], headerStatus: string) {
+  const entry = sentBackApprovalEntry(approvers)
+  if (!entry) return null
+  return {
+    comment: text(entry, ['Comment']).replace(/^\[RETURNED\]\s*/i, ''),
+    by: text(entry, ['ApproverName', 'ApproverID']),
+    at: text(entry, ['ApprovalCommentDateTime', 'LastDateTimeModified', 'Last_Date_Time_Modified']),
+    sequenceNo: Number(text(entry, ['SequenceNo', 'Sequence_No'])) || 0,
+    reopenRequired: !['Draft', 'Open', 'New'].includes(headerStatus),
+  }
+}
+
 /**
  * The approvals given in the sent-back cycle before the step that sent it back, which are kept when
  * the corrected document is sent for approval again.
@@ -602,11 +615,16 @@ export function resolveLeaveStatus(row: ODataRecord, approvalEntries: ODataRecor
     statusFromBc(text(entry, ['Status'], '')),
   )
 
-  // 1) Any rejected approval step is terminal.
-  if (entryStatuses.some((status) => status === 'Rejected')) return 'Rejected'
-
-  // 2) Still waiting on an open/pending approval step.
+  // 1) Still waiting on an open/pending approval step (including a resubmission after Send Back).
   if (approvalEntries.some(leaveApprovalEntryIsActive)) return 'Pending Approval'
+
+  // 2) Sent back for correction vs terminal rejection from the latest closed cycle.
+  const latestTerminal = latestTerminalApprovalEntry(approvalEntries)
+  if (latestTerminal) {
+    if (sentBackEntryOfCycle(approvalEntries, latestTerminal)) return 'Returned'
+    if (approvalEntryStatus(latestTerminal).includes('reject')) return 'Rejected'
+  }
+  if (entryStatuses.some((status) => status === 'Rejected')) return 'Rejected'
 
   // 3) Workflow finished with approvals (canceled later steps are fine).
   if (
@@ -737,7 +755,10 @@ export function mapRequest(row: ODataRecord, requestType: PortalModuleKey) {
     'InterBankTransferNo',
   ])
   const makerEmployeeNo = text(row, ['EmployeeNo', 'StaffNo', 'RequesterID', 'Requested_By', 'UserID'])
-  const title = text(row, ['Purpose', 'Description', 'PostingDescription', 'RequestDescription', 'Narration', 'Reason', 'Linkto'], moduleLabels[requestType])
+  const title =
+    requestType === 'imprest'
+      ? text(row, ['RequestJustification', 'Request_Justification', 'Purpose', 'Description', 'PostingDescription', 'RequestDescription'], moduleLabels[requestType])
+      : text(row, ['Purpose', 'Description', 'PostingDescription', 'RequestDescription', 'Narration', 'Reason', 'Linkto'], moduleLabels[requestType])
   const createdAt = text(row, ['CreatedAt', 'DateCreated', 'Date', 'Requestdate', 'ApplicationDate', 'DocumentDate', 'OrderDate', 'SurrenderDate'], new Date().toISOString())
 
   return {

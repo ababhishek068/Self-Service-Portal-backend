@@ -14,6 +14,7 @@ export interface AuthContextValue {
   login: (employeeNo: string, password: string, provider?: AuthProvider) => Promise<void>
   register: (input: RegisterInput) => Promise<void>
   logout: () => void | Promise<void>
+  clearMustChangePassword: (updatedEmployee?: Employee | null) => void
 }
 
 export const AuthContext = createContext<AuthContextValue | undefined>(undefined)

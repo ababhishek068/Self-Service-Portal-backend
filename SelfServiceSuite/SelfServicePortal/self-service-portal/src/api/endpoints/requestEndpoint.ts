@@ -1,6 +1,6 @@
 import { authDelete, authGet, authHttp, authPost } from '@/api/client/authClient'
 import { requireAuthApiUrl } from '@/api/requireBackend'
-import type { PortalModuleKey, PortalRequest } from '@/types/erp.types'
+import type { AttachmentAuditEntry, PortalModuleKey, PortalRequest } from '@/types/erp.types'
 
 export interface EndpointConfig {
   module: PortalModuleKey
@@ -254,6 +254,18 @@ export async function deleteRequestAttachment(id: string, attachmentId: string) 
   )
 }
 
+export async function replaceRequestAttachment(
+  id: string,
+  attachmentId: string,
+  attachment: Record<string, unknown>,
+) {
+  requireAuthApiUrl()
+  return authPost<PortalRequest>(
+    `/api/requests/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachmentId)}/replace`,
+    attachment,
+  )
+}
+
 /** Saves a downloaded file under its name (browser download). */
 export function saveBlobAs(blob: Blob, fileName: string) {
   const url = URL.createObjectURL(blob)
@@ -296,6 +308,7 @@ export interface LprStoreAttachment {
   size: number
   description: string
   uploadedAt: string
+  attachedBy?: string
 }
 
 /** The requester's attachments on the store requisition behind a store LPR (specifications…). */
@@ -370,9 +383,20 @@ export interface LocalPurchaseVendorQuoteLine {
   specification: string
   unitOfMeasure: string
   quantity: number
-  unitPrice: number
-  lineAmount: number
+  unitPrice?: number
+  lineAmount?: number
   remarks: string
+}
+
+export interface VendorQuoteAttachment {
+  id: string
+  fileName: string
+  fileType: string
+  size: number
+  description: string
+  category?: 'financial' | 'technical'
+  uploadedAt: string
+  attachedBy?: string
 }
 
 export interface LocalPurchaseVendorQuote {
@@ -380,8 +404,8 @@ export interface LocalPurchaseVendorQuote {
   lineNo: number
   vendorNo: string
   vendorName: string
-  /** Excluding VAT; with item prices, their total. */
-  quotedAmount: number
+  /** Excluding VAT; with item prices, their total (hidden for technical-only evaluators). */
+  quotedAmount?: number
   /** BC 1.0.3.594 (LPR-UAT-2 Test Issues-3): the vendor's quotation no., VAT and total incl. VAT. */
   vendorQuoteNo?: string
   vatPercent?: number
@@ -394,6 +418,7 @@ export interface LocalPurchaseVendorQuote {
   selected: boolean
   notes: string
   attachments: number
+  attachmentFiles?: VendorQuoteAttachment[]
 }
 
 export interface LocalPurchaseState {
@@ -409,8 +434,15 @@ export interface LocalPurchaseState {
     /** BC 1.0.3.576: Approval History (ABH LPR Approval Log) of the whole chain, oldest first. */
     approvalHistory?: Array<Record<string, unknown>>
   }
-  quotes: { rfqNo?: string; quotes?: LocalPurchaseVendorQuote[] }
+  quotes: {
+    rfqNo?: string
+    quotes?: LocalPurchaseVendorQuote[]
+    hidePricing?: boolean
+    attachmentHistory?: AttachmentAuditEntry[]
+  }
   roles: string[]
+  /** True for Technical-only evaluators: vendor quoted prices and financial quotations are hidden. */
+  hidePricing?: boolean
   nextActions: LocalPurchaseNextAction[]
   /** BC card rule + Procurement role: the card (General and lines) can be edited (BC 1.0.3.568). */
   cardEditable?: boolean
@@ -495,7 +527,13 @@ export async function upsertLocalPurchaseVendorQuote(
 export async function uploadLocalPurchaseQuoteAttachment(
   id: string,
   lineNo: number,
-  attachment: { rfqNo: string; fileName: string; contentBase64: string; description: string },
+  attachment: {
+    rfqNo: string
+    fileName: string
+    contentBase64: string
+    description: string
+    documentKind?: 'financial' | 'technical'
+  },
 ) {
   requireAuthApiUrl()
   return authPost<{ result: Record<string, unknown>; quotes: LocalPurchaseState['quotes'] }>(
@@ -503,6 +541,132 @@ export async function uploadLocalPurchaseQuoteAttachment(
     attachment,
     { timeout: 60000 } as Parameters<typeof authPost>[2],
   )
+}
+
+export async function deleteLocalPurchaseQuoteAttachment(
+  id: string,
+  lineNo: number,
+  rfqNo: string,
+  attachmentId: string,
+) {
+  requireAuthApiUrl()
+  return authDelete<{ quotes: LocalPurchaseState['quotes'] }>(
+    `/api/requests/${encodeURIComponent(id)}/vendor-quotes/${lineNo}/attachments/${encodeURIComponent(attachmentId)}?rfqNo=${encodeURIComponent(rfqNo)}`,
+  )
+}
+
+export async function replaceLocalPurchaseQuoteAttachment(
+  id: string,
+  lineNo: number,
+  attachmentId: string,
+  attachment: {
+    rfqNo: string
+    fileName: string
+    contentBase64: string
+    description: string
+    documentKind?: 'financial' | 'technical'
+  },
+) {
+  requireAuthApiUrl()
+  return authPost<{ result: Record<string, unknown>; quotes: LocalPurchaseState['quotes'] }>(
+    `/api/requests/${encodeURIComponent(id)}/vendor-quotes/${lineNo}/attachments/${encodeURIComponent(attachmentId)}/replace`,
+    attachment,
+    { timeout: 60000 } as Parameters<typeof authPost>[2],
+  )
+}
+
+export async function fetchVendorQuoteAttachmentBlob(
+  lprRequestId: string,
+  rfqNo: string,
+  lineNo: number,
+  attachment: VendorQuoteAttachment,
+) {
+  requireAuthApiUrl()
+  const response = await authHttp.get<Blob>(
+    `/api/requests/${encodeURIComponent(lprRequestId)}/local-purchase/vendor-quotes/${lineNo}/attachments/${encodeURIComponent(attachment.id)}/download`,
+    {
+      params: { rfqNo, fileName: attachment.fileName, fileType: attachment.fileType },
+      responseType: 'blob',
+    },
+  )
+  return response.data
+}
+
+export async function downloadVendorQuoteAttachment(
+  lprRequestId: string,
+  rfqNo: string,
+  lineNo: number,
+  attachment: VendorQuoteAttachment,
+) {
+  saveBlobAs(await fetchVendorQuoteAttachmentBlob(lprRequestId, rfqNo, lineNo, attachment), attachment.fileName)
+}
+
+export async function getLprRfqAttachments(lprRequestId: string, rfqNo: string) {
+  requireAuthApiUrl()
+  return authGet<{ rfqNo: string; attachments: VendorQuoteAttachment[]; attachmentHistory?: AttachmentAuditEntry[] }>(
+    `/api/requests/${encodeURIComponent(lprRequestId)}/local-purchase/rfq-attachments`,
+    { params: { rfqNo } },
+  )
+}
+
+export async function uploadLprRfqAttachment(
+  lprRequestId: string,
+  attachment: { rfqNo: string; fileName: string; contentBase64: string; description: string },
+) {
+  requireAuthApiUrl()
+  return authPost<{ rfqNo: string; attachments: VendorQuoteAttachment[]; attachmentHistory?: AttachmentAuditEntry[] }>(
+    `/api/requests/${encodeURIComponent(lprRequestId)}/local-purchase/rfq-attachments`,
+    attachment,
+    { timeout: 60000 } as Parameters<typeof authPost>[2],
+  )
+}
+
+export async function deleteLprRfqAttachment(
+  lprRequestId: string,
+  rfqNo: string,
+  attachmentId: string,
+) {
+  requireAuthApiUrl()
+  return authDelete<{ rfqNo: string; attachments: VendorQuoteAttachment[]; attachmentHistory?: AttachmentAuditEntry[] }>(
+    `/api/requests/${encodeURIComponent(lprRequestId)}/local-purchase/rfq-attachments/${encodeURIComponent(attachmentId)}?rfqNo=${encodeURIComponent(rfqNo)}`,
+  )
+}
+
+export async function replaceLprRfqAttachment(
+  lprRequestId: string,
+  attachmentId: string,
+  attachment: { rfqNo: string; fileName: string; contentBase64: string; description: string },
+) {
+  requireAuthApiUrl()
+  return authPost<{ rfqNo: string; attachments: VendorQuoteAttachment[]; attachmentHistory?: AttachmentAuditEntry[] }>(
+    `/api/requests/${encodeURIComponent(lprRequestId)}/local-purchase/rfq-attachments/${encodeURIComponent(attachmentId)}/replace`,
+    attachment,
+    { timeout: 60000 } as Parameters<typeof authPost>[2],
+  )
+}
+
+export async function fetchLprRfqAttachmentBlob(
+  lprRequestId: string,
+  rfqNo: string,
+  attachment: VendorQuoteAttachment,
+) {
+  requireAuthApiUrl()
+  const response = await authHttp.get<Blob>(
+    `/api/requests/${encodeURIComponent(lprRequestId)}/local-purchase/rfq-attachments/${encodeURIComponent(attachment.id)}/download`,
+    {
+      params: { rfqNo, fileName: attachment.fileName, fileType: attachment.fileType },
+      responseType: 'blob',
+    },
+  )
+  return response.data
+}
+
+export async function downloadLprRfqAttachment(
+  lprRequestId: string,
+  rfqNo: string,
+  attachment: VendorQuoteAttachment,
+) {
+  saveBlobAs(await fetchLprRfqAttachmentBlob(lprRequestId, rfqNo, attachment), attachment.fileName)
 }
 
 /** Documents Business Central prints for a Local Purchase (BC 1.0.3.594 / 595). */

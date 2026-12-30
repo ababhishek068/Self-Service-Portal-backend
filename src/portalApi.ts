@@ -1,15 +1,49 @@
 import { getSalaryAdvanceContext } from './salaryAdvance.js'
 import { fetchPortalProfileDetails } from './profileDetails.js'
 import {
-  loadPaymentVouchers,
-  fetchPaymentVouchersWithBc,
+  addPaymentVoucherAttachment,
+  acknowledgePaymentByCoo,
+  acknowledgePaymentByExec,
+  authorizePaymentReleaseByCoo,
+  authorizePaymentReleaseByExec,
+  completePaymentDisbursement,
   createOrUpdatePaymentVoucher,
+  deletePaymentVoucher,
+  deletePaymentVoucherAttachment,
+  EXEC_RELEASE_LIMIT_ETB,
+  fetchPaymentVouchersWithBc,
+  finalApprovePvByCoo,
+  finalApprovePvByExec,
   findPaymentVoucherById,
+  generateNextPaymentRefNo,
+  loadPaymentVouchers,
+  preparePvAndSubmitToCoo,
+  rejectPaymentVoucher,
+  requiredExecReleaseRole,
+  submitPaymentRequestForCooAck,
   submitPaymentVoucher,
   approvePaymentVoucher,
-  rejectPaymentVoucher,
-  deletePaymentVoucher,
 } from './paymentVouchers.js'
+import {
+  acknowledgeExecPaymentGateItem,
+  authorizeReleaseExecPaymentGateItem,
+  createPvFromAdvance,
+  getExecPaymentGateItem,
+  listExecPaymentGateItems,
+  parseExecGateItemId,
+  type ExecPaymentModuleType,
+} from './execPaymentGate.js'
+import {
+  approveAndReleaseBcPv,
+  emptyExecPendingQueue,
+  fetchBcPvDetail,
+  fetchExecPendingQueue,
+  generateBcPvPdf,
+  isCooJobTitle,
+  payrollExecAction,
+  returnBcPvToPayables,
+  type ExecActorRole,
+} from './execPortal.js'
 import { Router, type Request, type Response } from 'express'
 import {
   macFromAttendanceLocation,
@@ -62,7 +96,9 @@ import {
 import {
   assertLocalPurchaseActionAllowed,
   cachedLocalPurchaseAccess,
+  classifyVendorQuoteAttachment,
   hasBcLocalPurchaseRole,
+  isTechnicalOnlyViewer,
   localPurchaseChainDocumentNos,
   localPurchaseEditing,
   localPurchaseNextActions,
@@ -71,10 +107,36 @@ import {
   localPurchaseProgress,
   normalizeLprVendors,
   parseSoapJson,
+  redactLocalPurchaseChainForRole,
+  redactVendorQuotesForRole,
   resolveLocalPurchaseAccess,
   type LocalPurchaseChain,
   type LocalPurchaseRole,
 } from './localPurchaseFlow.js'
+import {
+  isUuidLike,
+  listAttachmentAudit,
+  lookupRecordedAttachmentUploader,
+  recordAttachmentAudit,
+} from './attachmentAudit.js'
+import {
+  clearLprReturnNotification,
+  getLprReturnOverlay,
+  listPendingLprReturnNotifications,
+  recordLprResubmitFromStore,
+  recordLprReturnToStore,
+} from './lprReturnStore.js'
+import {
+  assertForeignProcActionAllowed,
+  foreignProcNextActionsForStatus,
+  isTechnicalOnlyForeignViewer,
+  redactForeignDetailForRole,
+} from './foreignProcurementFlow.js'
+import {
+  getForeignDetailStore,
+  getForeignWorkspaceStore,
+  runForeignActionStore,
+} from './foreignProcurementStore.js'
 import { approvalCorrections, recordCorrection, rememberSentBackLines } from './approvalCorrections.js'
 import {
   approverDocumentOutcome,
@@ -110,11 +172,12 @@ import {
   financeSessionHints,
   isFinanceDetailModule,
 } from './financeRequestEnrichment.js'
-import { documentStatusFromBc, injectSalaryAdvanceSalaryHint, mapItem, mapRequest, approvalsKeptAfterSendBack, mapSalaryAdvanceLine, moduleUsesApprovalEntryPromotion, promoteDetailAfterApprovalSubmit, SENT_BACK_COMMENT_PREFIX, sentBackApprovalEntry, resolveLeaveStatus, resolveModuleRequestStatus, resolveSalaryAdvanceAmount, statusFromBc, type PortalModuleKey } from './erpMappings.js'
+import { documentStatusFromBc, injectSalaryAdvanceSalaryHint, mapEmployee, mapItem, mapRequest, approvalsKeptAfterSendBack, mapSalaryAdvanceLine, moduleUsesApprovalEntryPromotion, promoteDetailAfterApprovalSubmit, SENT_BACK_COMMENT_PREFIX, sentBackApprovalEntry, resolveSentBackDetails, resolveLeaveStatus, resolveModuleRequestStatus, resolveSalaryAdvanceAmount, statusFromBc, type PortalModuleKey } from './erpMappings.js'
 import { sortNewestFirst } from './sortNewestFirst.js'
 import { employeeAnnualLeaveBalance, parseEmployeeLeaveBalancesReturn } from './leaveBalance.js'
 import {
   cancelPortalModuleRequest,
+  canModifyAttachmentsBeforeApproval,
   createPortalModuleRequest,
   deletePortalModuleDocument,
   deletePortalModuleLine,
@@ -146,6 +209,7 @@ import {
   storeOriginatedPurchaseVisible,
   type ModuleSpec,
 } from './staffModules.js'
+import { getLeaveFlexibleSchedule } from './leaveFlexibleSchedules.js'
 import {
   createEmployeeExitRequest,
   decideEmployeeExitApproval,
@@ -175,6 +239,17 @@ import {
   type RequestableHrServiceLetterType,
 } from './hrServiceLetters.js'
 import {
+  listServiceFacilityRequests,
+  getServiceFacilityRequest,
+  saveServiceFacilityRequest,
+  submitServiceFacilityRequest,
+  cancelServiceFacilityRequest,
+  deleteServiceFacilityRequest,
+  approveServiceFacilityRequest,
+  rejectServiceFacilityRequest,
+  serviceFacilityPayloadSchema,
+} from './serviceFacilityRequests.js'
+import {
   decideOvertimeApproval,
   sendBackOvertimeApproval,
   deleteOvertimeRequest,
@@ -194,16 +269,31 @@ import {
 } from './overtimeRequests.js'
 import {
   addAdvanceSettlementExpense,
+  approveSettlementV2Step,
   assertAdvanceRequestAllowed,
+  clearSettlementReturnOverlay,
   confirmAdvanceReceipt,
+  confirmSettlementSummaryByInitiator,
   deleteAdvanceSettlementExpense,
+  generateSettlementPerDiem,
   getAdvanceSettlementContext,
+  getSettlementReturnOverlay,
+  linkAdvanceToSettlement,
   readAdvanceReceiptConfirmations,
+  removeAdvanceSettlementReceipt,
+  returnAdvanceSettlementForCorrection,
   saveAdvanceSettlementDetails,
-  saveAdvanceSettlementOption,
   saveAdvanceSettlementExpense,
+  saveAdvanceSettlementOption,
+  saveAdvanceSettlementReceipt,
+  sendSettlementSummaryFromOd,
+  submitSettlementToOd,
   type OutstandingAdvance,
 } from './advanceSettlement.js'
+import {
+  listStoredSettlementReceipts,
+  summarizeReceiptWithholding,
+} from './withholdingTax.js'
 import {
   getPolicyAcknowledgment,
   POLICY_ACKNOWLEDGMENT_COMMITMENTS,
@@ -622,7 +712,7 @@ async function withOvertimeSendBack<T extends { payload?: unknown }>(detail: T) 
  * again (Request Approval) from the portal, so only modules with both actions offer it.
  */
 export function sendBackSupported(module: string) {
-  if (module === 'leave') return false
+  if (module === 'leave') return true
   const spec = findFrontendModuleSpec(module as SupportedFrontendModule)
   return Boolean(spec?.soap.submit && spec.soap.cancel)
 }
@@ -746,8 +836,7 @@ function mergeClaimTypeLookupRows(
  * If the Profile page shows an older stamp than expected, the deployed
  * dist/portalApi.js is stale.
  */
-export const PORTAL_API_BUILD =
-  'v417 — 1.0.3.578 (Advance Request draft fields persistence: Purpose, Dates, Location, and Project Related restoration; for BC 1.0.3.675)'
+export const PORTAL_API_BUILD = 'v455 — 1.0.4.616 (Sync Reconciliation Total from Individual Receipts Sum + Per-Receipt Upload/Edit/Preview + 5000 Balance Block; port 5000)'
 
 void readAdvanceReceiptConfirmations().catch(() => {})
 
@@ -1735,7 +1824,12 @@ async function rowsPassing<T>(rows: T[], check: (row: T) => Promise<boolean>, co
 
 /** Resolve (and cache) BC Local Purchase access before purchase-requisition visibility checks. */
 async function warmLocalPurchaseAccess(module: string, authUser: AuthUser) {
-  if (module === 'purchaseRequisition') await resolveLocalPurchaseAccess(authUser, callSoapMethod)
+  if (module === 'purchaseRequisition') {
+    await Promise.all([
+      resolveLocalPurchaseAccess(authUser, callSoapMethod),
+      resolveStoreRoles(callSoapMethod, String(authUser.userID ?? '')).catch(() => null),
+    ])
+  }
   if (module === 'storeRequisition') await resolveStoreRoles(callSoapMethod, String(authUser.userID ?? ''))
 }
 
@@ -3132,9 +3226,55 @@ async function listRowStatus(spec: ModuleSpec, row: ODataRecord, module: PortalM
   return status
 }
 
+function applyLprReturnOverlayToChain(chain: LocalPurchaseChain): LocalPurchaseChain {
+  const lprNo = String(chain.lpr?.no ?? chain.documentNo ?? '').trim()
+  if (!lprNo) return chain
+  const overlay = getLprReturnOverlay(lprNo)
+  if (!overlay) return chain
+  const bcStage = String(chain.lpr?.flowStage ?? '').trim().toUpperCase()
+  const bcStatus = String(chain.lpr?.lprStatus ?? '').trim().toUpperCase()
+  const bcNativeReturned = bcStage === 'RETURNED TO STORE' || bcStatus === 'RETURNED TO STORE'
+  const existingHistory = Array.isArray(chain.approvalHistory) ? chain.approvalHistory : []
+  const mergedHistory = [...existingHistory]
+  for (const h of overlay.history) {
+    const already = mergedHistory.some(
+      (e) =>
+        String(e.comment ?? '').trim() === h.comment &&
+        String(e.step ?? e.action ?? '').toLowerCase().includes(h.action === 'Sent Back' ? 'store' : 'resubmit'),
+    )
+    if (!already) mergedHistory.push({ ...h })
+  }
+  const latest = overlay.history[overlay.history.length - 1]
+  return {
+    ...chain,
+    lpr: chain.lpr
+      ? {
+          ...chain.lpr,
+          ...(overlay.active && !bcNativeReturned
+            ? {
+                lprStatus: 'Returned to Store',
+                flowStage: 'Returned to Store',
+                processStep: `Returned to Store Manager by ${overlay.returnedByName}: "${overlay.comment}"`,
+                returnedToStoreReason: overlay.comment,
+                returnedToStoreBy: overlay.returnedByName,
+                returnedToStoreAt: overlay.returnedAt,
+              }
+            : latest?.action === 'Sent Back' || overlay.comment
+              ? {
+                  lastReturnToStoreComment: overlay.comment,
+                  lastReturnToStoreBy: overlay.returnedByName,
+                  lastReturnToStoreAt: overlay.returnedAt,
+                }
+              : {}),
+        }
+      : chain.lpr,
+    approvalHistory: mergedHistory,
+  }
+}
+
 async function loadLocalPurchaseChain(documentNo: string) {
   const result = await callSoapMethod('PortalLocalPurchaseChain', { documentNo })
-  return parseSoapJson(result.returnValue) as LocalPurchaseChain
+  return applyLprReturnOverlayToChain(parseSoapJson(result.returnValue) as LocalPurchaseChain)
 }
 
 // LPRs that are finished (closed, rejected, cancelled) never need anyone again.
@@ -3179,9 +3319,13 @@ const LPR_WAITING_CACHE_MS = 45_000
  */
 async function localPurchaseAccessFor(authUser: AuthUser) {
   const access = await resolveLocalPurchaseAccess(authUser, callSoapMethod)
-  if (!access.enabled || access.roles.includes('storeManager')) return access
+  if (!access.enabled) return access
   const store = await storeUserRoles(authUser).catch(() => null)
-  return store?.manager ? { ...access, roles: [...access.roles, 'storeManager' as LocalPurchaseRole] } : access
+  if (!store) return access
+  const nextRoles = [...access.roles]
+  if (store.manager && !nextRoles.includes('storeManager')) nextRoles.push('storeManager')
+  if ((store.keeper || store.manager) && !nextRoles.includes('operations')) nextRoles.push('operations')
+  return nextRoles.length === access.roles.length ? access : { ...access, roles: nextRoles }
 }
 
 async function localPurchaseWaitingItems(authUser: AuthUser): Promise<LocalPurchaseWaitingItem[]> {
@@ -3193,8 +3337,11 @@ async function localPurchaseWaitingItems(authUser: AuthUser): Promise<LocalPurch
   const spec = findFrontendModuleSpec('purchaseRequisition')
   if (!spec) return []
   const rows = (await listPortalModuleRows(spec, authUser, {
-    // The Store Manager's queue (POs to assign a store) covers every store LPR.
-    includeAll: canViewPurchaseProcess(authUser) || access.roles.includes('storeManager'),
+    // The Store Manager / Store Keeper queue covers Returned-to-Store LPRs and PO store assignment.
+    includeAll:
+      canViewPurchaseProcess(authUser) ||
+      access.roles.includes('storeManager') ||
+      access.roles.includes('operations'),
   })) as ODataRecord[]
   const myIds = new Set((await approverIdCandidates(authUser)).map((id) => id.trim().toUpperCase()))
   const candidates = rows
@@ -3251,6 +3398,8 @@ export interface PortalNotification {
     | 'storeLpr'
     | 'storeReceive'
     | 'localPurchase'
+    | 'foreignProcurement'
+    | 'lprReturnedToStore'
     | 'advanceReceipt'
     /** BC 1.0.3.667: an advance not settled within 7 days of its activity end date. */
     | 'advanceOverdue'
@@ -3582,6 +3731,95 @@ async function storeNotifications(authUser: AuthUser): Promise<PortalNotificatio
     })
 }
 
+async function lprReturnedToStoreNotifications(authUser: AuthUser): Promise<PortalNotification[]> {
+  const active = listPendingLprReturnNotifications()
+  if (!active.length) return []
+  const storeRoles = await storeUserRoles(authUser).catch(() => ({ manager: false, keeper: false, keeperStep: false }))
+  const isStoreStaff = Boolean(storeRoles.manager || storeRoles.keeper)
+  const storeSpec = findModuleSpec('store-requisition')
+  const matched = [] as typeof active
+  for (const record of active) {
+    if (!record.active) {
+      // BC natively tracks Returned to Store; clear the notification automatically
+      // if the Store Manager already resubmitted or closed it directly in BC.
+      const chain = await loadLocalPurchaseChain(record.lprNo).catch(() => null)
+      if (chain) {
+        const bcStage = String(chain.lpr?.flowStage ?? '').trim().toUpperCase()
+        const bcStatus = String(chain.lpr?.lprStatus ?? '').trim().toUpperCase()
+        if (bcStage !== 'RETURNED TO STORE' && bcStatus !== 'RETURNED TO STORE') {
+          clearLprReturnNotification(record.lprNo)
+          continue
+        }
+      }
+    }
+    if (isStoreStaff) {
+      matched.push(record)
+      continue
+    }
+    if (storeSpec && record.storeRequisitionNo) {
+      const storeRow = await getPortalModuleDocument(storeSpec, authUser, record.storeRequisitionNo, false).catch(() => null)
+      if (storeRow && portalModuleDocumentOwnedByUser(storeRow, storeSpec, authUser)) {
+        matched.push(record)
+      }
+    }
+  }
+  if (!matched.length) return []
+  const first = matched[0]!
+  return [
+    {
+      id: 'lprReturnedToStore',
+      kind: 'lprReturnedToStore',
+      count: matched.length,
+      title:
+        matched.length === 1
+          ? `LPR ${first.lprNo} returned to Store${first.storeRequisitionNo ? ` (${first.storeRequisitionNo})` : ''}`
+          : `${plural(matched.length, 'LPR')} returned to Store Manager`,
+      description:
+        matched.length === 1
+          ? `Returned by ${first.returnedByName || 'Procurement'}: "${first.comment}"`
+          : 'Open to review return comments, update store requisition / LPR details, and resubmit to Procurement.',
+      module: 'purchaseRequisition',
+      ...(matched.length === 1 ? { requestId: `purchaseRequisition-${first.lprNo}` } : {}),
+    },
+  ]
+}
+
+async function foreignProcurementNotification(authUser: AuthUser): Promise<PortalNotification | null> {
+  const access = await localPurchaseAccessFor(authUser).catch(() => ({ enabled: false, roles: [] as LocalPurchaseRole[] }))
+  const roles = access.roles
+  let workspace: { requests?: Array<Record<string, unknown>>; alerts?: Array<Record<string, unknown>> } | null = null
+  try {
+    const res = await callSoapMethod('PortalForeignProcWorkspace', { actorUserID: authUser.userID })
+    workspace = parseSoapJson(res.returnValue) as { requests?: Array<Record<string, unknown>>; alerts?: Array<Record<string, unknown>> }
+  } catch (error) {
+    if (!soapMethodMissing(error, 'PortalForeignProcWorkspace')) return null
+    workspace = getForeignWorkspaceStore() as unknown as {
+      requests?: Array<Record<string, unknown>>
+      alerts?: Array<Record<string, unknown>>
+    }
+  }
+  const requests = Array.isArray(workspace?.requests) ? workspace!.requests : []
+  const alerts = Array.isArray(workspace?.alerts) ? workspace!.alerts : []
+  const actionable = requests.filter(
+    (r) => !r.closed && foreignProcNextActionsForStatus(String(r.status ?? ''), roles).length > 0,
+  )
+  const totalCount = actionable.length + alerts.length
+  if (totalCount === 0) return null
+  const firstNo = String(actionable[0]?.no ?? alerts[0]?.fprNo ?? '')
+  return {
+    id: 'foreignProcurement',
+    kind: 'foreignProcurement',
+    count: totalCount,
+    title: `${plural(totalCount, 'Foreign Procurement item')} needing attention`,
+    description:
+      alerts.length > 0
+        ? String(alerts[0]?.message ?? `${actionable.length} pending actions, ${alerts.length} alerts`)
+        : `${actionable.length} FPR(s) awaiting your review or action`,
+    module: 'foreignPurchase',
+    ...(firstNo ? { requestId: firstNo } : {}),
+  }
+}
+
 async function workOutNotifications(authUser: AuthUser, key: string): Promise<PortalNotifications> {
   // A part BC could not answer is left out of this answer, which is then not kept: the next
   // request asks BC again instead of showing "nothing" for the cache time.
@@ -3593,15 +3831,26 @@ async function workOutNotifications(authUser: AuthUser, key: string): Promise<Po
       console.warn('Notifications: part not loaded', error instanceof Error ? error.message : error)
       return fallback
     }
-  const [approvals, returned, overtimeReturned, advanceReceipts, store, localPurchase] = await Promise.all([
+  const [approvals, returned, overtimeReturned, advanceReceipts, store, localPurchase, lprReturned, foreignProc] = await Promise.all([
     approvalNotification(authUser).catch(failed(null)),
     sentBackNotifications(authUser).catch(failed([] as PortalNotification[])),
     overtimeSentBackNotifications(authUser).catch(failed([] as PortalNotification[])),
     advanceReceiptNotifications(authUser).catch(failed([] as PortalNotification[])),
     storeNotifications(authUser).catch(failed([] as PortalNotification[])),
     localPurchaseNotification(authUser).catch(failed(null)),
+    lprReturnedToStoreNotifications(authUser).catch(failed([] as PortalNotification[])),
+    foreignProcurementNotification(authUser).catch(failed(null)),
   ])
-  const items = [approvals, ...returned, ...overtimeReturned, ...advanceReceipts, ...store, localPurchase].filter(
+  const items = [
+    approvals,
+    ...returned,
+    ...overtimeReturned,
+    ...advanceReceipts,
+    ...store,
+    ...lprReturned,
+    localPurchase,
+    foreignProc,
+  ].filter(
     (item): item is PortalNotification => Boolean(item && item.count > 0),
   )
   const value = { total: items.reduce((sum, item) => sum + item.count, 0), items }
@@ -3722,11 +3971,16 @@ async function mappedModuleRows(
       rows.map(async (row) => {
         const mapped = mapRequest(row, module)
         const requesterName = await resolvePurchaseRequesterDisplayName(row, authUser)
+        const docNo = text(row, ['No', 'No_', 'DocumentNo'])
+        const storeLinked =
+          module === 'purchaseRequisition'
+            ? storeOriginatedPurchaseVisible(row, spec, true) || (docNo ? await isStoreLprDocument(docNo) : false)
+            : false
+        const status = await listRowStatus(spec, row, module)
         let amount = mapped.amount
         if (module === 'purchaseRequisition' && amount <= 0) {
-          const no = text(row, ['No', 'No_', 'DocumentNo'])
-          if (no) {
-            const rawLines = await listPortalModuleLines(spec, row, no).catch(() => [])
+          if (docNo) {
+            const rawLines = await listPortalModuleLines(spec, row, docNo).catch(() => [])
             const mappedLines = mapModuleLines(module, row, rawLines as ODataRecord[]) as Array<{
               amount?: unknown
             }>
@@ -3736,12 +3990,26 @@ async function mappedModuleRows(
             }, 0)
           }
         }
+        const canDelete =
+          module === 'purchaseRequisition' && storeLinked
+            ? false
+            : portalDraftDeleteAllowed(module, status) && portalModuleDocumentOwnedByUser(row, spec, authUser)
         return {
           ...mapped,
           // Never render Employee No./User ID in the Requested By field.
           makerName: requesterName || 'Employee',
+          canDelete,
           ...(amount > 0 ? { amount } : {}),
-          status: await listRowStatus(spec, row, module),
+          ...(module === 'purchaseRequisition'
+            ? {
+                payload: {
+                  ...mapped.payload,
+                  LocalPurchaseFromStore: storeLinked,
+                  canDelete,
+                },
+              }
+            : {}),
+          status,
         }
       }),
     )
@@ -3894,10 +4162,14 @@ function leaveHintsFromApprovalEntry(entry?: ODataRecord): LeaveLookupHints {
 }
 
 function leavePayloadFromRow(row: ODataRecord, no: string, entry?: ODataRecord) {
+  const appCode = text(row, ['ApplicationCode', 'Application_Code'], no)
+  const flexRecord = getLeaveFlexibleSchedule(appCode) || getLeaveFlexibleSchedule(no)
+  const baseReason = text(row, ['Reasonforleave', 'Reason_for_leave', 'Reason', 'reason', 'Purpose', 'Description'])
+  const fullReason = flexRecord?.fullReason || baseReason
   return {
     ...row,
     sourceDocumentAvailable: true,
-    ApplicationCode: text(row, ['ApplicationCode', 'Application_Code'], no),
+    ApplicationCode: appCode,
     EmployeeNo: text(row, ['EmployeeNo', 'Employee_No']),
     LeaveType: text(row, ['LeaveType', 'Leave_Type']),
     DaysApplied: text(row, ['DaysApplied', 'Days_Applied']),
@@ -3907,7 +4179,9 @@ function leavePayloadFromRow(row: ODataRecord, no: string, entry?: ODataRecord) 
     ApplicationDate: text(row, ['ApplicationDate', 'Application_Date']),
     Reliever: text(row, ['Reliever', 'RelieverNo', 'Reliever_No']),
     RelieverName: text(row, ['RelieverName', 'Reliever_Name']),
-    reason: text(row, ['Reasonforleave', 'Reason_for_leave', 'Reason', 'reason', 'Purpose', 'Description']),
+    reason: fullReason,
+    fullReason: fullReason,
+    flexibleSchedule: flexRecord?.flexibleSchedule ?? null,
     DateTimeSentforApproval: entry
       ? text(entry, ['DateTimeSentforApproval', 'Date_Time_Sent_for_Approval'])
       : text(row, ['DateTimeSentforApproval']),
@@ -3936,10 +4210,17 @@ function buildLeaveRequestDetail(
       ? [entry]
       : []
   const resolvedStatus = resolveLeaveDocumentStatus(row, steps, entry, approvalEntryRows)
+  const sentBack =
+    resolvedStatus === 'Returned'
+      ? resolveSentBackDetails(approvalEntryRows, mapped.status)
+      : null
   return {
     ...mapped,
     status: resolvedStatus,
-    payload: leavePayloadFromRow(row, no, entry),
+    payload: {
+      ...leavePayloadFromRow(row, no, entry),
+      ...(sentBack ? { sentBack } : {}),
+    },
     approvalSteps: steps,
     attachments: mapAttachments(attachments),
   }
@@ -4039,12 +4320,55 @@ function processStageOwnedByUser(
   )
 }
 
+async function paymentControlAccessFor(authUser: AuthUser) {
+  const lpAccess = await localPurchaseAccessFor(authUser).catch(() => ({ enabled: false, roles: [] as LocalPurchaseRole[] }))
+  const lpRoles = new Set<string>(lpAccess.roles.map(String))
+  let resolvedTitle = String(authUser.jobTitle ?? '').trim()
+  if ((!resolvedTitle || resolvedTitle.toLowerCase() === 'staff') && authUser.employeeNo) {
+    resolvedTitle = String((await resolveEmployeeJobTitleByNo(authUser.employeeNo).catch(() => '')) ?? '').trim()
+  }
+  const textSignals = [resolvedTitle, authUser.jobTitle, authUser.role, ...(authUser.roles ?? []), authUser.displayName, authUser.name]
+    .filter(Boolean)
+    .join(' ')
+    .toUpperCase()
+  const isCoo = lpRoles.has('coo') || isCooJobTitle(textSignals)
+  const isCeo = lpRoles.has('ceo') || Boolean(authUser.CEO) || /\bCEO\b|CHIEF EXECUTIVE OFFICER/i.test(textSignals)
+  const isFad = lpRoles.has('fad')
+  const isPayables =
+    lpRoles.has('cashier') ||
+    lpRoles.has('financeChecker') ||
+    isFad ||
+    /\bPAYABLES\b|\bLIYA\b|\bLEAH\b|\bFINANCE\b|\bCASHIER\b|\bACCOUNTANT\b/i.test(textSignals)
+  const portalRolesLower = (authUser.roles ?? []).map((r) => String(r).toLowerCase())
+  const isAdmin = portalRolesLower.includes('portaladmin') || portalRolesLower.includes('admin')
+  return {
+    isCoo: Boolean(isCoo),
+    isCeo: Boolean(isCeo),
+    isFad: Boolean(isFad),
+    isExec: Boolean(isCoo || isCeo),
+    isPayables: Boolean(isPayables),
+    isFinanceReviewer: Boolean(isPayables || isCoo || isCeo || isFad),
+    canActAsCoo: Boolean(isCoo),
+    canActAsCeo: Boolean(isCeo),
+    canActAsExec: Boolean(isCoo || isCeo),
+    canPreparePv: Boolean(isPayables),
+    execReleaseLimitEtb: EXEC_RELEASE_LIMIT_ETB,
+    isAdmin,
+  }
+}
+
 async function operationalViewAllowed(
   module: SupportedFrontendModule,
   authUser: AuthUser,
   row: ODataRecord,
   approvalEntries: ODataRecord[] = [],
 ) {
+  if (module === 'imprest' || module === 'salaryAdvance' || module === 'staffClaim' || module === 'imprestSurrender') {
+    const access = await paymentControlAccessFor(authUser).catch(() => null)
+    if (access && (access.isFinanceReviewer || access.canActAsExec || access.canPreparePv)) {
+      return true
+    }
+  }
   const authorized =
     module === 'purchaseRequisition'
       ? canViewPurchaseProcess(authUser)
@@ -4216,6 +4540,24 @@ async function requestDetail(
     if (enriched.salaryBase > 0) {
       payloadRow = { ...payloadRow, monthlySalaryBase: enriched.salaryBase }
     }
+    const empRecord = staffNo ? await fetchEmployeeRecordWithCardFields(staffNo).catch(() => null) : null
+    const empMapped = empRecord ? mapEmployee(empRecord) : null
+    if (empMapped || authUser) {
+      const fullName = empMapped?.displayName || authUser.displayName || ''
+      const deptCode = empMapped?.departmentCode || authUser.department || ''
+      const deptName = empMapped?.departmentName || authUser.departmentName || ''
+      headerForMapping = {
+        ...headerForMapping,
+        ...(fullName && !text(headerForMapping, ['EmployeeName', 'StaffName']) ? { EmployeeName: fullName } : {}),
+        ...(deptCode && !text(headerForMapping, ['ShortcutDimension2Code', 'DepartmentCode', 'Department'])
+          ? { ShortcutDimension2Code: deptCode }
+          : {}),
+        ...(deptName && !text(headerForMapping, ['BudgetCenterName', 'DepartmentName'])
+          ? { BudgetCenterName: deptName }
+          : {}),
+      }
+      payloadRow = headerForMapping
+    }
   }
   const mapped = mapRequest(headerForMapping, module as PortalModuleKey)
   const facilityRequesterName =
@@ -4224,6 +4566,15 @@ async function requestDetail(
       : ''
   const resolvedStatus = resolveModuleRequestStatus(headerForMapping, module as PortalModuleKey, approvers)
   const sentBack = resolvedStatus === 'Returned' ? sentBackDetails(approvers, mapped.status) : null
+  const storeLinkedLpr =
+    module === 'purchaseRequisition'
+      ? storeOriginatedPurchaseVisible(headerForMapping, spec, true) || (await isStoreLprDocument(no))
+      : false
+  const canDelete =
+    module === 'purchaseRequisition' && storeLinkedLpr
+      ? false
+      : portalDraftDeleteAllowed(module, resolvedStatus) &&
+        portalModuleDocumentOwnedByUser(headerForMapping, spec, authUser)
   const approvalTrail = buildApprovalTrail(approvers, {
     requesterName: facilityRequesterName || mapped.makerName,
     corrections: approvalCorrections(module, no),
@@ -4245,15 +4596,28 @@ async function requestDetail(
       : module === 'purchaseRequisition' && mapped.amount <= 0
         ? purchaseLinesAmount
         : mapped.amount
+  const enrichedAttachments = await enrichAttachmentsWithUploaders(mapAttachments(attachments), {
+    tableId: spec.headerTableId,
+    docNo: attachmentDocNo,
+    fallbackUploaderName: facilityRequesterName || mapped.makerName || 'Employee',
+  })
+  const attachmentHistory = spec.headerTableId > 0 ? listAttachmentAudit(spec.headerTableId, attachmentDocNo) : []
   return {
     ...mapped,
     ...(module === 'purchaseRequisition' || module === 'storeRequisition'
       ? { makerName: facilityRequesterName || 'Employee' }
       : {}),
     status: resolvedStatus,
+    canDelete,
     ...(displayAmount > 0 ? { amount: displayAmount } : {}),
     payload: {
       ...payloadRow,
+      ...(module === 'purchaseRequisition'
+        ? {
+            LocalPurchaseFromStore: storeLinkedLpr,
+            canDelete,
+          }
+        : {}),
       ...(module === 'purchaseRequisition' || module === 'storeRequisition'
         ? {
             RequestedBy: facilityRequesterName || 'Employee',
@@ -4286,7 +4650,8 @@ async function requestDetail(
     },
     approvalSteps: resolveRequestApprovalSteps(approvers, row, resolvedStatus),
     ...(approvalTrail.length ? { approvalTrail } : {}),
-    attachments: mapAttachments(attachments),
+    attachments: enrichedAttachments,
+    attachmentHistory,
   }
 }
 
@@ -4305,15 +4670,7 @@ async function documentLinesForCorrection(module: SupportedFrontendModule, no: s
  * header as pending (the requester first reopens it with Cancel Approval, then edits and resubmits).
  */
 function sentBackDetails(approvers: ODataRecord[], headerStatus: string) {
-  const entry = sentBackApprovalEntry(approvers)
-  if (!entry) return null
-  return {
-    comment: text(entry, ['Comment']).replace(/^\[RETURNED\]\s*/i, ''),
-    by: text(entry, ['ApproverName', 'ApproverID']),
-    at: text(entry, ['ApprovalCommentDateTime', 'LastDateTimeModified', 'Last_Date_Time_Modified']),
-    sequenceNo: number(entry, ['SequenceNo', 'Sequence_No']),
-    reopenRequired: !['Draft', 'Open', 'New'].includes(headerStatus),
-  }
+  return resolveSentBackDetails(approvers, headerStatus)
 }
 
 function resolveRequestApprovalSteps(
@@ -4337,6 +4694,21 @@ function resolveRequestApprovalSteps(
 
 export { mapApprovalSteps } from './leaveApprovalSteps.js'
 
+function inferAttachmentMimeType(fileName: string, rawType?: string) {
+  const explicit = String(rawType ?? '').trim()
+  if (explicit && explicit !== 'application/octet-stream') return explicit
+  const ext = fileName.toLowerCase().split('.').pop() ?? ''
+  if (ext === 'pdf') return 'application/pdf'
+  if (ext === 'png') return 'image/png'
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg'
+  if (ext === 'gif') return 'image/gif'
+  if (ext === 'webp') return 'image/webp'
+  if (ext === 'txt') return 'text/plain; charset=utf-8'
+  if (ext === 'doc') return 'application/msword'
+  if (ext === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  return explicit || 'application/octet-stream'
+}
+
 function mapAttachments(value: unknown) {
   const rows = Array.isArray(value) ? (value as ODataRecord[]) : []
   return rows.map((row, index) => {
@@ -4346,14 +4718,16 @@ function mapAttachments(value: unknown) {
       extension && !baseName.toLowerCase().endsWith(`.${extension.toLowerCase()}`)
         ? `${baseName}.${extension}`
         : baseName
+    const rawAttachedBy = text(row, ['AttachedBy', 'Attached_By', 'User'])
     return {
       id: text(row, ['ID', 'Id', 'AttachmentID', 'Attachment_ID', 'EntryNo', 'Entry_No'], String(index + 1)),
       fileName,
-      fileType: text(row, ['MimeType', 'ContentType'], 'application/octet-stream'),
+      fileType: inferAttachmentMimeType(fileName, text(row, ['MimeType', 'ContentType'])),
       size: number(row, ['FileSize', 'Size']),
       description: text(row, ['Description', 'DocumentDescription', 'Document_Description'], baseName),
       progress: 100,
       uploadedAt: text(row, ['CreatedAt', 'AttachedDate', 'Date']),
+      attachedBy: isUuidLike(rawAttachedBy) ? '' : rawAttachedBy,
     }
   })
 }
@@ -4534,6 +4908,89 @@ async function resolvePurchaseRequesterDisplayName(
   return resolved
 }
 
+async function resolveUserOrEmployeeDisplayName(identifier: string, fallbackAuthUser?: AuthUser): Promise<string> {
+  const raw = identifier.trim()
+  if (!raw || isUuidLike(raw)) return ''
+  if (fallbackAuthUser) {
+    const myIds = [fallbackAuthUser.employeeNo, fallbackAuthUser.userID].map(normalizedIdentity).filter(Boolean)
+    if (
+      myIds.includes(normalizedIdentity(raw)) &&
+      fallbackAuthUser.displayName &&
+      !looksLikeEmployeeIdentifier(fallbackAuthUser.displayName)
+    ) {
+      return fallbackAuthUser.displayName.trim()
+    }
+  }
+  const cacheKey = normalizedIdentity(raw)
+  const cached = cacheKey ? purchaseRequesterNameCache.get(cacheKey) : undefined
+  if (cached && Date.now() - cached.at < 5 * 60_000) return cached.name
+
+  let employeeNo = looksLikeEmployeeIdentifier(raw) ? raw : ''
+  if (!employeeNo) {
+    const userRows = (await fetchOData('QyUserSetup', {
+      $filter: `UserID eq '${odataString(raw)}'`,
+      $top: 1,
+    }).catch(() => [])) as ODataRecord[] | null
+    if (Array.isArray(userRows) && userRows.length > 0) {
+      employeeNo = text(userRows[0]!, ['EmployeeNo', 'Employee_No'])
+      const setupName = text(userRows[0]!, ['FullName', 'UserName', 'Name'])
+      if (setupName && !isUuidLike(setupName) && !looksLikeEmployeeIdentifier(setupName)) {
+        if (cacheKey) purchaseRequesterNameCache.set(cacheKey, { name: setupName.trim(), at: Date.now() })
+        return setupName.trim()
+      }
+    }
+  }
+  const empRow = employeeNo ? await fetchEmployeeRecordWithCardFields(employeeNo).catch(() => null) : null
+  const resolved = empRow ? employeeDisplayName(empRow) : ''
+  if (resolved && !isUuidLike(resolved) && !looksLikeEmployeeIdentifier(resolved)) {
+    if (cacheKey) purchaseRequesterNameCache.set(cacheKey, { name: resolved, at: Date.now() })
+    return resolved
+  }
+  if (!looksLikeEmployeeIdentifier(raw) && raw.includes(' ')) return raw
+  return ''
+}
+
+async function resolvePortalActorFullName(authUser: AuthUser): Promise<string> {
+  const direct = String(authUser.displayName ?? '').trim()
+  if (direct && !isUuidLike(direct) && !looksLikeEmployeeIdentifier(direct)) return direct
+  const fromEmp = await resolveUserOrEmployeeDisplayName(authUser.employeeNo || authUser.userID, authUser).catch(() => '')
+  return fromEmp || authUser.employeeNo || authUser.userID || 'Portal User'
+}
+
+async function enrichAttachmentsWithUploaders<T extends { id: string; fileName: string; attachedBy?: string }>(
+  attachments: T[],
+  options: { tableId: number; docNo: string; lineNo?: number; fallbackUploaderName?: string },
+): Promise<T[]> {
+  const lineNo = options.lineNo ?? 0
+  return Promise.all(
+    attachments.map(async (item) => {
+      const recorded = options.docNo
+        ? lookupRecordedAttachmentUploader(options.tableId, options.docNo, lineNo, item.id, item.fileName)
+        : null
+      if (recorded?.actorName) {
+        return { ...item, attachedBy: recorded.actorName }
+      }
+      const rawBy = String(item.attachedBy ?? '').trim()
+      if (rawBy && !isUuidLike(rawBy)) {
+        const lookedUp = await resolveUserOrEmployeeDisplayName(rawBy).catch(() => '')
+        return {
+          ...item,
+          attachedBy:
+            lookedUp ||
+            (!looksLikeEmployeeIdentifier(rawBy) ? rawBy : options.fallbackUploaderName || ''),
+        }
+      }
+      return {
+        ...item,
+        attachedBy:
+          options.fallbackUploaderName && !isUuidLike(options.fallbackUploaderName)
+            ? options.fallbackUploaderName
+            : '',
+      }
+    }),
+  )
+}
+
 function hodOrgScopeCodes(authUser: AuthUser) {
   const codes = new Set<string>()
   for (const value of [authUser.department, ...(authUser.permissionDepartments ?? [])]) {
@@ -4573,19 +5030,20 @@ async function fetchHodDepartmentStaff(authUser: AuthUser) {
   return fetchEmployeesByOrgScope(hodOrgScopeCodes(authUser), authUser.employeeNo)
 }
 
-/** QyHREmployee often omits Annual Leave balance — fill from StaffPortal SOAP. */
+/** QyHREmployee often omits Annual Leave balance (or is 0 for External staff) — fill from StaffPortal SOAP. */
 async function hodStaffLeaveBalance(employeeNo: string, row: ODataRecord) {
   const fromOData = employeeAnnualLeaveBalance(row)
-  if (fromOData !== null) return fromOData
-  if (!employeeNo) return null
+  if (fromOData !== null && fromOData > 0) return fromOData
+  if (!employeeNo) return fromOData
   try {
     const soap = await callSoapMethod('FnGetEmployeeLeaveBalances', { employeeNo })
     const parsed = parseEmployeeLeaveBalancesReturn(soap.returnValue)
     if (parsed.annualLeaveBalance !== null) return parsed.annualLeaveBalance
+    if (parsed.employeeEarnedLeaveDays !== null) return parsed.employeeEarnedLeaveDays
   } catch {
     // leave blank when BC SOAP is unavailable
   }
-  return null
+  return fromOData
 }
 
 async function mapHodDepartmentStaffRows(authUser: AuthUser, rows: ODataRecord[]) {
@@ -5529,6 +5987,9 @@ export function buildPortalApiRouter() {
         ? await documentLinesForCorrection(module, no, authUser).catch(() => null)
         : null
       await submitPortalModuleRequest(spec, authUser, no)
+      if (module === 'imprestSurrender') {
+        await clearSettlementReturnOverlay(no).catch(() => null)
+      }
       if (resubmission && correctedLines) {
         try {
           const sentBackEntryNo = Number(text(resubmission.sentBack, ['EntryNo', 'Entry_No'])) || 0
@@ -5570,6 +6031,30 @@ export function buildPortalApiRouter() {
         throw portalError('Leave request not found', 404, 'REQUEST_NOT_FOUND')
       }
       const detail = await requestDetail(requestId, authUser)
+      if (module === 'imprestSurrender') {
+        const overlay = getSettlementReturnOverlay(String(detail.requestNo ?? ''))
+        if (overlay?.active && ['Pending Approval', 'Approved', 'Draft', 'Open'].includes(String(detail.status ?? ''))) {
+          const payload = (detail.payload && typeof detail.payload === 'object' ? detail.payload : {}) as Record<string, unknown>
+          res.json({
+            ...detail,
+            status: 'Returned',
+            payload: {
+              ...payload,
+              ReturnedForCorrection: true,
+              ReturnComment: overlay.comment,
+              ReturnedBy: overlay.returnedBy,
+              ReturnedAt: overlay.returnedAt,
+              sentBack: {
+                reason: overlay.comment,
+                sentBackBy: overlay.returnedBy,
+                sentBackAt: overlay.returnedAt,
+                reopenRequired: false,
+              },
+            },
+          })
+          return
+        }
+      }
       // A store LPR runs on its BC card actions (no draft edit / Request Approval / delete in the portal).
       if (module === 'purchaseRequisition' && (await isStoreLprDocument(String(detail.requestNo ?? '')))) {
         res.json({ ...detail, payload: { ...(detail.payload as Record<string, unknown>), LocalPurchaseFromStore: true } })
@@ -5627,7 +6112,26 @@ export function buildPortalApiRouter() {
           'DELETE_NOT_SUPPORTED',
         )
       }
-      await requireOwnedPortalRequest(requestId, authUser)
+      const ownedRow = await requireOwnedPortalRequest(requestId, authUser)
+      if (module === 'purchaseRequisition') {
+        const isOwner = portalModuleDocumentOwnedByUser(ownedRow, spec, authUser)
+        const isStoreLpr =
+          storeOriginatedPurchaseVisible(ownedRow, spec, true) || (await isStoreLprDocument(no))
+        if (isStoreLpr) {
+          throw portalError(
+            'Purchase requisitions linked to an approved Store Request cannot be deleted. Use "Return to Store Manager" instead so the link and audit trail remain intact.',
+            422,
+            'LPR_DELETE_FORBIDDEN',
+          )
+        }
+        if (!isOwner) {
+          throw portalError(
+            'Only the original requester can delete an unlinked draft Purchase Requisition.',
+            403,
+            'DELETE_FORBIDDEN',
+          )
+        }
+      }
       const detail = await requestDetail(requestId, authUser).catch(() => null)
       const status = String(detail?.status ?? '').trim()
       const normalizedStatus = status.toLowerCase()
@@ -5693,11 +6197,12 @@ export function buildPortalApiRouter() {
   }
 
   async function requireUploadableRequest(requestId: string, authUser: AuthUser) {
-    await requireOwnedPortalRequest(requestId, authUser)
+    const ownedRow = await requireOwnedPortalRequest(requestId, authUser)
     const detail = await requestDetail(requestId, authUser)
-    if (detail.status !== 'Draft' && detail.status !== 'Open') {
+    const { module } = parseRequestId(requestId)
+    if (!canModifyAttachmentsBeforeApproval(detail.status, detail.approvalSteps, ownedRow, module)) {
       throw portalError(
-        'Attachments cannot be added after the request has been submitted for approval.',
+        'Attachments are locked because this request has already received an approval.',
         422,
         'ATTACHMENT_LOCKED',
       )
@@ -6562,17 +7067,115 @@ export function buildPortalApiRouter() {
   }
 
   const STORE_REQUISITION_TABLE_ID = findModuleSpec('store-requisition')?.headerTableId ?? 50575
+  const VENDOR_QUOTE_TABLE_ID = 53492
+  const PURCHASE_HEADER_TABLE_ID = 38
+
+  async function sendBcDocumentAttachment(
+    res: Response,
+    tableID: number,
+    docNo: string,
+    attachmentID: string,
+    rawFileName: string,
+    rawFileType?: string,
+  ) {
+    const result = await callSoapMethod('GetDocumentAttachment', {
+      docNo,
+      attachmentID,
+      tableID,
+    })
+    if (!result.returnValue) throw portalError('Attachment was not found', 404)
+    const fileName = (rawFileName || 'attachment').replace(/[^\x20-\x7E]|"/g, '_')
+    res.setHeader('Content-Type', inferAttachmentMimeType(fileName, rawFileType))
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`)
+    res.send(Buffer.from(result.returnValue, 'base64'))
+  }
+
+  async function loadVendorQuoteAttachmentsByLine(rfqNo: string) {
+    const rows = rfqNo ? await fetchDocumentAttachments(rfqNo, VENDOR_QUOTE_TABLE_ID).catch(() => [] as ODataRecord[]) : []
+    const mapped = mapAttachments(rows)
+    const byLine = new Map<number, Array<ReturnType<typeof mapAttachments>[number] & { category: 'financial' | 'technical' }>>()
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index]!
+      const lineNo = Number(row.LineNo ?? row.Line_No ?? 0)
+      const file = mapped[index]
+      if (!file || lineNo <= 0) continue
+      const [enriched] = await enrichAttachmentsWithUploaders([file], {
+        tableId: VENDOR_QUOTE_TABLE_ID,
+        docNo: rfqNo,
+        lineNo,
+      })
+      const item = {
+        ...(enriched ?? file),
+        category: classifyVendorQuoteAttachment(file.description),
+      }
+      const existing = byLine.get(lineNo) ?? []
+      existing.push(item)
+      byLine.set(lineNo, existing)
+    }
+    return byLine
+  }
+
+  async function loadEnrichedVendorQuotes(rfqNo: string, roles: LocalPurchaseRole[]) {
+    if (!rfqNo) return { rfqNo: '', quotes: [], attachmentHistory: [] }
+    const [soapRes, byLine] = await Promise.all([
+      callSoapMethod('PortalListVendorQuotes', { rfqNo }),
+      loadVendorQuoteAttachmentsByLine(rfqNo),
+    ])
+    const parsed = parseSoapJson(soapRes.returnValue)
+    const rawQuotes = Array.isArray(parsed.quotes) ? parsed.quotes : []
+    const enriched = rawQuotes.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry
+      const q = entry as Record<string, unknown>
+      const lineNo = Number(q.lineNo ?? 0)
+      const attachmentFiles = byLine.get(lineNo) ?? []
+      return {
+        ...q,
+        attachmentFiles,
+        attachments: Math.max(Number(q.attachments ?? 0), attachmentFiles.length),
+      }
+    })
+    return {
+      ...redactVendorQuotesForRole({ ...parsed, quotes: enriched }, roles),
+      attachmentHistory: listAttachmentAudit(VENDOR_QUOTE_TABLE_ID, rfqNo),
+    }
+  }
+
+  async function lprRfqContext(requestId: string, authUser: AuthUser, rawRfqNo?: unknown) {
+    const { module, no } = parseRequestId(requestId)
+    if (module !== 'purchaseRequisition') {
+      throw portalError('Local RFQ attachments apply to a Purchase Requisition / Local RFQ only.', 422)
+    }
+    const { roles } = await requireLocalPurchaseAccess(authUser)
+    if (!roles.length) {
+      throw portalError('Only Local Purchase users can open Local RFQ documents.', 403, 'LPR_ACTION_FORBIDDEN')
+    }
+    await requestDetail(requestId, authUser)
+    const chain = await loadLocalPurchaseChain(no)
+    const rfqNo = String(rawRfqNo ?? chain.rfq?.no ?? chain.lpr?.createdRfqNo ?? '').trim()
+    if (!rfqNo) throw portalError(`${no} has no Local RFQ yet.`, 404, 'LPR_RFQ_NOT_FOUND')
+    if (String(chain.rfq?.no ?? chain.lpr?.createdRfqNo ?? '').trim().toUpperCase() !== rfqNo.toUpperCase()) {
+      const chainNos = localPurchaseChainDocumentNos(chain)
+      if (!chainNos.includes(rfqNo.toUpperCase())) {
+        throw portalError(`${rfqNo} is not part of the Local Purchase chain for ${no}.`, 422, 'LPR_DOCUMENT_NOT_IN_CHAIN')
+      }
+    }
+    return { roles, chain, rfqNo }
+  }
 
   router.get(
     '/requests/:id/local-purchase/store-attachments',
     safe(async (req, res) => {
       const storeRequisitionNo = await lprStoreRequisitionNo(String(req.params.id), user(req))
+      const attachments = storeRequisitionNo
+        ? await enrichAttachmentsWithUploaders(
+            mapAttachments(await fetchDocumentAttachments(storeRequisitionNo, STORE_REQUISITION_TABLE_ID)),
+            { tableId: STORE_REQUISITION_TABLE_ID, docNo: storeRequisitionNo },
+          )
+        : []
       res.setHeader('Cache-Control', 'private, no-store')
       res.json({
         storeRequisitionNo,
-        attachments: storeRequisitionNo
-          ? mapAttachments(await fetchDocumentAttachments(storeRequisitionNo, STORE_REQUISITION_TABLE_ID))
-          : [],
+        attachments,
       })
     }),
   )
@@ -6582,16 +7185,295 @@ export function buildPortalApiRouter() {
     safe(async (req, res) => {
       const storeRequisitionNo = await lprStoreRequisitionNo(String(req.params.id), user(req))
       if (!storeRequisitionNo) throw portalError('This LPR has no store requisition.', 404)
-      const result = await callSoapMethod('GetDocumentAttachment', {
-        docNo: storeRequisitionNo,
-        attachmentID: req.params.attachmentId,
-        tableID: STORE_REQUISITION_TABLE_ID,
+      await sendBcDocumentAttachment(
+        res,
+        STORE_REQUISITION_TABLE_ID,
+        storeRequisitionNo,
+        String(req.params.attachmentId),
+        String(req.query.fileName ?? 'attachment'),
+        String(req.query.fileType ?? ''),
+      )
+    }),
+  )
+
+  function assertRfqAttachmentEditable(roles: LocalPurchaseRole[], chain: LocalPurchaseChain) {
+    const rfqStage = String(chain.rfq?.flowStage ?? '').trim().toUpperCase()
+    const lockedStages = new Set(['READY FOR PO', 'PO CREATED', 'LPR CLOSED'])
+    if (lockedStages.has(rfqStage)) {
+      throw portalError('RFQ attachments are locked after supplier selection has been approved.', 422, 'ATTACHMENT_LOCKED')
+    }
+    const canTechUpload = roles.includes('technical') && rfqStage === 'PENDING TECHNICAL'
+    const canProcOrOpsUpload = roles.some(
+      (role) => role === 'procurement' || role === 'projectProcurement' || role === 'operationsManager',
+    )
+    if (!canTechUpload && !canProcOrOpsUpload) {
+      throw portalError(
+        'Only the Technical evaluator (during Technical review) or Procurement / Operations Manager can modify RFQ documents.',
+        403,
+        'LPR_ACTION_FORBIDDEN',
+      )
+    }
+  }
+
+  /** RFQ & Technical evaluation attachments on the Local RFQ header (Table ID 38). */
+  router.get(
+    '/requests/:id/local-purchase/rfq-attachments',
+    safe(async (req, res) => {
+      const { roles, rfqNo } = await lprRfqContext(String(req.params.id), user(req), req.query.rfqNo)
+      const hideFinancial = isTechnicalOnlyViewer(roles)
+      const files = (
+        await enrichAttachmentsWithUploaders(
+          mapAttachments(await fetchDocumentAttachments(rfqNo, PURCHASE_HEADER_TABLE_ID)),
+          { tableId: PURCHASE_HEADER_TABLE_ID, docNo: rfqNo },
+        )
+      )
+        .map((file) => ({ ...file, category: classifyVendorQuoteAttachment(file.description) }))
+        .filter((file) => !hideFinancial || !/\bfinancial\b/i.test(file.description))
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({
+        rfqNo,
+        attachments: files,
+        attachmentHistory: listAttachmentAudit(PURCHASE_HEADER_TABLE_ID, rfqNo),
       })
-      if (!result.returnValue) throw portalError('Attachment was not found', 404)
-      const fileName = String(req.query.fileName ?? 'attachment').replaceAll('"', '')
-      res.setHeader('Content-Type', String(req.query.fileType ?? 'application/octet-stream'))
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`)
-      res.send(Buffer.from(result.returnValue, 'base64'))
+    }),
+  )
+
+  router.post(
+    '/requests/:id/local-purchase/rfq-attachments',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const { roles, chain, rfqNo } = await lprRfqContext(String(req.params.id), authUser, req.body?.rfqNo)
+      assertRfqAttachmentEditable(roles, chain)
+      const rawFileName = String(req.body?.fileName ?? '').trim() || 'technical-evaluation'
+      const rawDescription = String(req.body?.description ?? '').trim()
+      const description = rawDescription
+        ? rawDescription
+        : roles.includes('technical')
+          ? `Technical Evaluation — ${rawFileName}`
+          : `Supporting Technical Document — ${rawFileName}`
+      const validated = validatePortalAttachment({ ...(req.body ?? {}), description })
+      await uploadPortalAttachment(PURCHASE_HEADER_TABLE_ID, rfqNo, {
+        ...(req.body ?? {}),
+        description,
+      })
+      const actorName = await resolvePortalActorFullName(authUser)
+      const rawRows = await fetchDocumentAttachments(rfqNo, PURCHASE_HEADER_TABLE_ID).catch(() => [] as ODataRecord[])
+      const mappedRaw = mapAttachments(rawRows)
+      const matchedUploaded = mappedRaw.find(
+        (file) => file.fileName.toLowerCase() === validated.fileName.toLowerCase(),
+      )
+      recordAttachmentAudit({
+        tableId: PURCHASE_HEADER_TABLE_ID,
+        docNo: rfqNo,
+        attachmentId: matchedUploaded?.id,
+        action: 'Uploaded',
+        fileName: validated.fileName,
+        description: validated.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      const hideFinancial = isTechnicalOnlyViewer(roles)
+      const files = (
+        await enrichAttachmentsWithUploaders(mappedRaw, {
+          tableId: PURCHASE_HEADER_TABLE_ID,
+          docNo: rfqNo,
+          fallbackUploaderName: actorName,
+        })
+      )
+        .map((file) => ({ ...file, category: classifyVendorQuoteAttachment(file.description) }))
+        .filter((file) => !hideFinancial || !/\bfinancial\b/i.test(file.description))
+      res.status(201).json({
+        rfqNo,
+        attachments: files,
+        attachmentHistory: listAttachmentAudit(PURCHASE_HEADER_TABLE_ID, rfqNo),
+      })
+    }),
+  )
+
+  router.delete(
+    '/requests/:id/local-purchase/rfq-attachments/:attachmentId',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const { roles, chain, rfqNo } = await lprRfqContext(
+        String(req.params.id),
+        authUser,
+        req.query.rfqNo ?? req.body?.rfqNo,
+      )
+      assertRfqAttachmentEditable(roles, chain)
+      const attachmentId = String(req.params.attachmentId ?? '').trim()
+      const existingRows = await fetchDocumentAttachments(rfqNo, PURCHASE_HEADER_TABLE_ID).catch(() => [] as ODataRecord[])
+      const existing = mapAttachments(existingRows).find((file) => file.id === attachmentId)
+      if (!existing) throw portalError('RFQ attachment was not found.', 404, 'ATTACHMENT_NOT_FOUND')
+      if (isTechnicalOnlyViewer(roles) && /\bfinancial\b/i.test(existing.description)) {
+        throw portalError('Technical team cannot modify financial quotation documents.', 403, 'LPR_ATTACHMENT_FORBIDDEN')
+      }
+      const delRes = await callSoapMethod('DeleteDocumentAttachment', {
+        docNo: rfqNo,
+        docID: attachmentId,
+      })
+      if (!delRes.returnValue || String(delRes.returnValue).toLowerCase() === 'false') {
+        throw portalError('Business Central did not delete the RFQ attachment', 502)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      recordAttachmentAudit({
+        tableId: PURCHASE_HEADER_TABLE_ID,
+        docNo: rfqNo,
+        attachmentId,
+        action: 'Deleted',
+        fileName: existing.fileName,
+        description: existing.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      const hideFinancial = isTechnicalOnlyViewer(roles)
+      const files = (
+        await enrichAttachmentsWithUploaders(
+          mapAttachments(await fetchDocumentAttachments(rfqNo, PURCHASE_HEADER_TABLE_ID).catch(() => [] as ODataRecord[])),
+          { tableId: PURCHASE_HEADER_TABLE_ID, docNo: rfqNo },
+        )
+      )
+        .map((file) => ({ ...file, category: classifyVendorQuoteAttachment(file.description) }))
+        .filter((file) => !hideFinancial || !/\bfinancial\b/i.test(file.description))
+      res.json({
+        rfqNo,
+        attachments: files,
+        attachmentHistory: listAttachmentAudit(PURCHASE_HEADER_TABLE_ID, rfqNo),
+      })
+    }),
+  )
+
+  router.post(
+    '/requests/:id/local-purchase/rfq-attachments/:attachmentId/replace',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const { roles, chain, rfqNo } = await lprRfqContext(
+        String(req.params.id),
+        authUser,
+        req.body?.rfqNo ?? req.query.rfqNo,
+      )
+      assertRfqAttachmentEditable(roles, chain)
+      const attachmentId = String(req.params.attachmentId ?? '').trim()
+      const existingRows = await fetchDocumentAttachments(rfqNo, PURCHASE_HEADER_TABLE_ID).catch(() => [] as ODataRecord[])
+      const existing = mapAttachments(existingRows).find((file) => file.id === attachmentId)
+      if (!existing) throw portalError('RFQ attachment to replace was not found.', 404, 'ATTACHMENT_NOT_FOUND')
+      if (isTechnicalOnlyViewer(roles) && /\bfinancial\b/i.test(existing.description)) {
+        throw portalError('Technical team cannot replace financial quotation documents.', 403, 'LPR_ATTACHMENT_FORBIDDEN')
+      }
+      const rawFileName = String(req.body?.fileName ?? '').trim() || existing.fileName
+      const rawDescription = String(req.body?.description ?? '').trim()
+      const description = rawDescription || existing.description || `Supporting Technical Document — ${rawFileName}`
+      const validated = validatePortalAttachment({ ...(req.body ?? {}), description })
+      const delRes = await callSoapMethod('DeleteDocumentAttachment', {
+        docNo: rfqNo,
+        docID: attachmentId,
+      })
+      if (!delRes.returnValue || String(delRes.returnValue).toLowerCase() === 'false') {
+        throw portalError('Business Central did not remove the previous RFQ attachment', 502)
+      }
+      await uploadPortalAttachment(PURCHASE_HEADER_TABLE_ID, rfqNo, {
+        ...(req.body ?? {}),
+        description: validated.description,
+      })
+      const actorName = await resolvePortalActorFullName(authUser)
+      const afterRows = await fetchDocumentAttachments(rfqNo, PURCHASE_HEADER_TABLE_ID).catch(() => [] as ODataRecord[])
+      const afterMapped = mapAttachments(afterRows)
+      const matchedUploaded = afterMapped.find(
+        (file) => file.fileName.toLowerCase() === validated.fileName.toLowerCase(),
+      )
+      recordAttachmentAudit({
+        tableId: PURCHASE_HEADER_TABLE_ID,
+        docNo: rfqNo,
+        attachmentId: matchedUploaded?.id,
+        action: 'Replaced',
+        fileName: validated.fileName,
+        replacedFileName: existing.fileName,
+        description: validated.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      const hideFinancial = isTechnicalOnlyViewer(roles)
+      const files = (
+        await enrichAttachmentsWithUploaders(afterMapped, {
+          tableId: PURCHASE_HEADER_TABLE_ID,
+          docNo: rfqNo,
+          fallbackUploaderName: actorName,
+        })
+      )
+        .map((file) => ({ ...file, category: classifyVendorQuoteAttachment(file.description) }))
+        .filter((file) => !hideFinancial || !/\bfinancial\b/i.test(file.description))
+      res.json({
+        rfqNo,
+        attachments: files,
+        attachmentHistory: listAttachmentAudit(PURCHASE_HEADER_TABLE_ID, rfqNo),
+      })
+    }),
+  )
+
+  router.get(
+    '/requests/:id/local-purchase/rfq-attachments/:attachmentId/download',
+    safe(async (req, res) => {
+      const { roles, rfqNo } = await lprRfqContext(String(req.params.id), user(req), req.query.rfqNo)
+      const rows = await fetchDocumentAttachments(rfqNo, PURCHASE_HEADER_TABLE_ID).catch(() => [] as ODataRecord[])
+      const files = mapAttachments(rows)
+      const match = files.find((file) => file.id === String(req.params.attachmentId))
+      if (!match) throw portalError('Attachment was not found on this RFQ.', 404)
+      if (isTechnicalOnlyViewer(roles) && /\bfinancial\b/i.test(match.description)) {
+        throw portalError('Technical team cannot access financial quotation documents.', 403, 'LPR_ATTACHMENT_FORBIDDEN')
+      }
+      await sendBcDocumentAttachment(
+        res,
+        PURCHASE_HEADER_TABLE_ID,
+        rfqNo,
+        match.id,
+        String(req.query.fileName ?? match.fileName),
+        String(req.query.fileType ?? match.fileType),
+      )
+    }),
+  )
+
+  /** Download or preview a vendor quote attachment (Table ID 53492); financial quotes are blocked for Technical-only users. */
+  router.get(
+    '/requests/:id/local-purchase/vendor-quotes/:lineNo/attachments/:attachmentId/download',
+    safe(async (req, res) => {
+      const requestId = String(req.params.id)
+      const authUser = user(req)
+      const { module, no } = parseRequestId(requestId)
+      if (module !== 'purchaseRequisition') {
+        throw portalError('Vendor quote attachments apply to Purchase Requisition / Local RFQ only.', 422)
+      }
+      const { roles } = await requireLocalPurchaseAccess(authUser)
+      if (!roles.length) {
+        throw portalError('Only Local Purchase users can open vendor quote attachments.', 403, 'LPR_ACTION_FORBIDDEN')
+      }
+      await requestDetail(requestId, authUser)
+      const lineNo = Number(req.params.lineNo)
+      if (!Number.isInteger(lineNo) || lineNo <= 0) {
+        throw portalError('Vendor quote line number is required.', 422, 'LPR_QUOTE_LINE_REQUIRED')
+      }
+      const rfqNo = await requireChainRfqNo(no, req.query.rfqNo ?? req.query.documentNo)
+      const byLine = await loadVendorQuoteAttachmentsByLine(rfqNo)
+      const match = (byLine.get(lineNo) ?? []).find((file) => file.id === String(req.params.attachmentId))
+      if (!match) {
+        throw portalError('Vendor quote attachment was not found.', 404, 'ATTACHMENT_NOT_FOUND')
+      }
+      if (isTechnicalOnlyViewer(roles) && match.category === 'financial') {
+        throw portalError(
+          'Technical evaluators can open supporting technical documents only; financial quotations are hidden.',
+          403,
+          'LPR_ATTACHMENT_FORBIDDEN',
+        )
+      }
+      await sendBcDocumentAttachment(
+        res,
+        VENDOR_QUOTE_TABLE_ID,
+        rfqNo,
+        match.id,
+        String(req.query.fileName ?? match.fileName),
+        String(req.query.fileType ?? match.fileType),
+      )
     }),
   )
 
@@ -6612,14 +7494,14 @@ export function buildPortalApiRouter() {
       await requestDetail(requestId, authUser)
       const chain = await loadLocalPurchaseChain(String(req.query.documentNo ?? no).trim() || no)
       const rfqNo = String(chain.rfq?.no ?? '').trim()
-      const quotes = rfqNo
-        ? parseSoapJson((await callSoapMethod('PortalListVendorQuotes', { rfqNo })).returnValue)
-        : { rfqNo: '', quotes: [] }
+      const quotes = await loadEnrichedVendorQuotes(rfqNo, roles)
+      const hidePricing = isTechnicalOnlyViewer(roles)
       const editing = localPurchaseEditing(chain, roles)
       res.json({
-        chain,
+        chain: redactLocalPurchaseChainForRole(chain, roles),
         quotes,
         roles,
+        hidePricing,
         nextActions: localPurchaseNextActions(chain, roles),
         // The assigned Procurement Officer edits the cards as in BC (BC checks the officer again).
         cardEditable: editing.lpr,
@@ -6649,7 +7531,14 @@ export function buildPortalApiRouter() {
         PO: 'Purchase-Order',
       }
       if (!names[kind]) throw portalError('Choose VENDOR_RFQ, RFQ_ANALYSIS or PO.', 422, 'LPR_DOCUMENT_KIND_INVALID')
-      await requireLocalPurchaseAccess(authUser)
+      const { roles } = await requireLocalPurchaseAccess(authUser)
+      if (isTechnicalOnlyViewer(roles) && (kind === 'RFQ_ANALYSIS' || kind === 'PO')) {
+        throw portalError(
+          'Technical evaluators cannot view vendor pricing analysis or Purchase Order documents.',
+          403,
+          'LPR_DOCUMENT_FORBIDDEN',
+        )
+      }
       await requestDetail(requestId, authUser)
       const chain = await loadLocalPurchaseChain(no)
       const documentNo =
@@ -6773,32 +7662,151 @@ export function buildPortalApiRouter() {
           throw portalError('Only the Store Manager sets up the items before receiving.', 403, 'LPR_ACTION_FORBIDDEN')
         }
       }
-      const result = await callSoapMethod('PortalLocalPurchaseAction', {
-        documentNo,
-        actionCode,
-        linkedDocumentNo: String(req.body?.linkedDocumentNo ?? ''),
-        actionComment,
-        actorUserID: authUser.userID,
-        payloadJson,
-      }).catch((error: unknown) => {
-        if (error instanceof Error && /Unsupported Local Purchase action/i.test(error.message)) {
+      const actorName = await resolvePortalActorFullName(authUser)
+      let result: { returnValue?: unknown }
+      if (actionCode === 'SEND_BACK_LPR_TO_STORE' || actionCode === 'RESUBMIT_LPR_FROM_STORE') {
+        const currentChain = await loadLocalPurchaseChain(no)
+        if (actionCode === 'SEND_BACK_LPR_TO_STORE' && !String(currentChain.storeRequisitionNo ?? '').trim()) {
           throw portalError(
-            'This change from the portal needs Business Central 1.0.3.569. Until it is published, make it on the card in Business Central.',
-            409,
-            'BC_UPDATE_REQUIRED',
+            'Only Purchase Requisitions linked to an approved Store Request can be returned to the Store Manager.',
+            422,
+            'LPR_STORE_LINK_REQUIRED',
           )
         }
-        // The comment on a routine approval is optional from BC 1.0.3.647; older BC still refuses
-        // an approval without one.
-        if (!actionComment && error instanceof Error && /Write a comment for this approval/i.test(error.message)) {
-          throw portalError(
-            'Business Central still asks for a comment on this approval (the comment becomes optional with BC 1.0.3.647). Add a comment and approve again.',
-            409,
-            'BC_UPDATE_REQUIRED',
-          )
+        try {
+          result = await callSoapMethod('PortalLocalPurchaseAction', {
+            documentNo,
+            actionCode,
+            linkedDocumentNo: String(req.body?.linkedDocumentNo ?? ''),
+            actionComment,
+            actorUserID: authUser.userID,
+            payloadJson,
+          })
+          if (actionCode === 'SEND_BACK_LPR_TO_STORE') {
+            recordLprReturnToStore({
+              lprNo: no,
+              storeRequisitionNo: String(currentChain.storeRequisitionNo ?? '').trim(),
+              returnedByUserId: authUser.userID,
+              returnedByName: actorName,
+              returnedByRole: roles.join(', '),
+              comment: actionComment,
+              bcNativeApplied: true,
+            })
+          } else {
+            recordLprResubmitFromStore({
+              lprNo: no,
+              actorUserId: authUser.userID,
+              actorName,
+              comment: actionComment,
+              bcNativeApplied: true,
+            })
+          }
+        } catch (error: unknown) {
+          if (error instanceof Error && /Unsupported Local Purchase action/i.test(error.message)) {
+            if (actionCode === 'SEND_BACK_LPR_TO_STORE') {
+              const lprStatusKey = String(currentChain.lpr?.lprStatus ?? '').trim().toUpperCase()
+              const lprStageKey = String(currentChain.lpr?.flowStage ?? '').trim().toUpperCase()
+              const isPastDraft =
+                lprStatusKey.includes('PENDING OPERATIONS') ||
+                lprStageKey.includes('PENDING OPERATIONS') ||
+                lprStatusKey.includes('PENDING FINANCE') ||
+                lprStageKey === 'PENDING FAD'
+              if (isPastDraft && (roles.includes('operationsManager') || roles.includes('fad'))) {
+                await callSoapMethod('PortalLocalPurchaseAction', {
+                  documentNo,
+                  actionCode: 'SEND_BACK_LPR',
+                  linkedDocumentNo: '',
+                  actionComment: `[Returned to Store Manager] ${actionComment}`,
+                  actorUserID: authUser.userID,
+                  payloadJson: '',
+                }).catch(() => null)
+              }
+              recordLprReturnToStore({
+                lprNo: no,
+                storeRequisitionNo: String(currentChain.storeRequisitionNo ?? '').trim(),
+                returnedByUserId: authUser.userID,
+                returnedByName: actorName,
+                returnedByRole: roles.join(', '),
+                comment: actionComment,
+                bcNativeApplied: false,
+              })
+              result = {
+                returnValue: JSON.stringify({
+                  ok: true,
+                  actionCode,
+                  documentNo,
+                  flowStage: 'Returned to Store',
+                  overlay: true,
+                }),
+              }
+            } else {
+              recordLprResubmitFromStore({
+                lprNo: no,
+                actorUserId: authUser.userID,
+                actorName,
+                comment: actionComment,
+                bcNativeApplied: false,
+              })
+              result = {
+                returnValue: JSON.stringify({
+                  ok: true,
+                  actionCode,
+                  documentNo,
+                  flowStage: 'LPR Draft',
+                  overlay: true,
+                }),
+              }
+            }
+          } else {
+            throw error
+          }
         }
-        throw error
-      })
+        notificationCache.clear()
+        lprWaitingCache.clear()
+      } else {
+        result = await callSoapMethod('PortalLocalPurchaseAction', {
+          documentNo,
+          actionCode,
+          linkedDocumentNo: String(req.body?.linkedDocumentNo ?? ''),
+          actionComment,
+          actorUserID: authUser.userID,
+          payloadJson,
+        }).catch(async (error: unknown) => {
+          if (
+            actionCode === 'DELETE_LPR' &&
+            error instanceof Error &&
+            /Unsupported Local Purchase action/i.test(error.message)
+          ) {
+            const prSpec = findFrontendModuleSpec('purchaseRequisition')
+            if (prSpec) {
+              await deletePortalModuleDocument(prSpec, authUser, documentNo)
+              return { returnValue: JSON.stringify({ ok: true, deleted: true, actionCode, resultNo: documentNo }) }
+            }
+          }
+          if (error instanceof Error && /Unsupported Local Purchase action/i.test(error.message)) {
+            throw portalError(
+              'This action from the portal needs the latest Business Central app published. Until it is published, run it on the card in Business Central.',
+              409,
+              'BC_UPDATE_REQUIRED',
+            )
+          }
+          // The comment on a routine approval is optional from BC 1.0.3.647; older BC still refuses
+          // an approval without one.
+          if (!actionComment && error instanceof Error && /Write a comment for this approval/i.test(error.message)) {
+            throw portalError(
+              'Business Central still asks for a comment on this approval (the comment becomes optional with BC 1.0.3.647). Add a comment and approve again.',
+              409,
+              'BC_UPDATE_REQUIRED',
+            )
+          }
+          throw error
+        })
+        notificationCache.clear()
+        lprWaitingCache.clear()
+        if (actionCode === 'DELETE_LPR' || actionCode === 'CANCEL_LPR' || actionCode === 'CANCEL_RFQ' || actionCode === 'CANCEL_PO') {
+          clearLprReturnNotification(no)
+        }
+      }
       res.json({
         result: parseSoapJson(result.returnValue),
         roles,
@@ -6816,11 +7824,10 @@ export function buildPortalApiRouter() {
       if (module !== 'purchaseRequisition') {
         throw portalError('Vendor quotes apply to Purchase Requisition / Local RFQ only.', 422)
       }
-      await requireLocalPurchaseAccess(authUser)
+      const { roles } = await requireLocalPurchaseAccess(authUser)
       await requestDetail(requestId, authUser)
       const rfqNo = await requireChainRfqNo(no, req.query.rfqNo ?? req.query.documentNo)
-      const result = await callSoapMethod('PortalListVendorQuotes', { rfqNo })
-      res.json(parseSoapJson(result.returnValue))
+      res.json(await loadEnrichedVendorQuotes(rfqNo, roles))
     }),
   )
 
@@ -6842,9 +7849,22 @@ export function buildPortalApiRouter() {
         throw portalError('Vendor quote line number is required.', 422, 'LPR_QUOTE_LINE_REQUIRED')
       }
       const rfqNo = await requireChainRfqNo(no, req.body?.rfqNo)
+      const documentKind = String(req.body?.documentKind ?? '').trim().toLowerCase() === 'technical' ? 'technical' : 'financial'
+      const rawBody = { ...(req.body ?? {}) } as Record<string, unknown>
+      const rawDesc = String(rawBody.description ?? '').trim()
+      const rawFileName = String(rawBody.fileName ?? 'document').trim()
+      if (documentKind === 'technical') {
+        rawBody.description = rawDesc && /^supporting technical|^technical\b/i.test(rawDesc)
+          ? rawDesc
+          : `Supporting Technical Document — ${rawDesc || rawFileName}`
+      } else {
+        rawBody.description = rawDesc && /^financial quotation/i.test(rawDesc)
+          ? rawDesc
+          : `Financial Quotation — ${rawDesc || rawFileName}`
+      }
       let attachment: ReturnType<typeof validatePortalAttachment>
       try {
-        attachment = validatePortalAttachment(req.body ?? {})
+        attachment = validatePortalAttachment(rawBody)
       } catch (error) {
         const err = error as { status?: number; message?: string }
         throw portalError(err.message || String(error), err.status ?? 422, 'ATTACHMENT_INVALID')
@@ -6856,10 +7876,168 @@ export function buildPortalApiRouter() {
         fileBase64: attachment.contentBase64,
         description: attachment.description,
       })
-      const list = await callSoapMethod('PortalListVendorQuotes', { rfqNo })
+      const actorName = await resolvePortalActorFullName(authUser)
+      const byLine = await loadVendorQuoteAttachmentsByLine(rfqNo)
+      const matched = (byLine.get(lineNo) ?? []).find(
+        (file) => file.fileName.toLowerCase() === attachment.fileName.toLowerCase(),
+      )
+      recordAttachmentAudit({
+        tableId: VENDOR_QUOTE_TABLE_ID,
+        docNo: rfqNo,
+        lineNo,
+        attachmentId: matched?.id,
+        action: 'Uploaded',
+        fileName: attachment.fileName,
+        description: attachment.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
       res.status(201).json({
         result: parseSoapJson(result.returnValue),
-        quotes: parseSoapJson(list.returnValue),
+        quotes: await loadEnrichedVendorQuotes(rfqNo, roles),
+      })
+    }),
+  )
+
+  router.delete(
+    '/requests/:id/vendor-quotes/:lineNo/attachments/:attachmentId',
+    safe(async (req, res) => {
+      const requestId = String(req.params.id)
+      const authUser = user(req)
+      const { module, no } = parseRequestId(requestId)
+      if (module !== 'purchaseRequisition') {
+        throw portalError('Vendor quotes apply to Purchase Requisition / Local RFQ only.', 422)
+      }
+      const { roles } = await requireLocalPurchaseAccess(authUser)
+      await requestDetail(requestId, authUser)
+      assertLprAction(roles, 'UPSERT_VENDOR_QUOTE', '', true)
+      const lineNo = Number(req.params.lineNo)
+      if (!Number.isInteger(lineNo) || lineNo <= 0) {
+        throw portalError('Vendor quote line number is required.', 422, 'LPR_QUOTE_LINE_REQUIRED')
+      }
+      const chain = await loadLocalPurchaseChain(no)
+      const rfqStage = String(chain.rfq?.flowStage ?? '').trim().toUpperCase()
+      if (rfqStage === 'READY FOR PO' || rfqStage === 'PO CREATED' || rfqStage === 'LPR CLOSED') {
+        throw portalError('Vendor quote attachments are locked after supplier selection approval.', 422, 'ATTACHMENT_LOCKED')
+      }
+      const rfqNo = await requireChainRfqNo(no, req.query.rfqNo ?? req.body?.rfqNo)
+      const attachmentId = String(req.params.attachmentId ?? '').trim()
+      const byLine = await loadVendorQuoteAttachmentsByLine(rfqNo)
+      const existing = (byLine.get(lineNo) ?? []).find((file) => file.id === attachmentId)
+      if (!existing) throw portalError('Vendor quote attachment was not found.', 404, 'ATTACHMENT_NOT_FOUND')
+      const delRes = await callSoapMethod('DeleteDocumentAttachment', {
+        docNo: rfqNo,
+        docID: attachmentId,
+      })
+      if (!delRes.returnValue || String(delRes.returnValue).toLowerCase() === 'false') {
+        throw portalError('Business Central did not delete the vendor quote attachment.', 502)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      recordAttachmentAudit({
+        tableId: VENDOR_QUOTE_TABLE_ID,
+        docNo: rfqNo,
+        lineNo,
+        attachmentId,
+        action: 'Deleted',
+        fileName: existing.fileName,
+        description: existing.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      res.json({
+        quotes: await loadEnrichedVendorQuotes(rfqNo, roles),
+      })
+    }),
+  )
+
+  router.post(
+    '/requests/:id/vendor-quotes/:lineNo/attachments/:attachmentId/replace',
+    safe(async (req, res) => {
+      const requestId = String(req.params.id)
+      const authUser = user(req)
+      const { module, no } = parseRequestId(requestId)
+      if (module !== 'purchaseRequisition') {
+        throw portalError('Vendor quotes apply to Purchase Requisition / Local RFQ only.', 422)
+      }
+      const { roles } = await requireLocalPurchaseAccess(authUser)
+      await requestDetail(requestId, authUser)
+      assertLprAction(roles, 'UPSERT_VENDOR_QUOTE', '', true)
+      const lineNo = Number(req.params.lineNo)
+      if (!Number.isInteger(lineNo) || lineNo <= 0) {
+        throw portalError('Vendor quote line number is required.', 422, 'LPR_QUOTE_LINE_REQUIRED')
+      }
+      const chain = await loadLocalPurchaseChain(no)
+      const rfqStage = String(chain.rfq?.flowStage ?? '').trim().toUpperCase()
+      if (rfqStage === 'READY FOR PO' || rfqStage === 'PO CREATED' || rfqStage === 'LPR CLOSED') {
+        throw portalError('Vendor quote attachments are locked after supplier selection approval.', 422, 'ATTACHMENT_LOCKED')
+      }
+      const rfqNo = await requireChainRfqNo(no, req.body?.rfqNo ?? req.query.rfqNo)
+      const attachmentId = String(req.params.attachmentId ?? '').trim()
+      const byLine = await loadVendorQuoteAttachmentsByLine(rfqNo)
+      const existing = (byLine.get(lineNo) ?? []).find((file) => file.id === attachmentId)
+      if (!existing) throw portalError('Vendor quote attachment to replace was not found.', 404, 'ATTACHMENT_NOT_FOUND')
+      const documentKind =
+        req.body?.documentKind
+          ? String(req.body.documentKind).trim().toLowerCase() === 'technical'
+            ? 'technical'
+            : 'financial'
+          : existing.category
+      const rawBody = { ...(req.body ?? {}) } as Record<string, unknown>
+      const rawDesc = String(rawBody.description ?? '').trim()
+      const rawFileName = String(rawBody.fileName ?? existing.fileName).trim()
+      if (documentKind === 'technical') {
+        rawBody.description = rawDesc && /^supporting technical|^technical\b/i.test(rawDesc)
+          ? rawDesc
+          : `Supporting Technical Document — ${rawDesc || rawFileName}`
+      } else {
+        rawBody.description = rawDesc && /^financial quotation/i.test(rawDesc)
+          ? rawDesc
+          : `Financial Quotation — ${rawDesc || rawFileName}`
+      }
+      let attachment: ReturnType<typeof validatePortalAttachment>
+      try {
+        attachment = validatePortalAttachment(rawBody)
+      } catch (error) {
+        const err = error as { status?: number; message?: string }
+        throw portalError(err.message || String(error), err.status ?? 422, 'ATTACHMENT_INVALID')
+      }
+      const delRes = await callSoapMethod('DeleteDocumentAttachment', {
+        docNo: rfqNo,
+        docID: attachmentId,
+      })
+      if (!delRes.returnValue || String(delRes.returnValue).toLowerCase() === 'false') {
+        throw portalError('Business Central did not remove the previous vendor quote attachment.', 502)
+      }
+      const result = await callSoapMethod('PortalAttachVendorQuoteFile', {
+        rfqNo,
+        lineNo,
+        fileName: attachment.fileName,
+        fileBase64: attachment.contentBase64,
+        description: attachment.description,
+      })
+      const actorName = await resolvePortalActorFullName(authUser)
+      const afterByLine = await loadVendorQuoteAttachmentsByLine(rfqNo)
+      const matched = (afterByLine.get(lineNo) ?? []).find(
+        (file) => file.fileName.toLowerCase() === attachment.fileName.toLowerCase(),
+      )
+      recordAttachmentAudit({
+        tableId: VENDOR_QUOTE_TABLE_ID,
+        docNo: rfqNo,
+        lineNo,
+        attachmentId: matched?.id,
+        action: 'Replaced',
+        fileName: attachment.fileName,
+        replacedFileName: existing.fileName,
+        description: attachment.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      res.json({
+        result: parseSoapJson(result.returnValue),
+        quotes: await loadEnrichedVendorQuotes(rfqNo, roles),
       })
     }),
   )
@@ -6896,10 +8074,423 @@ export function buildPortalApiRouter() {
         actorUserID: authUser.userID,
         payloadJson: JSON.stringify(payload),
       })
-      const list = await callSoapMethod('PortalListVendorQuotes', { rfqNo })
       res.json({
         result: parseSoapJson(result.returnValue),
-        quotes: parseSoapJson(list.returnValue),
+        quotes: await loadEnrichedVendorQuotes(rfqNo, roles),
+      })
+    }),
+  )
+
+  // ==================== FOREIGN PROCUREMENT (IMPORT) ====================
+
+  const FOREIGN_PROC_TABLE_ID = 53701
+
+  async function foreignProcRolesFor(authUser: AuthUser) {
+    const access = await localPurchaseAccessFor(authUser).catch(() => ({
+      enabled: false,
+      roles: [] as LocalPurchaseRole[],
+    }))
+    const roles = [...access.roles]
+    const portalRoles = Array.isArray(authUser.roles) ? authUser.roles.map((r) => String(r).toLowerCase()) : []
+    if (portalRoles.includes('procurement') && !roles.includes('procurement')) roles.push('procurement')
+    if (portalRoles.includes('finance') && !roles.includes('financeChecker')) roles.push('financeChecker')
+    if (portalRoles.includes('audit') && !roles.includes('auditor')) roles.push('auditor')
+    if (portalRoles.includes('ceo') && !roles.includes('ceo')) roles.push('ceo')
+    if (!roles.length && authUser.employeeNo) roles.push('operations')
+    return { roles, hasBcRoles: access.roles.length > 0 }
+  }
+
+  async function fetchForeignWorkspace(authUser: AuthUser) {
+    try {
+      const soap = await callSoapMethod('PortalForeignProcWorkspace', { actorUserID: authUser.userID })
+      const parsed = parseSoapJson(soap.returnValue) as {
+        requests?: Array<Record<string, unknown>>
+        vendors?: Array<Record<string, unknown>>
+        alerts?: Array<Record<string, unknown>>
+        setup?: Record<string, unknown>
+      }
+      return { source: 'bc' as const, ...parsed }
+    } catch (error) {
+      if (!soapMethodMissing(error, 'PortalForeignProcWorkspace')) throw error
+      const local = getForeignWorkspaceStore()
+      return {
+        source: 'portal-store' as const,
+        requests: local.requests as unknown as Array<Record<string, unknown>>,
+        vendors: local.vendors as unknown as Array<Record<string, unknown>>,
+        alerts: local.alerts as unknown as Array<Record<string, unknown>>,
+        setup: local.setup as unknown as Record<string, unknown>,
+      }
+    }
+  }
+
+  async function fetchForeignDetail(fprNo: string, authUser: AuthUser): Promise<Record<string, unknown>> {
+    try {
+      const soap = await callSoapMethod('PortalForeignProcDetail', {
+        fprNo,
+        actorUserID: authUser.userID,
+      })
+      return { source: 'bc' as const, ...(parseSoapJson(soap.returnValue) as Record<string, unknown>) }
+    } catch (error) {
+      if (!soapMethodMissing(error, 'PortalForeignProcDetail')) throw error
+      const detail = getForeignDetailStore(fprNo)
+      if (!detail) throw portalError(`Foreign Purchase Request ${fprNo} was not found.`, 404, 'FPR_NOT_FOUND')
+      return { source: 'portal-store' as const, ...(detail as unknown as Record<string, unknown>) }
+    }
+  }
+
+  async function dispatchForeignAction(
+    authUser: AuthUser,
+    fprNo: string,
+    actionCode: string,
+    actionComment: string,
+    payload: Record<string, unknown>,
+  ) {
+    const { roles, hasBcRoles } = await foreignProcRolesFor(authUser)
+    const normalized = assertForeignProcActionAllowed(roles, actionCode, actionComment, hasBcRoles || Boolean(authUser.employeeNo))
+    const actorName = await resolvePortalActorFullName(authUser)
+    try {
+      const soap = await callSoapMethod('PortalForeignProcAction', {
+        fprNo,
+        actionCode: normalized,
+        actionComment,
+        actorUserID: authUser.userID,
+        payloadJson: JSON.stringify(payload ?? {}),
+      })
+      notificationCache.clear()
+      return { source: 'bc' as const, ...(parseSoapJson(soap.returnValue) as Record<string, unknown>) }
+    } catch (error) {
+      if (!soapMethodMissing(error, 'PortalForeignProcAction')) throw error
+      const out = runForeignActionStore({
+        fprNo,
+        actionCode: normalized,
+        actionComment,
+        actorUserId: authUser.userID,
+        actorName,
+        employeeNo: authUser.employeeNo,
+        payload,
+      })
+      notificationCache.clear()
+      return { source: 'portal-store' as const, ...(out as unknown as Record<string, unknown>) }
+    }
+  }
+
+  router.get(
+    '/foreign-procurement/workspace',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const [{ roles }, workspace, storeSpec, lprSpec, bcVendorsRaw, projectsRaw] = await Promise.all([
+        foreignProcRolesFor(authUser),
+        fetchForeignWorkspace(authUser),
+        Promise.resolve(findModuleSpec('store-requisition')),
+        Promise.resolve(findFrontendModuleSpec('purchaseRequisition')),
+        fetchOData('Vendor_Card', { $top: 100 }).catch(() => [] as ODataRecord[]),
+        listStoreProjects(callSoapMethod).catch(() => []),
+      ])
+      const [storeRows, lprRows] = await Promise.all([
+        storeSpec
+          ? ((await listPortalModuleRows(storeSpec, authUser, { includeAll: true }).catch(() => [])) as ODataRecord[])
+          : Promise.resolve([] as ODataRecord[]),
+        lprSpec
+          ? ((await listPortalModuleRows(lprSpec, authUser, { includeAll: true }).catch(() => [])) as ODataRecord[])
+          : Promise.resolve([] as ODataRecord[]),
+      ])
+      const approvedStoreReqs = storeRows
+        .filter((r) => statusFromBc(documentStatusFromBc(r, 'storeRequisition')) === 'Approved')
+        .slice(0, 50)
+        .map((r) => ({
+          no: text(r, ['No', 'No_']),
+          purpose: text(r, ['Purpose', 'Description', 'Request_Description', 'RequestDescription']),
+          store: text(r, ['IssuingStore', 'Issuing_Store', 'StoreCode']),
+          requiredDate: text(r, ['RequiredDate', 'Required_Date']).slice(0, 10),
+        }))
+      const approvedLocalPrs = lprRows
+        .filter((r) => {
+          const st = String(statusFromBc(documentStatusFromBc(r, 'purchaseRequisition'))).toLowerCase()
+          const lprSt = text(r, ['ABH_LPR_Status', 'ABHLPRStatus', 'LPR_Status']).toLowerCase()
+          return st === 'approved' || st === 'released' || lprSt.includes('approved')
+        })
+        .slice(0, 50)
+        .map((r) => ({
+          no: text(r, ['No', 'No_']),
+          description: text(r, [
+            'Request_Description',
+            'RequestDescription',
+            'Posting_Description',
+            'PostingDescription',
+            'Description',
+          ]),
+          departmentCode: text(r, ['Shortcut_Dimension_2_Code', 'ShortcutDimension2Code', 'Department']),
+          requiredDate: text(r, ['Requested_Receipt_Date', 'RequestedReceiptDate']).slice(0, 10),
+        }))
+      const bcVendors = (Array.isArray(bcVendorsRaw) ? bcVendorsRaw : []).map((v) => ({
+        vendorNo: text(v, ['No']),
+        vendorName: text(v, ['Name']),
+        countryCode: text(v, ['Country_Region_Code', 'CountryRegionCode']),
+        currencyCode: text(v, ['Currency_Code', 'CurrencyCode']),
+      }))
+      const requests = (workspace.requests ?? []).map((r) => ({
+        ...r,
+        allowedActions: foreignProcNextActionsForStatus(String(r.status ?? ''), roles, {
+          highValueEscalated: Boolean(r.highValueEscalated),
+          ceoApprovedBy: String(r.ceoApprovedBy ?? ''),
+          closed: Boolean(r.closed),
+          hasRfqOrPo: Boolean(String(r.createdRfqNo ?? '').trim() || String(r.createdPoNo ?? '').trim()),
+        }),
+      }))
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({
+        source: workspace.source,
+        roles,
+        isTechnicalOnly: isTechnicalOnlyForeignViewer(roles),
+        setup: workspace.setup ?? null,
+        requests,
+        vendors: workspace.vendors ?? [],
+        alerts: workspace.alerts ?? [],
+        approvedStoreReqs,
+        approvedLocalPrs,
+        bcVendors,
+        projects: projectsRaw ?? [],
+      })
+    }),
+  )
+
+  router.get(
+    '/foreign-procurement/requests/:fprNo',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const fprNo = String(req.params.fprNo ?? '').trim()
+      const [{ roles }, rawDetail] = await Promise.all([
+        foreignProcRolesFor(authUser),
+        fetchForeignDetail(fprNo, authUser),
+      ])
+      const detail = redactForeignDetailForRole(rawDetail, roles)
+      const reqObj = (detail.request ?? {}) as Record<string, unknown>
+      const rawAtts = await fetchDocumentAttachments(fprNo, FOREIGN_PROC_TABLE_ID).catch(() => [] as ODataRecord[])
+      const attachments = await enrichAttachmentsWithUploaders(mapAttachments(rawAtts), {
+        tableId: FOREIGN_PROC_TABLE_ID,
+        docNo: fprNo,
+      })
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({
+        ...detail,
+        roles,
+        isTechnicalOnly: isTechnicalOnlyForeignViewer(roles),
+        allowedActions: foreignProcNextActionsForStatus(String(reqObj.status ?? ''), roles, {
+          highValueEscalated: Boolean(reqObj.highValueEscalated),
+          ceoApprovedBy: String(reqObj.ceoApprovedBy ?? ''),
+          closed: Boolean(reqObj.closed),
+          hasRfqOrPo: Boolean(
+            String(reqObj.createdRfqNo ?? '').trim() ||
+              String(reqObj.createdPoNo ?? '').trim() ||
+              (Array.isArray((detail as Record<string, unknown>).purchaseOrders) &&
+                ((detail as Record<string, unknown>).purchaseOrders as unknown[]).length > 0),
+          ),
+        }),
+        attachments,
+        attachmentHistory: listAttachmentAudit(FOREIGN_PROC_TABLE_ID, fprNo),
+      })
+    }),
+  )
+
+  router.post(
+    '/foreign-procurement/requests',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const actionCode = body.localPrNo
+        ? 'CREATE_FPR_FROM_LPR'
+        : body.storeRequisitionNo
+          ? 'CREATE_FPR_FROM_STORE'
+          : 'CREATE_FPR'
+      const result = await dispatchForeignAction(authUser, '', actionCode, '', body)
+      res.status(201).json(result)
+    }),
+  )
+
+  router.post(
+    '/foreign-procurement/vendors',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const result = await dispatchForeignAction(authUser, '', 'UPSERT_VENDOR', '', (req.body ?? {}) as Record<string, unknown>)
+      res.json(result)
+    }),
+  )
+
+  router.post(
+    '/foreign-procurement/requests/:fprNo/action',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const fprNo = String(req.params.fprNo ?? '').trim()
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const actionCode = String(body.actionCode ?? '').trim()
+      const actionComment = String(body.actionComment ?? '').trim()
+      const payload =
+        body.payload && typeof body.payload === 'object'
+          ? (body.payload as Record<string, unknown>)
+          : body
+      const [{ roles }, result] = await Promise.all([
+        foreignProcRolesFor(authUser),
+        dispatchForeignAction(authUser, fprNo, actionCode, actionComment, payload),
+      ])
+      res.json(redactForeignDetailForRole(result, roles))
+    }),
+  )
+
+  router.post(
+    '/foreign-procurement/requests/:fprNo/attachments',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const fprNo = String(req.params.fprNo ?? '').trim()
+      const rawFileName = String(req.body?.fileName ?? '').trim() || 'foreign-procurement-doc'
+      const description = String(req.body?.description ?? '').trim() || rawFileName
+      const validated = validatePortalAttachment({ ...(req.body ?? {}), description })
+      await uploadPortalAttachment(FOREIGN_PROC_TABLE_ID, fprNo, {
+        ...(req.body ?? {}),
+        description: validated.description,
+      })
+      const actorName = await resolvePortalActorFullName(authUser)
+      const rows = await fetchDocumentAttachments(fprNo, FOREIGN_PROC_TABLE_ID).catch(() => [] as ODataRecord[])
+      const mapped = mapAttachments(rows)
+      const matched = mapped.find((f) => f.fileName.toLowerCase() === validated.fileName.toLowerCase())
+      recordAttachmentAudit({
+        tableId: FOREIGN_PROC_TABLE_ID,
+        docNo: fprNo,
+        attachmentId: matched?.id,
+        action: 'Uploaded',
+        fileName: validated.fileName,
+        description: validated.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      res.status(201).json({
+        attachments: await enrichAttachmentsWithUploaders(mapped, { tableId: FOREIGN_PROC_TABLE_ID, docNo: fprNo }),
+        attachmentHistory: listAttachmentAudit(FOREIGN_PROC_TABLE_ID, fprNo),
+      })
+    }),
+  )
+
+  router.delete(
+    '/foreign-procurement/requests/:fprNo/attachments/:attachmentId',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const fprNo = String(req.params.fprNo ?? '').trim()
+      const attachmentId = String(req.params.attachmentId ?? '').trim()
+      const rows = await fetchDocumentAttachments(fprNo, FOREIGN_PROC_TABLE_ID).catch(() => [] as ODataRecord[])
+      const existing = mapAttachments(rows).find((f) => f.id === attachmentId)
+      if (!existing) throw portalError('Attachment not found.', 404, 'ATTACHMENT_NOT_FOUND')
+      const delRes = await callSoapMethod('DeleteDocumentAttachment', { docNo: fprNo, docID: attachmentId })
+      if (!delRes.returnValue || String(delRes.returnValue).toLowerCase() === 'false') {
+        throw portalError('Business Central did not delete the attachment', 502)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      recordAttachmentAudit({
+        tableId: FOREIGN_PROC_TABLE_ID,
+        docNo: fprNo,
+        attachmentId,
+        action: 'Deleted',
+        fileName: existing.fileName,
+        description: existing.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      const after = mapAttachments(await fetchDocumentAttachments(fprNo, FOREIGN_PROC_TABLE_ID).catch(() => [] as ODataRecord[]))
+      res.json({
+        attachments: await enrichAttachmentsWithUploaders(after, { tableId: FOREIGN_PROC_TABLE_ID, docNo: fprNo }),
+        attachmentHistory: listAttachmentAudit(FOREIGN_PROC_TABLE_ID, fprNo),
+      })
+    }),
+  )
+
+  router.get(
+    '/foreign-procurement/requests/:fprNo/attachments/:attachmentId/download',
+    safe(async (req, res) => {
+      user(req)
+      const fprNo = String(req.params.fprNo ?? '').trim()
+      await sendBcDocumentAttachment(
+        res,
+        FOREIGN_PROC_TABLE_ID,
+        fprNo,
+        String(req.params.attachmentId),
+        String(req.query.fileName ?? 'attachment'),
+        String(req.query.fileType ?? ''),
+      )
+    }),
+  )
+
+  router.get(
+    '/foreign-procurement/reports',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const ws = await fetchForeignWorkspace(authUser)
+      const requests = ws.requests ?? []
+      const details = await Promise.all(
+        requests.map((r) => fetchForeignDetail(String(r.no ?? ''), authUser).catch(() => null)),
+      )
+      let totalCommittedLcy = 0
+      let totalPaidFcy = 0
+      let totalPaidLcy = 0
+      let totalFxGainLossLcy = 0
+      let totalCustomsDutyVatLcy = 0
+      let totalLandedCostLcy = 0
+      let openPosCount = 0
+      let pendingClosingCount = 0
+      const reconciliationRows: Array<Record<string, unknown>> = []
+
+      for (const d of details) {
+        if (!d) continue
+        const r = (d.request ?? {}) as Record<string, unknown>
+        const pos = Array.isArray(d.purchaseOrders) ? (d.purchaseOrders as Array<Record<string, unknown>>) : []
+        const cust = Array.isArray(d.customs) ? (d.customs as Array<Record<string, unknown>>) : []
+        const costs = Array.isArray(d.landedCosts) ? (d.landedCosts as Array<Record<string, unknown>>) : []
+        const pays = Array.isArray(d.payments) ? (d.payments as Array<Record<string, unknown>>) : []
+        const invs = Array.isArray(d.invoices) ? (d.invoices as Array<Record<string, unknown>>) : []
+
+        if (pos.length && !r.closed) openPosCount += 1
+        if (!r.closed) pendingClosingCount += 1
+        const fxComm = pos.reduce((s, x) => s + (Number(x.fxCommittedLcy ?? x.amountLcy ?? 0) || 0), 0)
+        const customsSum = cust.reduce((s, x) => s + (Number(x.totalCustomsCostLcy ?? 0) || 0), 0)
+        const landedSum = costs.reduce((s, x) => s + (Number(x.amountLcy ?? 0) || 0), 0)
+        const paidFcy = pays.reduce((s, x) => s + (Number(x.amountFcy ?? 0) || 0), 0)
+        const paidLcy = pays.reduce((s, x) => s + (Number(x.amountLcy ?? 0) || 0), 0)
+        const fxGainLoss = pays.reduce((s, x) => s + (Number(x.fxGainLossLcy ?? 0) || 0), 0)
+        totalCommittedLcy += fxComm
+        totalCustomsDutyVatLcy += customsSum
+        totalLandedCostLcy += landedSum
+        totalPaidFcy += paidFcy
+        totalPaidLcy += paidLcy
+        totalFxGainLossLcy += fxGainLoss
+
+        reconciliationRows.push({
+          fprNo: r.no,
+          description: r.description,
+          status: r.status,
+          currencyCode: r.currencyCode,
+          poAmountFcy: pos.reduce((s, x) => s + (Number(x.amountFcy ?? 0) || 0), 0),
+          threeWayMatched: invs.length > 0 && invs.every((i) => i.threeWayMatchOk === true),
+          landedCostAllocated: costs.length === 0 || costs.every((c) => c.allocated === true),
+          paidFcy,
+          fxGainLossLcy: fxGainLoss,
+          closed: Boolean(r.closed),
+        })
+      }
+
+      res.json({
+        summary: {
+          totalRequests: requests.length,
+          openPosCount,
+          pendingClosingCount,
+          totalCommittedLcy: Math.round(totalCommittedLcy * 100) / 100,
+          totalCustomsDutyVatLcy: Math.round(totalCustomsDutyVatLcy * 100) / 100,
+          totalLandedCostLcy: Math.round(totalLandedCostLcy * 100) / 100,
+          totalPaidFcy: Math.round(totalPaidFcy * 100) / 100,
+          totalPaidLcy: Math.round(totalPaidLcy * 100) / 100,
+          totalFxGainLossLcy: Math.round(totalFxGainLossLcy * 100) / 100,
+        },
+        vendors: ws.vendors ?? [],
+        alerts: ws.alerts ?? [],
+        reconciliationRows,
       })
     }),
   )
@@ -6932,7 +8523,10 @@ export function buildPortalApiRouter() {
       if (!description) {
         throw portalError('Attachment description is required', 422, 'ATTACHMENT_DESCRIPTION_REQUIRED')
       }
+      const validated = validatePortalAttachment(req.body ?? {})
       const parsed = parseRequestId(requestId)
+      let tableId = 50532
+      let docNo = parsed.no
       if (parsed.module === 'leave') {
         await uploadPortalAttachment(50532, parsed.no, req.body ?? {})
       } else {
@@ -6943,8 +8537,27 @@ export function buildPortalApiRouter() {
             501,
           )
         }
+        tableId = spec.headerTableId
+        const row = await getPortalModuleDocument(spec, authUser, no, false)
+        if (row) docNo = resolveAttachmentDocNo(spec, row, no)
         await uploadPortalModuleAttachment(spec, user(req), no, req.body ?? {})
       }
+      const updated = await requestDetailWithAttachments(requestId, authUser)
+      const actorName = await resolvePortalActorFullName(authUser)
+      const matched = updated.attachments.find(
+        (file) => file.fileName.toLowerCase() === validated.fileName.toLowerCase(),
+      )
+      recordAttachmentAudit({
+        tableId,
+        docNo,
+        attachmentId: matched?.id,
+        action: 'Uploaded',
+        fileName: validated.fileName,
+        description: validated.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
       res.status(201).json(await requestDetailWithAttachments(requestId, authUser))
     }),
   )
@@ -6987,23 +8600,96 @@ export function buildPortalApiRouter() {
     safe(async (req, res) => {
       const requestId = String(req.params.id)
       const authUser = user(req)
+      const detail = await requireUploadableRequest(requestId, authUser)
       const { module, no } = parseRequestId(requestId)
-      await requireOwnedPortalRequest(requestId, authUser)
+      const attachmentId = String(req.params.attachmentId ?? '').trim()
+      const existing = detail.attachments.find((file) => String(file.id) === attachmentId)
+      let tableId = 50532
       let docNo = no
       if (module !== 'leave') {
         const spec = findFrontendModuleSpec(module)
         if (spec) {
+          tableId = spec.headerTableId
           const row = await getPortalModuleDocument(spec, authUser, no, false)
           if (row) docNo = resolveAttachmentDocNo(spec, row, no)
         }
       }
       const result = await callSoapMethod('DeleteDocumentAttachment', {
         docNo,
-        docID: req.params.attachmentId,
+        docID: attachmentId,
       })
       if (!result.returnValue || String(result.returnValue).toLowerCase() === 'false') {
         throw portalError('Business Central did not delete the attachment', 502)
       }
+      const actorName = await resolvePortalActorFullName(authUser)
+      recordAttachmentAudit({
+        tableId,
+        docNo,
+        attachmentId,
+        action: 'Deleted',
+        fileName: existing?.fileName || `attachment-${attachmentId}`,
+        description: existing?.description || '',
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
+      res.json(await requestDetailWithAttachments(requestId, authUser))
+    }),
+  )
+
+  router.post(
+    '/requests/:id/attachments/:attachmentId/replace',
+    safe(async (req, res) => {
+      const requestId = String(req.params.id)
+      const authUser = user(req)
+      const detail = await requireUploadableRequest(requestId, authUser)
+      const { module, no } = parseRequestId(requestId)
+      const attachmentId = String(req.params.attachmentId ?? '').trim()
+      const existing = detail.attachments.find((file) => String(file.id) === attachmentId)
+      if (!existing) {
+        throw portalError('Attachment to replace was not found', 404, 'ATTACHMENT_NOT_FOUND')
+      }
+      const rawDescription = String(req.body?.description ?? '').trim() || existing.description || existing.fileName
+      const validated = validatePortalAttachment({ ...(req.body ?? {}), description: rawDescription })
+      let tableId = 50532
+      let docNo = no
+      if (module !== 'leave') {
+        const spec = findFrontendModuleSpec(module)
+        if (!spec || !moduleSpecSupportsAttachments(spec)) {
+          throw portalError('Attachments are not supported for this document type in Business Central', 501)
+        }
+        tableId = spec.headerTableId
+        const row = await getPortalModuleDocument(spec, authUser, no, false)
+        if (row) docNo = resolveAttachmentDocNo(spec, row, no)
+      }
+      const delRes = await callSoapMethod('DeleteDocumentAttachment', {
+        docNo,
+        docID: attachmentId,
+      })
+      if (!delRes.returnValue || String(delRes.returnValue).toLowerCase() === 'false') {
+        throw portalError('Business Central did not remove the previous attachment', 502)
+      }
+      await uploadPortalAttachment(tableId, docNo, {
+        ...(req.body ?? {}),
+        description: validated.description,
+      })
+      const updated = await requestDetailWithAttachments(requestId, authUser)
+      const actorName = await resolvePortalActorFullName(authUser)
+      const matched = updated.attachments.find(
+        (file) => file.fileName.toLowerCase() === validated.fileName.toLowerCase(),
+      )
+      recordAttachmentAudit({
+        tableId,
+        docNo,
+        attachmentId: matched?.id,
+        action: 'Replaced',
+        fileName: validated.fileName,
+        replacedFileName: existing.fileName,
+        description: validated.description,
+        actorEmployeeNo: authUser.employeeNo,
+        actorName,
+        actorUserId: authUser.userID,
+      })
       res.json(await requestDetailWithAttachments(requestId, authUser))
     }),
   )
@@ -7483,6 +9169,19 @@ export function buildPortalApiRouter() {
       const stockAvailability = storeRoles.manager
         ? await buildDashboardStockAvailability()
         : undefined
+      let dashboardLeaveBalance = authUser.leaveBalance
+      if (!(Number.isFinite(dashboardLeaveBalance) && dashboardLeaveBalance > 0)) {
+        try {
+          const soap = await callSoapMethod('FnGetEmployeeLeaveBalances', {
+            employeeNo: authUser.employeeNo,
+          })
+          const parsed = parseEmployeeLeaveBalancesReturn(soap.returnValue)
+          dashboardLeaveBalance =
+            parsed.employeeEarnedLeaveDays ?? parsed.annualLeaveBalance ?? dashboardLeaveBalance
+        } catch {
+          // keep session leaveBalance when SOAP is unreachable
+        }
+      }
       res.json({
         pendingApprovals: pendingApprovals + soapQueue.queueItems.length,
         approvedDocuments: decidedQueues.approved.length,
@@ -7496,7 +9195,7 @@ export function buildPortalApiRouter() {
         purchaseRequisitions: purchase.length,
         storeRequisitions: store.length,
         overtimeRequests,
-        leaveBalance: authUser.leaveBalance,
+        leaveBalance: dashboardLeaveBalance,
         openRequests,
         unresolved: openRequests,
         recentActivity,
@@ -7709,20 +9408,83 @@ export function buildPortalApiRouter() {
     }),
   )
 
-  /** BC 1.0.3.636 — Advance Settlement (Surrender): settleable advances + balance/outcome. */
+  /** BC 1.0.3.731 — Step 5: Payables creates a Normal Payment Voucher linked to an approved Advance Request. */
+  router.post(
+    '/advance-payment/:no/create-pv',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canPreparePv) {
+        throw portalError('Only Accounts Payable / Finance Officers can create a Payment Voucher from an approved Advance.', 403)
+      }
+      const advanceNo = String(req.params.no ?? '').trim().toUpperCase()
+      if (!advanceNo) throw portalError('Advance number is required.', 422)
+      try {
+        res.json(await createPvFromAdvance(advanceNo, authUser.userID))
+      } catch (error) {
+        if (soapMethodMissing(error, 'PortalAdvanceCreatePv')) {
+          throw portalError(
+            'Creating a Payment Voucher from an Advance requires Business Central 1.0.3.731 (PortalAdvanceCreatePv).',
+            501,
+            'BC_731_REQUIRED',
+          )
+        }
+        throw error
+      }
+    }),
+  )
+
+  /** BC 1.0.3.636 / 1.0.3.728 — Advance Settlement (Surrender): settleable advances + V2 workflow context. */
   router.get(
     '/advance-settlement/context',
     safe(async (req, res) => {
       const authUser = user(req)
-      // Always the signed-in employee: settleable advances are personal.
-      const employeeNo = String(authUser.employeeNo ?? '').trim()
+      let employeeNo = String(authUser.employeeNo ?? '').trim()
       const surrenderNo = String(req.query.surrenderNo ?? '').trim()
+      if (surrenderNo) {
+        const access = await paymentControlAccessFor(authUser)
+        if (!access.isFinanceReviewer && !access.canActAsExec) {
+          await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
+        } else {
+          const spec = findFrontendModuleSpec('imprestSurrender')
+          const row = spec ? await getPortalModuleDocument(spec, authUser, surrenderNo, false).catch(() => null) : null
+          const docEmp = row ? String(row.EmployeeNo || row.PFNo || '').trim() : ''
+          if (docEmp) employeeNo = docEmp
+        }
+      }
       if (!employeeNo) {
         throw portalError('Employee number is required for Advance Settlement context.', 422)
       }
-      if (surrenderNo) await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
       res.setHeader('Cache-Control', 'private, no-store')
       res.json(await getAdvanceSettlementContext(employeeNo, surrenderNo))
+    }),
+  )
+
+  /** BC 1.0.3.728 — Review Queue for OD / Logistics, Checkers, FD, and COO to inspect settlements across employees. */
+  router.get(
+    '/advance-settlement/queue',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer && !access.canActAsExec && !authUser.canApprove) {
+        throw portalError('Only authorized reviewers, OD / Logistics, Finance, or Executives can open the Settlement Review Queue.', 403)
+      }
+      const rows = (await fetchOData('QyImprestSurrenderHeader', { $top: 100 }).catch(() => [])) as ODataRecord[]
+      const items = (Array.isArray(rows) ? rows : [])
+        .map((row) => ({
+          no: String(row.No || row.SurrenderDocNo || '').trim(),
+          employeeNo: String(row.EmployeeNo || row.PFNo || '').trim(),
+          employeeName: String(row.EmployeeName || row.Payee || row.EmployeeNo || 'Employee').trim(),
+          imprestIssueDocNo: String(row.ImprestIssueDocNo || '').trim(),
+          status: String(row.Status || row.ApprovalStatus || 'Draft').trim(),
+          flowStage: String(row.FlowStage || row.ABHFlowStage || '').trim(),
+          date: String(row.Date || row.SurrenderDate || row.SystemCreatedAt || '').slice(0, 10),
+          totalAmount: Number(row.TotalAmount || row.Amount || row.ImprestAmount || 0),
+          actualSpent: Number(row.ActualSpent || row.TotalActualSpent || 0),
+        }))
+        .filter((r) => Boolean(r.no))
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({ items })
     }),
   )
 
@@ -7736,14 +9498,17 @@ export function buildPortalApiRouter() {
       const settlementOption = String(req.body?.settlementOption ?? '') === 'option2' ? 'option2' : 'option1'
       const receiptedAmount = Number(req.body?.receiptedAmount)
       const nonReceiptedAmount = settlementOption === 'option2' ? Number(req.body?.nonReceiptedAmount) : 0
-      const receiptNo = String(req.body?.receiptNo ?? '').trim()
+      const rawReceiptNo = String(req.body?.receiptNo ?? '').trim()
       if (!(Number.isFinite(receiptedAmount) && receiptedAmount > 0)) {
         throw portalError('Enter the expense amount with receipt.', 422)
       }
       if (settlementOption === 'option2' && !(Number.isFinite(nonReceiptedAmount) && nonReceiptedAmount > 0)) {
         throw portalError('Option 2: enter the expense amount without receipt, or choose Option 1.', 422)
       }
-      if (!receiptNo) throw portalError('Enter the receipt / reference number.', 422)
+      const existingReceipts = rawReceiptNo
+        ? []
+        : (await getAdvanceSettlementContext(user(req).employeeNo, surrenderNo).catch(() => null))?.receipts ?? []
+      const receiptNo = rawReceiptNo || String(existingReceipts[0]?.receiptNo ?? '').trim() || 'PER-RECEIPT'
       res.json(
         await saveAdvanceSettlementOption({ surrenderNo, settlementOption, receiptedAmount, nonReceiptedAmount, receiptNo }),
       )
@@ -7756,6 +9521,21 @@ export function buildPortalApiRouter() {
       const surrenderNo = String(req.body?.surrenderNo ?? req.body?.docNo ?? '').trim()
       if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
       await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, user(req))
+      const refundSettlementOption =
+        String(req.body?.refundSettlementOption ?? '').toLowerCase() === 'paylater' ? 'payLater' : 'payNow'
+      const pendingRepaymentAmount =
+        req.body?.pendingRepaymentAmount !== undefined ? Number(req.body.pendingRepaymentAmount) : undefined
+      if (
+        refundSettlementOption === 'payLater' &&
+        pendingRepaymentAmount !== undefined &&
+        Number.isFinite(pendingRepaymentAmount) &&
+        pendingRepaymentAmount > 5000
+      ) {
+        throw portalError(
+          `Remaining balance (ETB ${pendingRepaymentAmount.toLocaleString()}) exceeds ETB 5,000.00. Pay later is disabled — record remaining expenses or complete full repayment before submitting.`,
+          422,
+        )
+      }
       res.json(
         await saveAdvanceSettlementDetails({
           surrenderNo,
@@ -7770,10 +9550,8 @@ export function buildPortalApiRouter() {
             String(req.body?.declarationConfirmed ?? req.body?.agreed ?? '').trim().toLowerCase(),
           ),
           settlementRemarks: String(req.body?.settlementRemarks ?? req.body?.remarks ?? '').trim(),
-          refundSettlementOption:
-            String(req.body?.refundSettlementOption ?? '').toLowerCase() === 'paylater' ? 'payLater' : 'payNow',
-          pendingRepaymentAmount:
-            req.body?.pendingRepaymentAmount !== undefined ? Number(req.body.pendingRepaymentAmount) : undefined,
+          refundSettlementOption,
+          pendingRepaymentAmount,
         }),
       )
     }),
@@ -7788,14 +9566,13 @@ export function buildPortalApiRouter() {
     safe(async (req, res) => {
       const surrenderNo = String(req.body?.surrenderNo ?? req.body?.docNo ?? '').trim()
       const entryNo = Math.max(0, Math.trunc(Number(req.body?.entryNo ?? req.body?.lineNo ?? 0) || 0))
-      const expenseCategory = String(req.body?.expenseCategory ?? req.body?.category ?? '').trim()
+      const expenseCategory = String(req.body?.expenseCategory ?? req.body?.category ?? '').trim() || 'EXPENSE'
       const expenseDescription = String(
         req.body?.expenseDescription ?? req.body?.description ?? '',
       ).trim()
       const expenseAmount = Number(req.body?.expenseAmount ?? req.body?.amount ?? 0)
       const referenceNo = String(req.body?.referenceNo ?? '').trim().slice(0, 50)
       if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
-      if (!entryNo && !expenseCategory) throw portalError('Expense category is required.', 422)
       if (expenseDescription.length < 3) {
         throw portalError('Enter the expense purpose (at least 3 characters).', 422)
       }
@@ -7848,6 +9625,201 @@ export function buildPortalApiRouter() {
         throw error
       })
       res.json({ ok: true, entryNo, surrenderNo })
+    }),
+  )
+
+  /** Finance Payables Training (19-12-2025) §2a — Return settlement to originating requester with mandatory comment. */
+  router.post(
+    '/advance-settlement/return',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer) {
+        throw portalError('Only Finance / Payables or an authorized reviewer can return a settlement for correction.', 403)
+      }
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      const comment = String(req.body?.comment ?? req.body?.reason ?? '').trim()
+      if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
+      if (comment.length < 3) {
+        throw portalError('Specify the reason for returning this settlement (at least 3 characters).', 422)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      res.json(
+        await returnAdvanceSettlementForCorrection({
+          surrenderNo,
+          comment,
+          actorUserId: authUser.userID,
+          actorName,
+        }),
+      )
+    }),
+  )
+
+  /** Finance Payables Training (19-12-2025) §2b — Receipt-by-Receipt details & 3% WHT (>20k Goods / >10k Services). */
+  router.get(
+    '/advance-settlement/receipts',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const surrenderNo = String(req.query.surrenderNo ?? '').trim()
+      if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer) {
+        await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
+      }
+      const receipts = listStoredSettlementReceipts(surrenderNo)
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({
+        surrenderNo,
+        receipts,
+        whtSummary: summarizeReceiptWithholding(receipts),
+      })
+    }),
+  )
+
+  router.post(
+    '/advance-settlement/receipts',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer) {
+        await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const result = await saveAdvanceSettlementReceipt({
+        id: req.body?.id ? String(req.body.id) : undefined,
+        entryNo: req.body?.entryNo !== undefined ? Number(req.body.entryNo) : undefined,
+        surrenderNo,
+        receiptNo: String(req.body?.receiptNo ?? '').trim(),
+        receiptDate: String(req.body?.receiptDate ?? '').trim(),
+        vendorName: String(req.body?.vendorName ?? '').trim(),
+        vendorTin: String(req.body?.vendorTin ?? '').trim(),
+        receiptType: req.body?.receiptType,
+        vatPercent: req.body?.vatPercent !== undefined ? Number(req.body.vatPercent) : undefined,
+        transactionType: req.body?.transactionType,
+        description: String(req.body?.description ?? '').trim(),
+        grossAmount: Number(req.body?.grossAmount ?? 0),
+        taxRemark: req.body?.taxRemark ? String(req.body.taxRemark).trim() : undefined,
+        verifiedByFinance: access.isPayables ? Boolean(req.body?.verifiedByFinance) : false,
+        verifiedBy: access.isPayables ? actorName : undefined,
+        recordedBy: actorName,
+      })
+      res.json({ ok: true, surrenderNo, ...result })
+    }),
+  )
+
+  router.delete(
+    '/advance-settlement/receipts/:surrenderNo/:receiptId',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const surrenderNo = String(req.params.surrenderNo ?? '').trim()
+      const receiptId = String(req.params.receiptId ?? '').trim()
+      if (!surrenderNo || !receiptId) throw portalError('Settlement and receipt IDs are required.', 422)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer) {
+        await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
+      }
+      const result = await removeAdvanceSettlementReceipt(surrenderNo, receiptId)
+      res.json({ ok: true, surrenderNo, ...result })
+    }),
+  )
+
+  /** BC 1.0.3.728 — Step 1 -> 2: Initiator submits multi-receipt draft to OD / Logistics Officer. */
+  router.post(
+    '/advance-settlement/submit-to-od',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
+      await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
+      res.json(await submitSettlementToOd(surrenderNo, authUser.userID))
+    }),
+  )
+
+  /** BC 1.0.3.728 — Step 2 -> 4: OD / Logistics sends validated tax & Per Diem summary back to Initiator. */
+  router.post(
+    '/advance-settlement/od-send-summary',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer && !access.canActAsExec) {
+        throw portalError('Only OD / Logistics Officer or an authorized Finance reviewer can send the summary for confirmation.', 403)
+      }
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
+      res.json(await sendSettlementSummaryFromOd(surrenderNo, authUser.userID))
+    }),
+  )
+
+  /** BC 1.0.3.728 — Step 4 -> 5: Initiator confirms OD's summary before Ops Mgr / Div Dir / Finance Mgr / FD / COO approvals. */
+  router.post(
+    '/advance-settlement/confirm-summary',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
+      await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
+      res.json(await confirmSettlementSummaryByInitiator(surrenderNo, authUser.userID))
+    }),
+  )
+
+  /** BC 1.0.3.728 — Step 5/6/7: Checker (Ops Mgr -> Div Dir -> Finance Mgr -> FD -> COO Per Diem) approves current V2 step. */
+  router.post(
+    '/advance-settlement/approve-step',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer && !access.canActAsExec && !authUser.canApprove) {
+        throw portalError('Only an authorized approver (Ops Mgr, Division Director, Finance Mgr, FD, or COO) can approve this step.', 403)
+      }
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      if (!surrenderNo) throw portalError('Settlement document number is required.', 422)
+      res.json(await approveSettlementV2Step(surrenderNo, authUser.userID))
+    }),
+  )
+
+  /** BC 1.0.3.728 — Link multiple Advance PVs to one Settlement. */
+  router.post(
+    '/advance-settlement/link-advance',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      const advanceNo = String(req.body?.advanceNo ?? '').trim()
+      if (!surrenderNo || !advanceNo) throw portalError('Settlement number and Advance number are required.', 422)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer && !access.canActAsExec) {
+        await requireOwnedPortalRequest(`imprestSurrender-${surrenderNo}`, authUser)
+      }
+      res.json(await linkAdvanceToSettlement(surrenderNo, advanceNo))
+    }),
+  )
+
+  /** BC 1.0.3.728 — Generate Per Diem lines on a Settlement (OD / Logistics). */
+  router.post(
+    '/advance-settlement/generate-per-diem',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer && !access.canActAsExec) {
+        throw portalError('Only OD / Logistics or an authorized Finance reviewer can generate Per Diem lines.', 403)
+      }
+      const surrenderNo = String(req.body?.surrenderNo ?? '').trim()
+      const fromPlace = String(req.body?.fromPlace ?? '').trim()
+      const toPlace = String(req.body?.toPlace ?? '').trim()
+      const startDateText = String(req.body?.startDateText ?? req.body?.startDate ?? '').trim()
+      const endDateText = String(req.body?.endDateText ?? req.body?.endDate ?? '').trim()
+      const dailyRate = Number(req.body?.dailyRate ?? 3000)
+      res.json(
+        await generateSettlementPerDiem({
+          surrenderNo,
+          fromPlace,
+          toPlace,
+          startDateText,
+          endDateText,
+          dailyRate,
+        }),
+      )
     }),
   )
 
@@ -8604,6 +10576,84 @@ export function buildPortalApiRouter() {
   )
 
   router.get(
+    '/service-facility-requests',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const all = req.query.all === 'true' && Boolean(authUser.roles?.includes('hod') || authUser.roles?.includes('admin'))
+      const type = req.query.type ? String(req.query.type) : undefined
+      const rows = await listServiceFacilityRequests(authUser, { all, type })
+      res.json({ rows })
+    }),
+  )
+
+  router.get(
+    '/service-facility-requests/:id',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const doc = await getServiceFacilityRequest(String(req.params.id), authUser)
+      if (!doc) throw portalError('Service or Facility request not found', 404)
+      res.json(doc)
+    }),
+  )
+
+  router.post(
+    '/service-facility-requests',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const parsed = serviceFacilityPayloadSchema.parse(req.body)
+      const saved = await saveServiceFacilityRequest(parsed, authUser)
+      res.json(saved)
+    }),
+  )
+
+  router.post(
+    '/service-facility-requests/:id/submit',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const submitted = await submitServiceFacilityRequest(String(req.params.id), authUser)
+      res.json(submitted)
+    }),
+  )
+
+  router.post(
+    '/service-facility-requests/:id/cancel',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const cancelled = await cancelServiceFacilityRequest(String(req.params.id), authUser)
+      res.json(cancelled)
+    }),
+  )
+
+  router.delete(
+    '/service-facility-requests/:id',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const result = await deleteServiceFacilityRequest(String(req.params.id), authUser)
+      res.json(result)
+    }),
+  )
+
+  router.post(
+    '/service-facility-requests/:id/approve',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const comment = typeof req.body?.comment === 'string' ? req.body.comment : undefined
+      const approved = await approveServiceFacilityRequest(String(req.params.id), authUser, comment)
+      res.json(approved)
+    }),
+  )
+
+  router.post(
+    '/service-facility-requests/:id/reject',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const comment = typeof req.body?.comment === 'string' ? req.body.comment : undefined
+      const rejected = await rejectServiceFacilityRequest(String(req.params.id), authUser, comment)
+      res.json(rejected)
+    }),
+  )
+
+  router.get(
     '/profile/medical-balances',
     safe(async (req, res) => {
       const authUser = user(req)
@@ -9262,13 +11312,52 @@ export function buildPortalApiRouter() {
     }),
   )
 
+  function sanitizeVoucherAttachments(v: ReturnType<typeof loadPaymentVouchers>[number]) {
+    if (!v.attachments?.length) return v
+    return {
+      ...v,
+      attachments: v.attachments.map(({ contentBase64: _drop, ...meta }) => meta),
+    }
+  }
+
   // --------------------------------------------------------------------------
-  // Payment Vouchers (Ethiopian Ministry of Revenue standard, Meeting 19 Nov 2026)
+  // Payment Vouchers & COO 4-Step Control Workflow
   // --------------------------------------------------------------------------
+  router.get(
+    '/finance/payment-vouchers/access',
+    safe(async (req, res) => {
+      const access = await paymentControlAccessFor(user(req))
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json(access)
+    }),
+  )
+
+  router.get(
+    '/finance/payment-vouchers/next-ref',
+    safe(async (_req, res) => {
+      try {
+        const result = await callSoapMethod('PortalPvNextReferenceNo', {})
+        const bcRef = String(result.returnValue ?? '').trim()
+        if (bcRef) {
+          res.setHeader('Cache-Control', 'private, no-store')
+          res.json({ nextPaymentReferenceNo: bcRef, source: 'bc' })
+          return
+        }
+      } catch (error) {
+        if (!soapMethodMissing(error, 'PortalPvNextReferenceNo')) {
+          console.warn('[PV] PortalPvNextReferenceNo fallback:', error instanceof Error ? error.message : error)
+        }
+      }
+      const vouchers = await fetchPaymentVouchersWithBc()
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({ nextPaymentReferenceNo: generateNextPaymentRefNo(vouchers), source: 'portal' })
+    }),
+  )
+
   router.get(
     '/finance/payment-vouchers',
     safe(async (req, res) => {
-      const vouchers = await fetchPaymentVouchersWithBc()
+      const vouchers = (await fetchPaymentVouchersWithBc()).map(sanitizeVoucherAttachments)
       const search = String(req.query.search ?? '').trim().toLowerCase()
       const status = String(req.query.status ?? '').trim().toLowerCase()
       const filtered = vouchers.filter((v) => {
@@ -9276,6 +11365,7 @@ export function buildPortalApiRouter() {
         if (search) {
           const matched =
             v.pvNo.toLowerCase().includes(search) ||
+            (v.paymentReferenceNo || '').toLowerCase().includes(search) ||
             v.payeeName.toLowerCase().includes(search) ||
             v.chequeOrRefNo.toLowerCase().includes(search) ||
             v.description.toLowerCase().includes(search)
@@ -9295,7 +11385,7 @@ export function buildPortalApiRouter() {
       const voucher = findPaymentVoucherById(id)
       if (!voucher) throw portalError(`Payment Voucher ${id} not found`, 404)
       res.setHeader('Cache-Control', 'private, no-store')
-      res.json({ voucher })
+      res.json({ voucher: sanitizeVoucherAttachments(voucher) })
     }),
   )
 
@@ -9303,12 +11393,13 @@ export function buildPortalApiRouter() {
     '/finance/payment-vouchers',
     safe(async (req, res) => {
       const authUser = user(req)
+      const actorName = await resolvePortalActorFullName(authUser)
       const voucher = createOrUpdatePaymentVoucher(req.body, {
-        name: authUser.displayName || authUser.name || 'Finance Staff',
+        name: actorName || authUser.displayName || authUser.name || 'Finance Staff',
         title: authUser.jobTitle || 'Finance Officer',
         employeeNo: authUser.employeeNo,
       })
-      res.json({ ok: true, voucher })
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
     }),
   )
 
@@ -9316,12 +11407,350 @@ export function buildPortalApiRouter() {
     '/finance/payment-vouchers/:id/submit',
     safe(async (req, res) => {
       const authUser = user(req)
+      const actorName = await resolvePortalActorFullName(authUser)
       const id = String(req.params.id ?? '')
       const voucher = submitPaymentVoucher(id, {
-        name: authUser.displayName || authUser.name || 'Finance Staff',
+        name: actorName || authUser.displayName || authUser.name || 'Finance Staff',
         title: authUser.jobTitle || 'Finance Officer',
       })
-      res.json({ ok: true, voucher })
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Step 1: Submit payment request to COO for Initial Acknowledgment before PV preparation. */
+  router.post(
+    '/finance/payment-vouchers/:id/submit-for-coo',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const voucher = submitPaymentRequestForCooAck(id, {
+        name: actorName || authUser.displayName || authUser.name || 'Requester',
+        title: authUser.jobTitle || 'Staff',
+        comments: String(req.body?.comments ?? '').trim(),
+      })
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  async function syncPvExecSoapIfNeeded(
+    method: string,
+    pvNo: string,
+    actorUserID: string,
+    commentText: string,
+  ) {
+    const cleanNo = pvNo.trim()
+    if (!cleanNo) return
+    try {
+      await callSoapMethod(method, {
+        pvNo: cleanNo,
+        actorUserID,
+        commentText: commentText.slice(0, 250),
+      })
+    } catch (error) {
+      if (soapMethodMissing(error, method)) return
+      const localRecord = findPaymentVoucherById(cleanNo)
+      const isSeedOrLocalOnly = Boolean(localRecord) && !localRecord?.pvNo.toUpperCase().startsWith('PV-BC') && !localRecord?.sourceDocumentNo
+      const msg = error instanceof Error ? error.message : String(error)
+      if (isSeedOrLocalOnly && /not found|does not exist/i.test(msg)) return
+      throw error
+    }
+  }
+
+  /** Step 1 -> Step 2: COO provides Initial Acknowledgment and forwards request to Liya (Payables). */
+  router.post(
+    '/finance/payment-vouchers/:id/coo-acknowledge',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsCoo) {
+        throw portalError('Only the Chief Operating Officer (COO) can provide Initial COO Acknowledgment.', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = acknowledgePaymentByCoo(id, {
+        name: actorName || authUser.displayName || authUser.name || 'COO',
+        title: authUser.jobTitle || 'Chief Operating Officer',
+        comments,
+      })
+      await syncPvExecSoapIfNeeded('PortalPvCooAcknowledge', voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Step 1 (Parallel): CEO provides Initial Acknowledgment on Payment Voucher. */
+  router.post(
+    '/finance/payment-vouchers/:id/ceo-acknowledge',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsCeo) {
+        throw portalError('Only the Chief Executive Officer (CEO) can provide Initial CEO Acknowledgment.', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = acknowledgePaymentByExec(id, 'CEO', {
+        name: actorName || authUser.displayName || authUser.name || 'CEO',
+        title: authUser.jobTitle || 'Chief Executive Officer',
+        comments,
+      })
+      await syncPvExecSoapIfNeeded('PortalPvCeoAcknowledge', voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Unified Parallel Step 1: COO or CEO Initial Acknowledgment. */
+  router.post(
+    '/finance/payment-vouchers/:id/exec-acknowledge',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsExec) {
+        throw portalError('Only the COO or CEO can provide Initial Executive Acknowledgment.', 403)
+      }
+      const requestedRole = String(req.body?.role ?? '').toUpperCase()
+      const role: 'COO' | 'CEO' =
+        requestedRole === 'CEO' && access.canActAsCeo
+          ? 'CEO'
+          : requestedRole === 'COO' && access.canActAsCoo
+            ? 'COO'
+            : access.isCeo && !access.isCoo
+              ? 'CEO'
+              : 'COO'
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = acknowledgePaymentByExec(id, role, {
+        name: actorName || authUser.displayName || authUser.name || role,
+        title: authUser.jobTitle || (role === 'CEO' ? 'Chief Executive Officer' : 'Chief Operating Officer'),
+        comments,
+      })
+      const method = role === 'CEO' ? 'PortalPvCeoAcknowledge' : 'PortalPvCooAcknowledge'
+      await syncPvExecSoapIfNeeded(method, voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, role, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Step 2 -> Step 3: Liya / Payables prepares PV lines & submits to COO / CEO for Final Review & Approval. */
+  router.post(
+    '/finance/payment-vouchers/:id/prepare-pv',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canPreparePv) {
+        throw portalError('Only Finance Payables (Liya) or an authorized Finance Officer can prepare and forward the PV for Final Approval.', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const voucher = preparePvAndSubmitToCoo(
+        id,
+        {
+          name: actorName || authUser.displayName || authUser.name || 'Payables',
+          title: authUser.jobTitle || 'Finance Payables Officer',
+          comments: String(req.body?.comments ?? '').trim(),
+        },
+        req.body,
+      )
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Step 3: COO performs second review of the prepared PV and grants Final Approval. */
+  router.post(
+    '/finance/payment-vouchers/:id/coo-final-approve',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsCoo) {
+        throw portalError('Only the Chief Operating Officer (COO) can grant Final COO PV Approval.', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = finalApprovePvByCoo(id, {
+        name: actorName || authUser.displayName || authUser.name || 'COO',
+        title: authUser.jobTitle || 'Chief Operating Officer',
+        comments,
+      })
+      await syncPvExecSoapIfNeeded('PortalPvCooFinalApprove', voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Step 3 (Parallel): CEO grants Final PV Approval (requires COO or CEO initial ack). */
+  router.post(
+    '/finance/payment-vouchers/:id/ceo-final-approve',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsCeo) {
+        throw portalError('Only the Chief Executive Officer (CEO) can grant Final CEO PV Approval.', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = finalApprovePvByExec(id, 'CEO', {
+        name: actorName || authUser.displayName || authUser.name || 'CEO',
+        title: authUser.jobTitle || 'Chief Executive Officer',
+        comments,
+      })
+      await syncPvExecSoapIfNeeded('PortalPvCeoFinalApprove', voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Unified Step 3 (Parallel): COO or CEO grants Final PV Approval. */
+  router.post(
+    '/finance/payment-vouchers/:id/exec-final-approve',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsExec) {
+        throw portalError('Only the COO or CEO can grant Final Executive PV Approval.', 403)
+      }
+      const requestedRole = String(req.body?.role ?? '').toUpperCase()
+      const role: 'COO' | 'CEO' =
+        requestedRole === 'CEO' && access.canActAsCeo
+          ? 'CEO'
+          : requestedRole === 'COO' && access.canActAsCoo
+            ? 'COO'
+            : access.isCeo && !access.isCoo
+              ? 'CEO'
+              : 'COO'
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = finalApprovePvByExec(id, role, {
+        name: actorName || authUser.displayName || authUser.name || role,
+        title: authUser.jobTitle || (role === 'CEO' ? 'Chief Executive Officer' : 'Chief Operating Officer'),
+        comments,
+      })
+      const method = role === 'CEO' ? 'PortalPvCeoFinalApprove' : 'PortalPvCooFinalApprove'
+      await syncPvExecSoapIfNeeded(method, voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, role, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Step 4: COO authorizes final payment release (<= 5,000,000 ETB). */
+  router.post(
+    '/finance/payment-vouchers/:id/coo-authorize-release',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsCoo) {
+        throw portalError('Only the Chief Operating Officer (COO) can authorize COO payment release.', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const paymentMode = req.body?.paymentMode
+        ? (String(req.body.paymentMode) as 'Bank Transfer' | 'Cheque' | 'Cash')
+        : undefined
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = authorizePaymentReleaseByCoo(id, {
+        name: actorName || authUser.displayName || authUser.name || 'COO',
+        title: authUser.jobTitle || 'Chief Operating Officer',
+        paymentMode,
+        releaseReference: String(req.body?.releaseReference ?? '').trim(),
+        comments,
+      })
+      await syncPvExecSoapIfNeeded('PortalPvCooAuthorizeRelease', voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Step 4: CEO authorizes final payment release (> 5,000,000 ETB). */
+  router.post(
+    '/finance/payment-vouchers/:id/ceo-authorize-release',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsCeo) {
+        throw portalError('Only the Chief Executive Officer (CEO) can authorize CEO payment release (> ETB 5,000,000).', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const paymentMode = req.body?.paymentMode
+        ? (String(req.body.paymentMode) as 'Bank Transfer' | 'Cheque' | 'Cash')
+        : undefined
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = authorizePaymentReleaseByExec(id, 'CEO', {
+        name: actorName || authUser.displayName || authUser.name || 'CEO',
+        title: authUser.jobTitle || 'Chief Executive Officer',
+        paymentMode,
+        releaseReference: String(req.body?.releaseReference ?? '').trim(),
+        comments,
+      })
+      await syncPvExecSoapIfNeeded('PortalPvCeoAuthorizeRelease', voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Unified Step 4: routes <= 5M ETB to COO and > 5M ETB to CEO automatically (enforcing role). */
+  router.post(
+    '/finance/payment-vouchers/:id/exec-authorize-release',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsExec) {
+        throw portalError('Only the COO or CEO can authorize final payment release.', 403)
+      }
+      const id = String(req.params.id ?? '')
+      const existing = findPaymentVoucherById(id)
+      const neededRole = existing
+        ? requiredExecReleaseRole(existing.totalNet || existing.totalGross)
+        : String(req.body?.role ?? '').toUpperCase() === 'CEO'
+          ? 'CEO'
+          : 'COO'
+      if (neededRole === 'CEO' && !access.canActAsCeo) {
+        throw portalError(
+          `Payments over ETB ${EXEC_RELEASE_LIMIT_ETB.toLocaleString()} require CEO Release Authorization.`,
+          403,
+        )
+      }
+      if (neededRole === 'COO' && !access.canActAsCoo) {
+        throw portalError(
+          `Payments up to ETB ${EXEC_RELEASE_LIMIT_ETB.toLocaleString()} require COO Release Authorization.`,
+          403,
+        )
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const paymentMode = req.body?.paymentMode
+        ? (String(req.body.paymentMode) as 'Bank Transfer' | 'Cheque' | 'Cash')
+        : undefined
+      const comments = String(req.body?.comments ?? '').trim()
+      const voucher = authorizePaymentReleaseByExec(id, neededRole, {
+        name: actorName || authUser.displayName || authUser.name || neededRole,
+        title: authUser.jobTitle || (neededRole === 'CEO' ? 'Chief Executive Officer' : 'Chief Operating Officer'),
+        paymentMode,
+        releaseReference: String(req.body?.releaseReference ?? '').trim(),
+        comments,
+      })
+      const method = neededRole === 'CEO' ? 'PortalPvCeoAuthorizeRelease' : 'PortalPvCooAuthorizeRelease'
+      await syncPvExecSoapIfNeeded(method, voucher.pvNo, authUser.userID, comments)
+      res.json({ ok: true, role: neededRole, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  /** Complete disbursement after COO Payment Release Authorization. */
+  router.post(
+    '/finance/payment-vouchers/:id/mark-paid',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canPreparePv && !access.canActAsExec) {
+        throw portalError('Only Payables, COO, or CEO can complete payment disbursement.', 403)
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const id = String(req.params.id ?? '')
+      const voucher = completePaymentDisbursement(id, {
+        name: actorName || authUser.displayName || authUser.name || 'Payables',
+        title: authUser.jobTitle || 'Finance Officer',
+        releaseReference: String(req.body?.releaseReference ?? '').trim(),
+        comments: String(req.body?.comments ?? '').trim(),
+      })
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
     }),
   )
 
@@ -9329,14 +11758,15 @@ export function buildPortalApiRouter() {
     '/finance/payment-vouchers/:id/approve',
     safe(async (req, res) => {
       const authUser = user(req)
+      const actorName = await resolvePortalActorFullName(authUser)
       const id = String(req.params.id ?? '')
       const voucher = approvePaymentVoucher(id, {
-        name: authUser.displayName || authUser.name || 'Finance Approver',
+        name: actorName || authUser.displayName || authUser.name || 'Finance Approver',
         title: authUser.jobTitle || 'Finance & Administration',
         comments: req.body?.comments,
         step: req.body?.step,
       })
-      res.json({ ok: true, voucher })
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
     }),
   )
 
@@ -9344,13 +11774,59 @@ export function buildPortalApiRouter() {
     '/finance/payment-vouchers/:id/reject',
     safe(async (req, res) => {
       const authUser = user(req)
+      const actorName = await resolvePortalActorFullName(authUser)
       const id = String(req.params.id ?? '')
       const voucher = rejectPaymentVoucher(id, {
-        name: authUser.displayName || authUser.name || 'Finance Approver',
+        name: actorName || authUser.displayName || authUser.name || 'Finance Approver',
         title: authUser.jobTitle || 'Finance & Administration',
         reason: String(req.body?.reason ?? '').trim(),
       })
-      res.json({ ok: true, voucher })
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  router.post(
+    '/finance/payment-vouchers/:id/attachments',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const id = String(req.params.id ?? '')
+      const validated = validatePortalAttachment(req.body ?? {})
+      const rawBuf = Buffer.from(validated.contentBase64, 'base64')
+      const actorName = await resolvePortalActorFullName(authUser)
+      const voucher = addPaymentVoucherAttachment(id, {
+        fileName: validated.fileName,
+        fileType: String(req.body?.fileType ?? '').trim() || 'application/octet-stream',
+        size: Number(req.body?.size ?? 0) || rawBuf.byteLength,
+        description: validated.description,
+        uploadedBy: actorName || authUser.userID,
+        contentBase64: validated.contentBase64,
+      })
+      res.status(201).json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
+    }),
+  )
+
+  router.get(
+    '/finance/payment-vouchers/:id/attachments/:attachmentId/download',
+    safe(async (req, res) => {
+      const id = String(req.params.id ?? '')
+      const attachmentId = String(req.params.attachmentId ?? '')
+      const voucher = findPaymentVoucherById(id)
+      const att = voucher?.attachments?.find((a) => a.id === attachmentId)
+      if (!att || !att.contentBase64) throw portalError('Attachment not found', 404)
+      const buf = Buffer.from(att.contentBase64, 'base64')
+      res.setHeader('Content-Type', att.fileType || 'application/octet-stream')
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(att.fileName)}"`)
+      res.send(buf)
+    }),
+  )
+
+  router.delete(
+    '/finance/payment-vouchers/:id/attachments/:attachmentId',
+    safe(async (req, res) => {
+      const id = String(req.params.id ?? '')
+      const attachmentId = String(req.params.attachmentId ?? '')
+      const voucher = deletePaymentVoucherAttachment(id, attachmentId)
+      res.json({ ok: true, voucher: sanitizeVoucherAttachments(voucher) })
     }),
   )
 
@@ -9363,6 +11839,278 @@ export function buildPortalApiRouter() {
       res.json({ ok: true })
     }),
   )
+
+  // --------------------------------------------------------------------------
+  // Universal 2-Stage Parallel COO/CEO Exec Gate (Employee Advances, Salary Advances, Staff Claims)
+  // --------------------------------------------------------------------------
+
+  router.get(
+    '/finance/exec-payment-gate',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const moduleParam = String(req.query.moduleType ?? '').trim() as ExecPaymentModuleType | ''
+      const moduleFilter =
+        moduleParam === 'imprest' || moduleParam === 'salaryAdvance' || moduleParam === 'staffClaim'
+          ? moduleParam
+          : undefined
+      const items = await listExecPaymentGateItems(moduleFilter)
+      const access = await paymentControlAccessFor(authUser)
+      const visible =
+        access.isFinanceReviewer || access.canActAsExec
+          ? items
+          : items.filter((item) => item.employeeNo.toUpperCase() === String(authUser.employeeNo ?? '').trim().toUpperCase())
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({
+        items: visible,
+        execReleaseLimitEtb: EXEC_RELEASE_LIMIT_ETB,
+      })
+    }),
+  )
+
+  router.get(
+    '/finance/exec-payment-gate/:moduleType/:docNo',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const moduleType = String(req.params.moduleType ?? '') as ExecPaymentModuleType
+      const docNo = String(req.params.docNo ?? '').trim().toUpperCase()
+      if (!['imprest', 'salaryAdvance', 'staffClaim'].includes(moduleType)) {
+        throw portalError('Unsupported Exec Gate moduleType.', 400)
+      }
+      const item = await getExecPaymentGateItem(moduleType, docNo)
+      const access = await paymentControlAccessFor(authUser)
+      if (
+        item &&
+        !access.isFinanceReviewer &&
+        !access.canActAsExec &&
+        item.employeeNo.toUpperCase() !== String(authUser.employeeNo ?? '').trim().toUpperCase()
+      ) {
+        throw portalError('You do not have permission to view this payment gate item.', 403)
+      }
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({ item, execReleaseLimitEtb: EXEC_RELEASE_LIMIT_ETB })
+    }),
+  )
+
+  router.post(
+    '/finance/exec-payment-gate/acknowledge',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsExec) {
+        throw portalError('Only the COO or CEO can record Stage 1 Executive Acknowledgment.', 403)
+      }
+      const requestedRole = String(req.body?.role ?? '').toUpperCase()
+      const role: 'COO' | 'CEO' =
+        requestedRole === 'CEO' && access.canActAsCeo
+          ? 'CEO'
+          : requestedRole === 'COO' && access.canActAsCoo
+            ? 'COO'
+            : access.isCeo && !access.isCoo
+              ? 'CEO'
+              : 'COO'
+      const parsed = parseExecGateItemId(
+        String(req.body?.id ?? req.body?.docNo ?? ''),
+        req.body?.moduleType as ExecPaymentModuleType | undefined,
+      )
+      const actorName = await resolvePortalActorFullName(authUser)
+      const result = await acknowledgeExecPaymentGateItem(parsed.moduleType, parsed.docNo, {
+        role,
+        actorUserId: authUser.userID,
+        actorName: actorName || authUser.displayName || authUser.name || role,
+        comments: String(req.body?.comments ?? '').trim(),
+      })
+      res.json({ ok: true, role, ...result })
+    }),
+  )
+
+  router.post(
+    '/finance/exec-payment-gate/authorize-release',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsExec) {
+        throw portalError('Only the COO or CEO can authorize Stage 2 Payment Release.', 403)
+      }
+      const parsed = parseExecGateItemId(
+        String(req.body?.id ?? req.body?.docNo ?? ''),
+        req.body?.moduleType as ExecPaymentModuleType | undefined,
+      )
+      const existing = await getExecPaymentGateItem(parsed.moduleType, parsed.docNo)
+      const requestedRole = String(req.body?.role ?? '').toUpperCase()
+      const role: 'COO' | 'CEO' = existing
+        ? existing.requiredReleaseRole
+        : requestedRole === 'CEO'
+          ? 'CEO'
+          : access.isCeo && !access.isCoo
+            ? 'CEO'
+            : 'COO'
+      if (role === 'CEO' && !access.canActAsCeo) {
+        throw portalError(
+          `Payments over ETB ${EXEC_RELEASE_LIMIT_ETB.toLocaleString()} require CEO Release Authorization.`,
+          403,
+        )
+      }
+      if (role === 'COO' && !access.canActAsCoo) {
+        throw portalError(
+          `Payments up to ETB ${EXEC_RELEASE_LIMIT_ETB.toLocaleString()} require COO Release Authorization.`,
+          403,
+        )
+      }
+      const actorName = await resolvePortalActorFullName(authUser)
+      const result = await authorizeReleaseExecPaymentGateItem(parsed.moduleType, parsed.docNo, {
+        role,
+        actorUserId: authUser.userID,
+        actorName: actorName || authUser.displayName || authUser.name || role,
+        comments: String(req.body?.comments ?? '').trim(),
+      })
+      res.json({ ok: true, role, ...result })
+    }),
+  )
+
+  // --------------------------------------------------------------------------
+  // BC 1.0.3.735: Unified ESSP-Only Executive Inbox (CEO / COO / FAD)
+  // --------------------------------------------------------------------------
+
+  router.get(
+    '/finance/exec-inbox',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      const fallbackRole: ExecActorRole = access.isCeo
+        ? 'CEO'
+        : access.isCoo
+          ? 'COO'
+          : access.isFad
+            ? 'FAD'
+            : 'USER'
+      if (!access.isFinanceReviewer && !access.canActAsExec) {
+        res.setHeader('Cache-Control', 'private, no-store')
+        res.json(emptyExecPendingQueue(authUser.userID, fallbackRole, true))
+        return
+      }
+      const queue = await fetchExecPendingQueue(authUser.userID, fallbackRole)
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json(queue)
+    }),
+  )
+
+  router.get(
+    '/finance/exec-inbox/pv/:pvNo',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer && !access.canActAsExec) {
+        throw portalError('You do not have permission to view full Payment Voucher details.', 403)
+      }
+      const pvNo = String(req.params.pvNo ?? '').trim().toUpperCase()
+      const detail = await fetchBcPvDetail(pvNo)
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.json({ voucher: detail })
+    }),
+  )
+
+  router.get(
+    '/finance/exec-inbox/pv/:pvNo/pdf',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.isFinanceReviewer && !access.canActAsExec) {
+        throw portalError('You do not have permission to preview this Payment Voucher PDF.', 403)
+      }
+      const pvNo = String(req.params.pvNo ?? '').trim().toUpperCase()
+      const { fileName, buffer } = await generateBcPvPdf(pvNo, authUser.userID)
+      const download = String(req.query.download ?? '') === '1'
+      res.setHeader('Content-Type', 'application/pdf')
+      res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${fileName}"`)
+      res.setHeader('Cache-Control', 'private, no-store')
+      res.send(buffer)
+    }),
+  )
+
+  router.post(
+    '/finance/exec-inbox/pv/:pvNo/approve-and-release',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsExec) {
+        throw portalError('Only the COO or CEO can approve and release a Payment Voucher.', 403)
+      }
+      const pvNo = String(req.params.pvNo ?? '').trim().toUpperCase()
+      const detail = await fetchBcPvDetail(pvNo)
+      if (detail.requiredRole === 'CEO' && !access.canActAsCeo) {
+        throw portalError(
+          `Payment Voucher ${pvNo} exceeds ETB ${detail.execLimitEtb.toLocaleString()} and requires CEO approval.`,
+          403,
+        )
+      }
+      if (detail.requiredRole === 'COO' && !access.canActAsCoo) {
+        throw portalError(
+          `Payment Voucher ${pvNo} is within ETB ${detail.execLimitEtb.toLocaleString()} and requires COO approval.`,
+          403,
+        )
+      }
+      const commentText = String(req.body?.commentText ?? req.body?.comments ?? '').trim()
+      const result = await approveAndReleaseBcPv(pvNo, authUser.userID, commentText)
+      res.json({ ...result, requiredRole: detail.requiredRole })
+    }),
+  )
+
+  router.post(
+    '/finance/exec-inbox/pv/:pvNo/return',
+    safe(async (req, res) => {
+      const authUser = user(req)
+      const access = await paymentControlAccessFor(authUser)
+      if (!access.canActAsExec) {
+        throw portalError('Only the COO or CEO can return a Payment Voucher to Payables.', 403)
+      }
+      const pvNo = String(req.params.pvNo ?? '').trim().toUpperCase()
+      const commentText = String(req.body?.commentText ?? req.body?.comments ?? '').trim()
+      if (!commentText) {
+        throw portalError(`Enter a reason before returning Payment Voucher ${pvNo} to Payables.`, 422)
+      }
+      const detail = await fetchBcPvDetail(pvNo)
+      if (detail.requiredRole === 'CEO' && !access.canActAsCeo) {
+        throw portalError(
+          `Payment Voucher ${pvNo} exceeds ETB ${detail.execLimitEtb.toLocaleString()} and requires CEO action.`,
+          403,
+        )
+      }
+      if (detail.requiredRole === 'COO' && !access.canActAsCoo) {
+        throw portalError(
+          `Payment Voucher ${pvNo} is within ETB ${detail.execLimitEtb.toLocaleString()} and requires COO action.`,
+          403,
+        )
+      }
+      const result = await returnBcPvToPayables(pvNo, authUser.userID, commentText)
+      res.json({ ...result, requiredRole: detail.requiredRole })
+    }),
+  )
+
+  for (const [slug, action] of [
+    ['acknowledge', 'acknowledge'],
+    ['authorize-release', 'authorizeRelease'],
+    ['approve-and-release', 'approveAndRelease'],
+  ] as const) {
+    router.post(
+      `/finance/exec-inbox/payroll/${slug}`,
+      safe(async (req, res) => {
+        const authUser = user(req)
+        const access = await paymentControlAccessFor(authUser)
+        if (!access.canActAsExec) {
+          throw portalError('Only the COO or CEO can approve Payroll Sent to Finance.', 403)
+        }
+        const key = {
+          payrollKind: String(req.body?.payrollKind ?? '').trim(),
+          periodCode: String(req.body?.periodCode ?? '').trim(),
+          projectNo: String(req.body?.projectNo ?? '').trim(),
+          region: String(req.body?.region ?? '').trim(),
+        }
+        const commentText = String(req.body?.commentText ?? req.body?.comments ?? '').trim()
+        const result = await payrollExecAction(action, key, authUser.userID, commentText)
+        res.json(result)
+      }),
+    )
+  }
 
   return router
 }

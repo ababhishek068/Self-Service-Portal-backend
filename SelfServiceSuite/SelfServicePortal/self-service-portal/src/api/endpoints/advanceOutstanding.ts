@@ -14,7 +14,7 @@ export type OutstandingAdvance = {
   status: string
   /**
    * pendingApproval, awaitingPayment, confirmReceipt (paid, receipt not confirmed), paymentNotRecorded (received,
-   * Finance's payment not in BC yet), readyToSettle, settlementDraft, settlementSubmitted.
+   * Finance's payment not in BC yet), readyToSettle, settlementDraft, settlementSubmitted, financeReview.
    */
   stage: string
   settlementNo: string
@@ -91,6 +91,8 @@ export function outstandingStageLabel(row: OutstandingAdvance) {
       return row.settlementNo ? `Settlement ${row.settlementNo} saved, not submitted` : 'Settlement saved, not submitted'
     case 'settlementSubmitted':
       return row.settlementNo ? `Settlement ${row.settlementNo} with Finance` : 'Settlement with Finance'
+    case 'financeReview':
+      return 'Settlement with Finance'
     default:
       return row.status || 'Not settled'
   }
@@ -98,7 +100,10 @@ export function outstandingStageLabel(row: OutstandingAdvance) {
 
 /** Where the employee acts on it: the open settlement, else the advance. */
 export function outstandingHref(row: OutstandingAdvance) {
-  if (row.settlementNo && (row.stage === 'settlementDraft' || row.stage === 'settlementSubmitted')) {
+  if (
+    row.settlementNo &&
+    (row.stage === 'settlementDraft' || row.stage === 'settlementSubmitted' || row.stage === 'financeReview')
+  ) {
     return `/finance/advance-settlement?open=${encodeURIComponent(`imprestSurrender-${row.settlementNo}`)}`
   }
   return `/finance/advance-request?open=${encodeURIComponent(`imprest-${row.advanceNo}`)}`
@@ -111,5 +116,7 @@ export function settleByText(row: OutstandingAdvance) {
     const late = row.daysOverdue > 0 ? `Overdue ${row.daysOverdue} day${row.daysOverdue === 1 ? '' : 's'}` : 'Overdue'
     return `${late} · due ${formatDate(row.settlementDueDate)}`
   }
-  return row.stage === 'pendingApproval' || row.stage === 'settlementSubmitted' ? '' : `Settle by ${formatDate(row.settlementDueDate)}`
+  return row.stage === 'pendingApproval' || row.stage === 'settlementSubmitted' || row.stage === 'financeReview'
+    ? ''
+    : `Settle by ${formatDate(row.settlementDueDate)}`
 }

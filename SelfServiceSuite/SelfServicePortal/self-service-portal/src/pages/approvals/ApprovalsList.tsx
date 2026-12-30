@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom'
 import { ArrowUpRight, CalendarClock, Eye, FileCheck2, Search, UserRound } from 'lucide-react'
 import { PageWrapper } from '@/components/layout/PageWrapper'
 import { LocalPurchaseWaiting } from '@/components/facility/LocalPurchaseWaiting'
+import { ExecPaymentWaiting } from '@/components/finance/ExecPaymentWaiting'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { DataTable, type DataTableColumn } from '@/components/shared/DataTable'
@@ -31,6 +32,8 @@ export function ApprovalsList({ type, title, emptyTitle }: ApprovalsListProps) {
     { value: 'leave', label: 'Leave' },
     { value: 'imprest', label: 'Advance Request' },
     { value: 'imprestSurrender', label: 'Advance Settlement' },
+    { value: 'salaryAdvance', label: 'Salary Advance' },
+    { value: 'staffClaim', label: 'Staff Claim' },
     { value: 'purchaseRequisition', label: 'Purchase' },
     { value: 'storeRequisition', label: 'Store' },
     { value: 'pettyCashReplenishment', label: 'PV' },
@@ -94,6 +97,7 @@ export function ApprovalsList({ type, title, emptyTitle }: ApprovalsListProps) {
   return (
     <PageWrapper title={title}>
       {type === 'pending' ? <LocalPurchaseWaiting /> : null}
+      {type === 'pending' ? <ExecPaymentWaiting /> : null}
       {type === 'pending' && !approvals.isLoading ? (
         <div className="mb-5 overflow-hidden rounded-2xl border border-blue-100 bg-white/90 shadow-[0_20px_60px_-35px_rgba(0,58,112,0.5)] backdrop-blur">
           <div className="grid gap-4 portal-hero-band p-5 text-white md:grid-cols-[1fr_auto] md:items-center">

@@ -55,7 +55,12 @@ export function receiptConfirmed(request: AdvanceDocument) {
   return false
 }
 
+export function underSettlementReview(request: AdvanceDocument) {
+  return payloadFlag(request, ['SettlementUnderReview', 'Settlement_Under_Review'])
+}
+
 export function fullySettled(request: AdvanceDocument) {
+  if (underSettlementReview(request)) return false
   return /^full/i.test(String(request.payload?.SurrenderStatus ?? request.payload?.Surrender_Status ?? '').trim())
 }
 

@@ -44,7 +44,9 @@ export function LprLinesSubform({ request }: { request: PortalRequest }) {
   // While the LPR is approved, its lines carry the request only; the Procurement Officer fills the
   // item, category, VAT, prices and supplier after approval (BC lineDetailsVisible).
   const detailsVisible = text(stateQuery.data?.chain.lpr?.lineDetailsVisible).toLowerCase() !== 'false'
-  const columns = detailsVisible ? PURCHASE_LINE_COLUMNS : PURCHASE_LINE_COLUMNS.filter((column) => !column.detail)
+  const hidePricing = stateQuery.data?.hidePricing === true
+  const columns = (detailsVisible ? PURCHASE_LINE_COLUMNS : PURCHASE_LINE_COLUMNS.filter((column) => !column.detail))
+    .filter((column) => !hidePricing || column.key !== 'directUnitCost')
 
   const run = async (actionCode: string, payload: Record<string, unknown>, success: string) => {
     try {
@@ -62,7 +64,7 @@ export function LprLinesSubform({ request }: { request: PortalRequest }) {
       title="Purchase Requisition Subform"
       lines={lines}
       columns={columns}
-      showTotal={detailsVisible}
+      showTotal={detailsVisible && !hidePricing}
       docNo={lprNo}
       editable={editable}
       busy={mutation.isPending}

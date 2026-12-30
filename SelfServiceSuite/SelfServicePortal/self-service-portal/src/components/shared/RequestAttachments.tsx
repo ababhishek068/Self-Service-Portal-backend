@@ -9,10 +9,11 @@ import {
   deleteRequestAttachment,
   downloadRequestAttachment,
   fetchRequestAttachmentBlob,
+  replaceRequestAttachment,
   uploadRequestAttachment,
 } from '@/api/endpoints/requestEndpoint'
 import { fetchLeaveRequestDetail, uploadLeaveDocumentAttachment } from '@/api/endpoints/leave'
-import type { Attachment, PortalRequest } from '@/types/erp.types'
+import type { Attachment, AttachmentAuditEntry, PortalRequest } from '@/types/erp.types'
 import { cn } from '@/lib/utils'
 import { AttachmentPanel } from './AttachmentPanel'
 import { attachmentVisual, formatFileSize } from './attachmentUi'
@@ -24,8 +25,10 @@ const ALLOWED = new Set(['pdf', 'doc', 'docx', 'jpg', 'png'])
 interface RequestAttachmentsProps {
   requestId: string
   attachments: Attachment[]
+  attachmentHistory?: AttachmentAuditEntry[]
   canUpload: boolean
   canDelete: boolean
+  canReplace?: boolean
   onUpdated: (request: PortalRequest) => void
   /** When set, user picks a template category before uploading. */
   categoryOptions?: Array<{ label: string; value: string }>
@@ -64,8 +67,10 @@ function validateFile(file: File): string | null {
 export function RequestAttachments({
   requestId,
   attachments,
+  attachmentHistory = [],
   canUpload,
   canDelete,
+  canReplace,
   onUpdated,
   categoryOptions,
   categoryHint,
@@ -74,6 +79,8 @@ export function RequestAttachments({
   const toast = useToast()
   const confirm = useConfirm()
   const fileRef = useRef<HTMLInputElement>(null)
+  const replaceFileRef = useRef<HTMLInputElement>(null)
+  const [replaceTarget, setReplaceTarget] = useState<Attachment | null>(null)
   const [category, setCategory] = useState(categoryOptions?.[0]?.value ?? '')
   const [description, setDescription] = useState('')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
@@ -198,6 +205,43 @@ export function RequestAttachments({
       toast.success('Deleted successfully')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed', 'Delete failed')
+    } finally {
+      setActiveId(null)
+    }
+  }
+
+  const startReplace = (attachment: Attachment) => {
+    setReplaceTarget(attachment)
+    replaceFileRef.current?.click()
+  }
+
+  const handleReplaceFile = async (file: File | null) => {
+    const target = replaceTarget
+    setReplaceTarget(null)
+    if (!target || !file) return
+    const error = validateFile(file)
+    if (error) {
+      toast.error(error, 'Invalid file')
+      return
+    }
+    const yes = await confirm({
+      title: 'Replace attachment',
+      message: `Replace "${target.fileName}" with "${file.name}"? This action will be recorded in the audit log.`,
+      confirmLabel: 'Replace',
+    })
+    if (!yes) return
+    setActiveId(target.id)
+    try {
+      const contentBase64 = await readFileBase64(file)
+      const updated = await replaceRequestAttachment(requestId, target.id, {
+        fileName: file.name,
+        contentBase64,
+        description: target.description || file.name.replace(/\.[^.]+$/, ''),
+      })
+      onUpdated(updated)
+      toast.success(`Replaced "${target.fileName}" with "${file.name}"`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Replace failed', 'Replace failed')
     } finally {
       setActiveId(null)
     }
@@ -358,6 +402,17 @@ export function RequestAttachments({
 
   return (
     <>
+      <input
+        ref={replaceFileRef}
+        type="file"
+        className="sr-only"
+        accept=".pdf,.doc,.docx,.jpg,.png"
+        onChange={(event) => {
+          const picked = event.target.files?.[0] ?? null
+          event.target.value = ''
+          void handleReplaceFile(picked)
+        }}
+      />
       {viewer.viewed ? (
         <AttachmentViewer
           fileName={viewer.viewed.attachment.fileName}
@@ -372,12 +427,15 @@ export function RequestAttachments({
       <AttachmentPanel
         title={title}
         attachments={attachments}
+        attachmentHistory={attachmentHistory}
         uploading={pendingUpload}
         isUploading={uploading}
         canDelete={canDelete}
+        canReplace={canReplace ?? (canUpload && canDelete)}
         activeId={activeId}
         onDownload={(attachment) => void handleDownload(attachment)}
         onView={(attachment) => void viewer.view(attachment)}
+        onReplace={(attachment) => startReplace(attachment)}
         onDelete={(attachment) => void handleDelete(attachment)}
         uploadSlot={uploadSlot}
         emptyText="No attachments yet"

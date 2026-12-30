@@ -1,4 +1,4 @@
-import { CheckCircle2, Download, Eye, File, FileImage, FileText, Loader2, Trash2, X } from 'lucide-react'
+import { CheckCircle2, Download, Eye, File, FileImage, FileText, Loader2, RefreshCw, Trash2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
@@ -35,8 +35,10 @@ export function AttachmentFileCard({
   progress,
   active,
   canDelete,
+  canReplace,
   onView,
   onDownload,
+  onReplace,
   onDelete,
   onRemove,
 }: {
@@ -47,8 +49,10 @@ export function AttachmentFileCard({
   progress?: number
   active?: boolean
   canDelete?: boolean
+  canReplace?: boolean
   onView?: () => void
   onDownload?: () => void
+  onReplace?: () => void
   onDelete?: () => void
   onRemove?: () => void
 }) {
@@ -131,6 +135,20 @@ export function AttachmentFileCard({
                 <Download className="h-4 w-4" />
               </Button>
             ) : null}
+            {canReplace && onReplace ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                className="h-8 w-8 text-teal-700 hover:bg-teal-50 hover:text-teal-800"
+                disabled={active}
+                onClick={onReplace}
+                aria-label="Replace attachment"
+                title="Replace file"
+              >
+                <RefreshCw className="h-4 w-4" />
+              </Button>
+            ) : null}
             {canDelete && onDelete ? (
               <Button
                 type="button"
@@ -140,6 +158,7 @@ export function AttachmentFileCard({
                 disabled={active}
                 onClick={onDelete}
                 aria-label="Delete attachment"
+                title="Delete file"
               >
                 <Trash2 className="h-4 w-4" />
               </Button>

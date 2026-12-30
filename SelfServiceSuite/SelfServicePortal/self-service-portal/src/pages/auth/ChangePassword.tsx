@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { changePasswordRequest } from '@/api/endpoints/auth'
 import { PasswordPolicyChecklist } from '@/components/auth/PasswordPolicyChecklist'
 import { PageWrapper } from '@/components/layout/PageWrapper'
@@ -6,9 +7,13 @@ import { PortalFormCard } from '@/components/shared/PortalFormCard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { useAuth } from '@/hooks/useAuth'
 import { passwordPolicyError } from '@/utils/passwordPolicy'
 
 export function ChangePassword() {
+  const navigate = useNavigate()
+  const { employee, clearMustChangePassword } = useAuth()
+  const forcedChange = Boolean(employee?.mustChangePassword)
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -33,11 +38,15 @@ export function ChangePassword() {
 
     setSubmitting(true)
     try {
-      await changePasswordRequest(current, next)
+      const updated = await changePasswordRequest(current, next)
+      clearMustChangePassword(updated)
       setSuccess('Your password has been updated.')
       setCurrent('')
       setNext('')
       setConfirm('')
+      if (forcedChange) {
+        navigate('/', { replace: true })
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Could not update password.')
     } finally {
@@ -49,6 +58,11 @@ export function ChangePassword() {
     <PageWrapper title="Change Password" showPageHeading={false}>
       <PortalFormCard title="Change Password">
         <form className="space-y-4" onSubmit={handleSubmit}>
+          {forcedChange ? (
+            <div className="rounded border-l-4 border-amber-500 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              You signed in with an initial password (<span className="font-mono font-semibold">Password@123</span>). Please set your personal password before continuing.
+            </div>
+          ) : null}
           {error ? (
             <div className="rounded border-l-4 border-red-500 bg-red-50 px-3 py-2 text-sm text-red-700">
               {error}

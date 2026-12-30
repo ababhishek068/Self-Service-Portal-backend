@@ -7,6 +7,7 @@ export const REQUEST_PAGES: Partial<Record<string, string>> = {
   staffClaim: '/finance/staff-claim',
   pettyCash: '/finance/petty-cash',
   purchaseRequisition: '/facility/local-purchase-request',
+  foreignPurchase: '/facility/foreign-purchase-request',
   storeRequisition: '/facility/store-requisition',
   leave: '/hr/leave-request',
   leaveApplication: '/hr/leave-request',

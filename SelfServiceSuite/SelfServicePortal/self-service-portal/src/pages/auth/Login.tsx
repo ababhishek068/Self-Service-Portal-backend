@@ -1,5 +1,18 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Building2, Cloud, Download, Eye, EyeOff, Loader2, TrendingUp, Users } from 'lucide-react'
+import {
+  Building2,
+  CalendarCheck2,
+  CheckCircle2,
+  Cloud,
+  Download,
+  Eye,
+  EyeOff,
+  Loader2,
+  PackageCheck,
+  ShieldCheck,
+  Users,
+  Wallet,
+} from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
@@ -18,39 +31,27 @@ const modeIcons: Record<SignInMode, LucideIcon> = {
   bc365: Cloud,
 }
 
-/** Decorative sample metrics for the brand panel (not live data). */
-const sampleKpis = [
-  { label: 'Pending', value: '12', hint: 'Approvals' },
-  { label: 'Open', value: '28', hint: 'Requests' },
-  { label: 'Avg.', value: '1.4d', hint: 'Turnaround' },
-] as const
-
-const sampleBars = [
-  { label: 'Mon', value: 42 },
-  { label: 'Tue', value: 58 },
-  { label: 'Wed', value: 36 },
-  { label: 'Thu', value: 74 },
-  { label: 'Fri', value: 51 },
-  { label: 'Sat', value: 22 },
-  { label: 'Sun', value: 18 },
-] as const
-
-const sampleMix = [
-  { label: 'Leave', value: 38, color: '#5ee7ef' },
-  { label: 'Claims', value: 27, color: '#d2d741' },
-  { label: 'Store', value: 21, color: '#8fb4ff' },
-  { label: 'Finance', value: 14, color: '#ffb86b' },
-] as const
-
-const linePoints = [
-  [8, 78],
-  [52, 62],
-  [96, 70],
-  [140, 40],
-  [184, 48],
-  [228, 24],
-  [272, 32],
-  [312, 16],
+const portalCapabilities = [
+  {
+    icon: CalendarCheck2,
+    title: 'HR & Leave Services',
+    description: 'Leave requests, live balances, payslips, and attendance.',
+  },
+  {
+    icon: Wallet,
+    title: 'Finance & Claims',
+    description: 'Advance requests, settlements, petty cash, and claims.',
+  },
+  {
+    icon: PackageCheck,
+    title: 'Procurement & Fleet',
+    description: 'Store requisitions, local purchases, and travel requests.',
+  },
+  {
+    icon: CheckCircle2,
+    title: 'Approvals & Tracking',
+    description: 'Real-time Business Central workflow approvals and status.',
+  },
 ] as const
 
 function signInButtonLabel(mode: SignInMode) {
@@ -65,93 +66,32 @@ function modeTitle(mode: SignInMode) {
   return 'Application User'
 }
 
-function BrandDataSample() {
-  const line = linePoints.map(([x, y]) => `${x},${y}`).join(' ')
-  const area = `M ${linePoints.map(([x, y]) => `${x},${y}`).join(' L ')} L 312,110 L 8,110 Z`
-  const maxBar = Math.max(...sampleBars.map((bar) => bar.value))
-
+function PortalCapabilitiesPanel() {
   return (
-    <div className="portal-auth-data-panel">
+    <div className="portal-auth-data-panel w-full">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-white/55">Sample analytics</p>
-          <p className="mt-1 text-sm font-semibold text-white">ESSP activity at a glance</p>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-white/60">
+            Enterprise Self-Service
+          </p>
+          <p className="mt-0.5 text-sm font-semibold text-white">Dynamics 365 Business Central</p>
         </div>
-        <span className="inline-flex items-center gap-1 rounded-full bg-[#d2d741]/15 px-2.5 py-1 text-[11px] font-semibold text-[#eef3b0] ring-1 ring-inset ring-[#d2d741]/30">
-          <TrendingUp className="h-3 w-3" />
-          Demo
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-[#3fc9d0]/15 px-2.5 py-1 text-[11px] font-semibold text-[#b8f7fa] ring-1 ring-inset ring-[#3fc9d0]/30">
+          <ShieldCheck className="h-3.5 w-3.5" />
+          Integrated
         </span>
       </div>
 
-      <div className="mt-4 grid grid-cols-3 gap-2">
-        {sampleKpis.map((kpi) => (
-          <div key={kpi.label} className="portal-hero-stat px-2.5 py-2.5">
-            <p className="text-[10px] font-medium uppercase tracking-wide text-white/55">{kpi.label}</p>
-            <p className="mt-1 text-xl font-bold tabular-nums tracking-tight text-white">{kpi.value}</p>
-            <p className="mt-0.5 text-[10px] text-white/60">{kpi.hint}</p>
-          </div>
-        ))}
-      </div>
-
-      <div className="portal-auth-chart mt-4">
-        <div className="mb-2 flex items-end justify-between gap-2">
-          <p className="text-xs font-semibold text-white">Weekly requests</p>
-          <p className="text-[10px] text-white/50">Trend · 7 days</p>
-        </div>
-        <svg viewBox="0 0 320 110" className="h-[7.25rem] w-full" role="img" aria-label="Sample weekly requests chart">
-          <defs>
-            <linearGradient id="loginChartFill" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#5ee7ef" stopOpacity="0.5" />
-              <stop offset="100%" stopColor="#5ee7ef" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-          {[28, 55, 82].map((y) => (
-            <line key={y} x1="0" x2="320" y1={y} y2={y} stroke="rgba(255,255,255,0.1)" strokeWidth="1" />
-          ))}
-          <path d={area} fill="url(#loginChartFill)" />
-          <polyline
-            fill="none"
-            stroke="#9df2fc"
-            strokeWidth="2.75"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            points={line}
-          />
-          {linePoints.map(([x, y], index) => (
-            <circle
-              key={`${x}-${y}`}
-              cx={x}
-              cy={y}
-              r={index === linePoints.length - 1 ? 4 : 2.4}
-              fill={index === linePoints.length - 1 ? '#d2d741' : '#fff'}
-            />
-          ))}
-        </svg>
-      </div>
-
-      <div className="mt-4 grid grid-cols-7 items-end gap-1.5">
-        {sampleBars.map((bar) => (
-          <div key={bar.label} className="flex flex-col items-center gap-1.5">
-            <div className="flex h-16 w-full items-end rounded-md bg-white/5 px-0.5 pb-0.5">
-              <div
-                className="w-full rounded-sm bg-gradient-to-t from-[#3fc9d0] to-[#9df2fc]"
-                style={{ height: `${Math.max(12, (bar.value / maxBar) * 100)}%` }}
-              />
+      <div className="mt-3.5 grid gap-2">
+        {portalCapabilities.map(({ icon: Icon, title, description }) => (
+          <div key={title} className="portal-auth-info-row !py-2.5 !px-3">
+            <span className="portal-auth-info-icon !h-8 !w-8">
+              <Icon className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-white">{title}</p>
+              <p className="mt-0.5 text-[11px] leading-snug text-white/65">{description}</p>
             </div>
-            <span className="text-[10px] font-medium text-white/55">{bar.label}</span>
-          </div>
-        ))}
-      </div>
-
-      <div className="mt-4 space-y-2 border-t border-white/10 pt-3">
-        <p className="text-xs font-semibold text-white/85">Module mix</p>
-        {sampleMix.map((row) => (
-          <div key={row.label} className="grid grid-cols-[3.75rem_1fr_2.25rem] items-center gap-2">
-            <span className="text-[11px] text-white/65">{row.label}</span>
-            <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
-              <div className="h-full rounded-full" style={{ width: `${row.value}%`, background: row.color }} />
-            </div>
-            <span className="text-right text-[11px] tabular-nums text-white/75">{row.value}%</span>
           </div>
         ))}
       </div>
@@ -247,10 +187,10 @@ export function Login() {
           </div>
 
           <div
-            className="portal-auth-rise relative z-10 mt-5 min-h-0 flex-1 overflow-y-auto pr-1"
+            className="portal-auth-rise relative z-10 mt-5 flex min-h-0 flex-1 items-center overflow-hidden"
             style={{ animationDelay: '80ms' }}
           >
-            <BrandDataSample />
+            <PortalCapabilitiesPanel />
           </div>
 
           <div className="portal-auth-rise relative z-10 mt-5 shrink-0 space-y-3" style={{ animationDelay: '130ms' }}>

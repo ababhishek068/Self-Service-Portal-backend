@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { format, parseISO } from 'date-fns'
 import { AlertTriangle, Check, CornerUpLeft, RefreshCw, X } from 'lucide-react'
 import { ApprovalTimeline } from '@/components/shared/ApprovalTimeline'
 import { HistorySection } from '@/components/shared/HistorySection'
@@ -136,22 +137,88 @@ function firstPayloadText(payload: Record<string, unknown>, keys: string[]) {
   return ''
 }
 
+function formatFlexibleDateLabel(isoOrText: string): string {
+  const trimmed = isoOrText.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = parseISO(trimmed)
+    return Number.isNaN(parsed.getTime()) ? trimmed : format(parsed, 'd MMM yyyy')
+  } catch {
+    return trimmed
+  }
+}
+
+function formatFlexiblePeriodLabel(period: string): string {
+  const normalized = period.trim().toUpperCase()
+  if (normalized === 'FULL' || normalized === 'FULL DAY') return 'Full Day'
+  if (normalized === 'AM' || normalized === 'MORNING') return 'Morning'
+  if (normalized === 'PM' || normalized === 'AFTERNOON') return 'Afternoon'
+  return period.trim()
+}
+
+function parseFlexibleScheduleDisplay(
+  applicationReason: string,
+  payload: Record<string, unknown>,
+): { items: string[]; note: string } | null {
+  const rawReason = String(payload.fullReason || payload.reason || applicationReason || '').trim()
+  const flexMatch = rawReason.match(/^\[?Flexible Schedule:\s*([^\]]+?)\](?:\s*[—-]\s*(.*))?$/is)
+    ?? rawReason.match(/^Flexible Schedule:\s*(.+?)(?:\s*[—-]\s*(.*))?$/is)
+  const note = flexMatch
+    ? String(flexMatch[2] ?? '').trim()
+    : rawReason.replace(/^\[?Flexible Schedule:\s*[^\]]+\]?(?:\s*[—-]\s*)?/is, '').trim()
+
+  const structured = payload.flexibleSchedule
+  if (Array.isArray(structured) && structured.length > 0) {
+    const items = (structured as Array<{ date?: unknown; period?: unknown }>)
+      .filter((day) => {
+        const p = String(day.period ?? '').trim().toUpperCase()
+        return Boolean(day.date) && p !== 'DUTY' && p !== 'WORK'
+      })
+      .map((day) => {
+        const dateLabel = formatFlexibleDateLabel(String(day.date ?? ''))
+        const periodLabel = formatFlexiblePeriodLabel(String(day.period ?? ''))
+        return periodLabel ? `${dateLabel} – ${periodLabel}` : dateLabel
+      })
+      .filter(Boolean)
+    if (items.length > 0) return { items, note }
+  }
+
+  if (flexMatch && flexMatch[1]) {
+    const items = flexMatch[1]
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const entryMatch = part.match(/^(.+?)\s*\(([^)]+)\)\s*$/)
+        if (entryMatch) {
+          return `${entryMatch[1].trim()} – ${formatFlexiblePeriodLabel(entryMatch[2])}`
+        }
+        return part
+      })
+    if (items.length > 0) return { items, note }
+  }
+
+  return null
+}
+
 function approvalHeaderFacts(
   requestType: string | undefined,
   payload: Record<string, unknown>,
 ): Array<{ label: string; value: string }> {
   if (requestType === 'leave') {
     const facts: Array<{ label: string; value: string }> = []
-    const push = (label: string, keys: string[]) => {
+    const push = (label: string, keys: string[], transform?: (v: string) => string) => {
       const value = firstPayloadText(payload, keys)
-      if (value) facts.push({ label, value })
+      if (value) facts.push({ label, value: transform ? transform(value) : value })
     }
     push('Leave type', ['LeaveType', 'Leave_Type'])
     push('Start date', ['StartDate', 'Start_Date'])
     push('End date', ['EndDate', 'End_Date'])
     push('Return date', ['ReturnDate', 'Return_Date'])
     push('Reliever', ['RelieverName', 'Reliever_Name', 'Reliever'])
-    push('Application reason', ['reason', 'Reasonforleave', 'Reason_for_leave'])
+    push('Application reason', ['fullReason', 'reason', 'Reasonforleave', 'Reason_for_leave'], (v) =>
+      v.replace(/^\[Flexible Schedule:\s*([^\]]+)\]/i, 'Flexible Schedule: $1'),
+    )
     push('Current leave balance', ['CurrentLeaveBalance', 'Current_Leave_Balance'])
     push('Earned leave days', ['EarnedLeaveDays', 'Earned_Leave_Days'])
     return facts
@@ -447,6 +514,7 @@ export function ApprovalDetail() {
   const metric = request ? approvalMetric(request.requestType, request.amount, payload, lines) : null
   const profileChanges = Array.isArray(payload.profileChanges) ? (payload.profileChanges as ProfileChangeRow[]) : []
   const headerFacts = request ? approvalHeaderFacts(request.requestType, payload) : []
+  const flexibleScheduleDisplay = request ? parseFlexibleScheduleDisplay(applicationReason, payload) : null
 
   useEffect(() => {
     // The requester's application reason is source-document context, not an
@@ -574,10 +642,29 @@ export function ApprovalDetail() {
                 </div>
               ) : null}
 
-              {applicationReason ? (
+              {applicationReason || flexibleScheduleDisplay ? (
                 <div className="rounded-lg border border-[var(--portal-navy)]/15 bg-[var(--portal-navy)]/[0.035] p-4">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--portal-navy-dark)]">Application reason</p>
-                  <p className="mt-1 whitespace-pre-wrap text-sm text-slate-900">{applicationReason}</p>
+                  {flexibleScheduleDisplay ? (
+                    <div className="mt-1.5 space-y-1.5 text-sm text-slate-900">
+                      <p className="font-medium text-slate-800">Flexible Schedule:</p>
+                      <ul className="space-y-1 pl-2">
+                        {flexibleScheduleDisplay.items.map((item, idx) => (
+                          <li
+                            key={idx}
+                            className="relative pl-4 text-slate-800 before:absolute before:left-0 before:top-[0.55rem] before:h-1.5 before:w-1.5 before:rounded-full before:bg-[var(--portal-navy)]"
+                          >
+                            {item}
+                          </li>
+                        ))}
+                      </ul>
+                      {flexibleScheduleDisplay.note ? (
+                        <p className="pt-1 whitespace-pre-wrap text-slate-700">{flexibleScheduleDisplay.note}</p>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <p className="mt-1 whitespace-pre-wrap text-sm text-slate-900">{applicationReason}</p>
+                  )}
                 </div>
               ) : null}
 
@@ -678,6 +765,7 @@ export function ApprovalDetail() {
               <RequestAttachments
                 requestId={request.id}
                 attachments={request.attachments}
+                attachmentHistory={request.attachmentHistory}
                 canUpload={false}
                 canDelete={false}
                 onUpdated={() => {}}
@@ -768,13 +856,13 @@ export function ApprovalDetail() {
                     </Button>
                     {canSendBack ? (
                       <Button
-                        variant="outline"
-                        className="border-amber-300 text-amber-800 hover:bg-amber-50"
+                        type="button"
+                        className="bg-amber-500 text-white shadow-sm hover:bg-amber-600 focus-visible:ring-amber-500"
                         disabled={!canApprove || approval.isPending}
                         onClick={() => setDecision('Returned')}
                       >
                         <CornerUpLeft className="h-4 w-4" />
-                        Send Back for Correction
+                        Sent Back for Correction
                       </Button>
                     ) : null}
                     <Button
@@ -827,18 +915,15 @@ export function ApprovalDetail() {
                 ? 'Enter a comment of at least 3 characters that tells the requester what to correct.'
                 : 'Enter a reason of at least 3 characters to reject this request.',
             )
-            setDecision(null)
             return
           }
           if (chosen === 'Returned' && comment.trim().length > commentLimits.sendBackMax) {
             toast.error(`Keep the send-back comment to ${commentLimits.sendBackMax} characters.`)
-            setDecision(null)
             return
           }
           const note = comment.trim()
           if (request?.requestType === 'hrServiceLetter' && note.length < 3) {
             toast.error('Enter HR remarks of at least 3 characters before recording the decision.')
-            setDecision(null)
             return
           }
           approval.mutate(
@@ -857,7 +942,38 @@ export function ApprovalDetail() {
           )
           setDecision(null)
         }}
-      />
+      >
+        {decision === 'Rejected' || decision === 'Returned' || request?.requestType === 'hrServiceLetter' ? (
+          <div className="space-y-1.5">
+            <label htmlFor="approval-modal-comment" className="block text-xs font-medium text-slate-700">
+              {decision === 'Returned'
+                ? 'Comment for requester (required)'
+                : decision === 'Rejected'
+                  ? 'Rejection reason (required)'
+                  : 'HR remarks (required)'}
+            </label>
+            <Textarea
+              id="approval-modal-comment"
+              autoFocus
+              rows={3}
+              value={comment}
+              maxLength={decision === 'Returned' ? commentLimits.sendBackMax : commentLimits.max}
+              onChange={(event) => setComment(event.target.value)}
+              placeholder={
+                decision === 'Returned'
+                  ? 'Tell the requester what to correct…'
+                  : 'Enter the reason for rejecting this request…'
+              }
+            />
+            <p className="flex justify-between text-xs text-slate-500">
+              <span>Minimum 3 characters required.</span>
+              <span className="tabular-nums">
+                {comment.length}/{decision === 'Returned' ? commentLimits.sendBackMax : commentLimits.max}
+              </span>
+            </p>
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </PageWrapper>
   )
 }

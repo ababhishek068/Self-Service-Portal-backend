@@ -68,8 +68,10 @@ export function storeRequisitionStage(request: PortalRequest): ProcessStage {
   return { index: 2, state: 'active', caption: 'With the store keeper' }
 }
 
-/** PO Flow Stages from the GRN on (BC RECEIVED_PO_STAGES without LPR Closed): the invoice and payment phase. */
+/** PO Flow Stages from the GRN on (pay after delivery) or advance invoice/payment phase (pay before delivery). */
 const INVOICE_PO_STAGES = new Set([
+  'PENDING ADVANCE INVOICE',
+  'ADVANCE PV CREATED',
   'GOODS RECEIVED',
   'PENDING OPS INVOICE',
   'PENDING OPERATIONS MANAGER INVOICE',
@@ -110,7 +112,7 @@ export function localPurchaseStage(request: PortalRequest, state?: LocalPurchase
     const stage = key(po.flowStage)
     const caption = text(po.flowStage) || undefined
     if (stage.includes('REJECT')) return { index: 3, state: 'rejected', caption }
-    if (stage === 'PO RELEASED') return { index: 4, state: 'active', caption }
+    if (stage === 'PO RELEASED' || stage === 'PAID - AWAITING GOODS') return { index: 4, state: 'active', caption }
     if (INVOICE_PO_STAGES.has(stage)) return { index: 5, state: 'active', caption }
     return { index: 3, state: 'active', caption }
   }

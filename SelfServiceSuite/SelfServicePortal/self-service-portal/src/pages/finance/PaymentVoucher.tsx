@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   FileText,
@@ -12,27 +12,60 @@ import {
   Receipt,
   Eye,
   X,
-  ArrowLeft,
   DollarSign,
+  ShieldCheck,
+  Upload,
+  Download,
 } from 'lucide-react'
 import {
   fetchPaymentVouchers,
+  fetchPaymentControlAccess,
+  fetchNextPaymentRefNo,
   savePaymentVoucher,
   submitPaymentVoucher,
-  approvePaymentVoucher,
+  submitPaymentRequestForCoo,
+  preparePvAndSubmitToCoo,
   deletePaymentVoucher,
+  uploadPaymentVoucherAttachment,
+  deletePaymentVoucherAttachment,
+  downloadPaymentVoucherAttachment,
   type PaymentVoucher,
   type PaymentVoucherLine,
   type PaymentMode,
   type PayeeType,
+  type PurchaseTransactionType,
 } from '@/api/endpoints/paymentVoucher'
+import { CooPaymentDesk } from '@/components/finance/CooPaymentDesk'
+import { readFileAsBase64 } from '@/utils/readFileAsBase64'
 import { useToast } from '@/components/feedback/ToastProvider'
 
-export function PaymentVoucherPage() {
+function lineWhtFor(line: Partial<PaymentVoucherLine>) {
+  const g = Math.max(0, Number(line.grossAmount || 0))
+  const tx = line.transactionType
+  if (tx === 'goods') {
+    const rate = g > 20_000 ? 3 : 0
+    return { rate, amount: rate ? Math.round(g * 0.03 * 100) / 100 : 0, badge: g > 20_000 ? '3% (>20k Goods)' : '0% (≤20k Goods)' }
+  }
+  if (tx === 'services') {
+    const rate = g > 10_000 ? 3 : 0
+    return { rate, amount: rate ? Math.round(g * 0.03 * 100) / 100 : 0, badge: g > 10_000 ? '3% (>10k Services)' : '0% (≤10k Services)' }
+  }
+  if (tx === 'exempt') {
+    return { rate: 0, amount: 0, badge: '0% Exempt' }
+  }
+  const wRate = Number(line.whtRate ?? 0)
+  return { rate: wRate, amount: wRate > 0 ? Math.round(g * (wRate / 100) * 100) / 100 : 0, badge: `${wRate}%` }
+}
+
+export function PaymentVoucherPage({ initialTab = 'registry' }: { initialTab?: 'registry' | 'coo' }) {
   const toast = useToast()
   const queryClient = useQueryClient()
 
-  const [activeTab, setActiveTab] = useState<'registry' | 'form' | 'print'>('registry')
+  const [activeTab, setActiveTab] = useState<'registry' | 'coo' | 'form' | 'print'>(initialTab)
+  useEffect(() => {
+    setActiveTab(initialTab)
+  }, [initialTab])
+
   const [selectedVoucher, setSelectedVoucher] = useState<PaymentVoucher | null>(null)
   const [filterStatus, setFilterStatus] = useState<string>('all')
   const [searchQuery, setSearchQuery] = useState('')
@@ -40,6 +73,8 @@ export function PaymentVoucherPage() {
   // Form State
   const [editingId, setEditingId] = useState<string | null>(null)
   const [pvNo, setPvNo] = useState('')
+  const [paymentReferenceNo, setPaymentReferenceNo] = useState('')
+  const [sourceRequestType, setSourceRequestType] = useState('Direct Payment')
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10))
   const [payeeType, setPayeeType] = useState<PayeeType>('Vendor')
   const [payeeName, setPayeeName] = useState('')
@@ -50,23 +85,34 @@ export function PaymentVoucherPage() {
   const [chequeOrRefNo, setChequeOrRefNo] = useState('')
   const [description, setDescription] = useState('')
   const [projectName, setProjectName] = useState('')
+  const [attUploading, setAttUploading] = useState(false)
   const [lines, setLines] = useState<Array<Partial<PaymentVoucherLine>>>([
     {
       lineNo: 1,
       description: '',
+      transactionType: 'goods',
       glAccountNo: '54100',
       glAccountName: 'Operational Expense',
       divisionCode: 'ADM',
       grossAmount: 0,
       vatRate: 15,
-      whtRate: 2,
+      whtRate: 0,
     },
   ])
 
-  // Queries & Mutations
   const { data: vouchers = [], isLoading } = useQuery({
     queryKey: ['paymentVouchers', filterStatus, searchQuery],
     queryFn: () => fetchPaymentVouchers({ status: filterStatus, search: searchQuery }),
+  })
+  const { data: access } = useQuery({
+    queryKey: ['finance', 'payment-vouchers', 'access'],
+    queryFn: fetchPaymentControlAccess,
+    staleTime: 60_000,
+  })
+  const { data: nextRefPreview } = useQuery({
+    queryKey: ['finance', 'payment-vouchers', 'next-ref', vouchers.length],
+    queryFn: fetchNextPaymentRefNo,
+    enabled: activeTab === 'form' && !editingId,
   })
 
   const saveMutation = useMutation({
@@ -94,18 +140,24 @@ export function PaymentVoucherPage() {
     },
   })
 
-  const approveMutation = useMutation({
-    mutationFn: ({ id, step }: { id: string; step?: 'check' | 'approve' }) =>
-      approvePaymentVoucher(id, { step }),
+  const submitForCooAckMutation = useMutation({
+    mutationFn: (id: string) => submitPaymentRequestForCoo(id),
     onSuccess: (updated) => {
       queryClient.invalidateQueries({ queryKey: ['paymentVouchers'] })
-      toast.success(`Payment Voucher ${updated.pvNo} updated: ${updated.status}.`)
-      if (selectedVoucher?.id === updated.id) setSelectedVoucher(updated)
-      setActiveTab('registry')
+      toast.success(`Request ${updated.pvNo} (${updated.paymentReferenceNo}) submitted for Initial COO Acknowledgment.`)
+      setActiveTab('coo')
     },
-    onError: (err: any) => {
-      toast.error(err.message || 'Approval action failed.')
+    onError: (err: any) => toast.error(err.message || 'Failed to submit for COO acknowledgment.'),
+  })
+
+  const prepareForFinalCooMutation = useMutation({
+    mutationFn: ({ id, payload }: { id: string; payload?: any }) => preparePvAndSubmitToCoo(id, payload),
+    onSuccess: (updated) => {
+      queryClient.invalidateQueries({ queryKey: ['paymentVouchers'] })
+      toast.success(`PV ${updated.pvNo} (${updated.paymentReferenceNo}) prepared & submitted for Final COO Approval.`)
+      setActiveTab('coo')
     },
+    onError: (err: any) => toast.error(err.message || 'Failed to submit prepared PV to COO.'),
   })
 
   const deleteMutation = useMutation({
@@ -129,9 +181,9 @@ export function PaymentVoucherPage() {
     lines.forEach((l) => {
       const g = Number(l.grossAmount || 0)
       const vRate = Number(l.vatRate || 0)
-      const wRate = Number(l.whtRate || 0)
+      const wCalc = lineWhtFor(l)
       const vAmt = vRate > 0 ? Math.round(g * (vRate / 100) * 100) / 100 : 0
-      const wAmt = wRate > 0 ? Math.round(g * (wRate / 100) * 100) / 100 : 0
+      const wAmt = wCalc.amount
       const nAmt = Math.max(0, Math.round((g + vAmt - wAmt) * 100) / 100)
 
       gross += g
@@ -154,8 +206,8 @@ export function PaymentVoucherPage() {
     const totalDisbursed = vouchers
       .filter((v) => v.status === 'Approved' || v.status === 'Paid')
       .reduce((sum, v) => sum + (v.totalNet || 0), 0)
-    const pendingCount = vouchers.filter(
-      (v) => v.status === 'Submitted' || v.status === 'Under Review',
+    const pendingCount = vouchers.filter((v) =>
+      ['Pending COO Acknowledgment', 'Acknowledged for PV Prep', 'Submitted', 'Under Review', 'Approved'].includes(v.status),
     ).length
     const totalTax = vouchers.reduce(
       (sum, v) => sum + (v.totalVat || 0) + (v.totalWht || 0),
@@ -173,6 +225,8 @@ export function PaymentVoucherPage() {
   const openNewForm = () => {
     setEditingId(null)
     setPvNo('')
+    setPaymentReferenceNo('')
+    setSourceRequestType('Direct Payment')
     setDate(new Date().toISOString().slice(0, 10))
     setPayeeType('Vendor')
     setPayeeName('')
@@ -187,12 +241,13 @@ export function PaymentVoucherPage() {
       {
         lineNo: 1,
         description: '',
+        transactionType: 'goods',
         glAccountNo: '54100',
         glAccountName: 'Operational Expense',
         divisionCode: 'ADM',
         grossAmount: 0,
         vatRate: 15,
-        whtRate: 2,
+        whtRate: 0,
       },
     ])
     setActiveTab('form')
@@ -201,6 +256,8 @@ export function PaymentVoucherPage() {
   const openEditForm = (v: PaymentVoucher) => {
     setEditingId(v.id)
     setPvNo(v.pvNo)
+    setPaymentReferenceNo(v.paymentReferenceNo || '')
+    setSourceRequestType(v.sourceRequestType || 'Direct Payment')
     setDate(v.date)
     setPayeeType(v.payeeType)
     setPayeeName(v.payeeName)
@@ -211,7 +268,7 @@ export function PaymentVoucherPage() {
     setChequeOrRefNo(v.chequeOrRefNo || '')
     setDescription(v.description || '')
     setProjectName(v.projectName || '')
-    setLines(v.lines && v.lines.length > 0 ? v.lines : [{ lineNo: 1, grossAmount: 0, vatRate: 15, whtRate: 2 }])
+    setLines(v.lines && v.lines.length > 0 ? v.lines : [{ lineNo: 1, transactionType: 'goods', grossAmount: 0, vatRate: 15, whtRate: 0 }])
     setActiveTab('form')
   }
 
@@ -226,12 +283,13 @@ export function PaymentVoucherPage() {
       {
         lineNo: prev.length + 1,
         description: '',
+        transactionType: 'goods',
         glAccountNo: '52000',
         glAccountName: 'Field & Travel Expenses',
         divisionCode: 'ADM',
         grossAmount: 0,
         vatRate: 15,
-        whtRate: 2,
+        whtRate: 0,
       },
     ])
   }
@@ -247,35 +305,79 @@ export function PaymentVoucherPage() {
     )
   }
 
-  const handleSaveForm = (asDraft: boolean) => {
+  const buildFormPayload = (statusOverride?: PaymentVoucher['status']) => ({
+    id: editingId || undefined,
+    pvNo: pvNo || undefined,
+    workflowType: 'coo_4step' as const,
+    sourceRequestType,
+    date,
+    payeeType,
+    payeeName,
+    payeeTin,
+    paymentMode,
+    bankAccountName,
+    bankAccountNo,
+    chequeOrRefNo,
+    description,
+    projectName,
+    ...(statusOverride ? { status: statusOverride } : {}),
+    lines: lines.map((l, i) => {
+      const wCalc = lineWhtFor(l)
+      const g = Number(l.grossAmount || 0)
+      const vAmt = Number(l.vatRate || 0) > 0 ? Math.round(g * (Number(l.vatRate || 0) / 100) * 100) / 100 : 0
+      return {
+        ...l,
+        lineNo: i + 1,
+        whtRate: wCalc.rate,
+        vatAmount: vAmt,
+        whtAmount: wCalc.amount,
+        netAmount: Math.max(0, Math.round((g + vAmt - wCalc.amount) * 100) / 100),
+      }
+    }),
+  })
+
+  const handleSaveForm = (mode: 'draft' | 'cooAck' | 'prepareCoo') => {
     if (!payeeName.trim()) {
       toast.error('Please enter the Payee / Beneficiary name.')
       return
     }
-    const payload = {
-      id: editingId || undefined,
-      pvNo: pvNo || undefined,
-      date,
-      payeeType,
-      payeeName,
-      payeeTin,
-      paymentMode,
-      bankAccountName,
-      bankAccountNo,
-      chequeOrRefNo,
-      description,
-      projectName,
-      status: asDraft ? 'Draft' : 'Submitted',
-      lines: lines.map((l, i) => ({
-        ...l,
-        lineNo: i + 1,
-        vatAmount: Number(l.vatRate || 0) > 0 ? Math.round(Number(l.grossAmount || 0) * (Number(l.vatRate || 0) / 100) * 100) / 100 : 0,
-        whtAmount: Number(l.whtRate || 0) > 0 ? Math.round(Number(l.grossAmount || 0) * (Number(l.whtRate || 0) / 100) * 100) / 100 : 0,
-        netAmount: Math.max(0, Math.round((Number(l.grossAmount || 0) + (Number(l.vatRate || 0) > 0 ? (Number(l.grossAmount || 0) * (Number(l.vatRate || 0) / 100)) : 0) - (Number(l.whtRate || 0) > 0 ? (Number(l.grossAmount || 0) * (Number(l.whtRate || 0) / 100)) : 0)) * 100) / 100),
-      })),
+    if (mode === 'prepareCoo' && editingId) {
+      prepareForFinalCooMutation.mutate({ id: editingId, payload: buildFormPayload() })
+      return
     }
+    const statusTarget: PaymentVoucher['status'] =
+      mode === 'cooAck' ? 'Pending COO Acknowledgment' : mode === 'prepareCoo' ? 'Submitted' : 'Draft'
+    saveMutation.mutate(buildFormPayload(statusTarget))
+  }
 
-    saveMutation.mutate(payload)
+  const editingVoucherObj = useMemo(
+    () => (editingId ? vouchers.find((v) => v.id === editingId) ?? null : null),
+    [editingId, vouchers],
+  )
+
+  const handleUploadFormAttachment = async (file?: File) => {
+    if (!file || !editingId) return
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error('Attachment size must be under 10 MB.')
+      return
+    }
+    setAttUploading(true)
+    try {
+      const contentBase64 = await readFileAsBase64(file)
+      await uploadPaymentVoucherAttachment(editingId, {
+        fileName: file.name,
+        fileType: file.type || 'application/octet-stream',
+        size: file.size,
+        contentBase64,
+        description: file.name,
+      })
+      await queryClient.invalidateQueries({ queryKey: ['paymentVouchers'] })
+      toast.success(`Attached "${file.name}". COO can review it directly.`)
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to attach supporting document.')
+    } finally {
+      setAttUploading(false)
+    }
   }
 
   return (
@@ -299,27 +401,44 @@ export function PaymentVoucherPage() {
               Payment Vouchers (የክፍያ ማዘዣ)
             </h1>
             <p className="text-sm text-white/80 mt-1 max-w-2xl">
-              Front-end payment voucher preparation, 15% VAT and 2%/30% withholding tax calculation, and multi-tier approval routing (Leah → Yohannes → Tesfaye FAD).
+              Sequential Payment Reference Numbers, 3% WHT validation (&gt;ETB 20k Goods / &gt;ETB 10k Services), and Parallel COO/CEO Control (Initial Ack → Liya PV Prep → Final COO/CEO Approval → Release Auth ≤ 5M COO / &gt; 5M CEO).
             </p>
           </div>
-          {activeTab === 'registry' && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
+              type="button"
+              onClick={() => setActiveTab('registry')}
+              className={`px-3.5 py-2 rounded-xl font-semibold text-xs transition-all cursor-pointer ${
+                activeTab === 'registry'
+                  ? 'bg-white text-[#26225b] shadow'
+                  : 'bg-white/15 hover:bg-white/25 text-white'
+              }`}
+            >
+              PV Registry
+            </button>
+            {Boolean(access?.canActAsCoo || access?.canActAsCeo || access?.canPreparePv || access?.isFad) ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab('coo')}
+                className={`px-3.5 py-2 rounded-xl font-semibold text-xs transition-all flex items-center gap-1.5 cursor-pointer ${
+                  activeTab === 'coo'
+                    ? 'bg-white text-[#26225b] shadow'
+                    : 'bg-white/15 hover:bg-white/25 text-white'
+                }`}
+              >
+                <ShieldCheck className="w-4 h-4" />
+                Executive Desk (COO / CEO)
+              </button>
+            ) : null}
+            <button
+              type="button"
               onClick={openNewForm}
-              className="px-4 py-2.5 rounded-xl bg-white text-[#26225b] font-semibold text-sm hover:bg-white/95 shadow transition-all flex items-center gap-2 shrink-0 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-teal-500 text-white font-semibold text-xs hover:bg-teal-400 shadow transition-all flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              New Payment Voucher
+              New Payment Request / PV
             </button>
-          )}
-          {activeTab !== 'registry' && (
-            <button
-              onClick={() => setActiveTab('registry')}
-              className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-semibold text-sm backdrop-blur-sm transition-all flex items-center gap-2 shrink-0 cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              Back to Registry
-            </button>
-          )}
+          </div>
         </div>
       </div>
 
@@ -365,13 +484,32 @@ export function PaymentVoucherPage() {
         </div>
       )}
 
+      {/* TAB 0: DEDICATED COO PAYMENT DESK */}
+      {activeTab === 'coo' && (
+        <CooPaymentDesk
+          vouchers={vouchers}
+          access={access}
+          onEditVoucher={openEditForm}
+          onPrintVoucher={openPrintView}
+        />
+      )}
+
       {/* TAB 1: REGISTRY (LIST VIEW) */}
       {activeTab === 'registry' && (
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
           {/* Controls bar */}
           <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-center gap-3 bg-slate-50/50">
             <div className="flex items-center gap-2 overflow-x-auto w-full sm:w-auto pb-1 sm:pb-0">
-              {['all', 'draft', 'submitted', 'under review', 'approved', 'paid'].map((st) => (
+              {[
+                'all',
+                'pending coo acknowledgment',
+                'acknowledged for pv prep',
+                'draft',
+                'submitted',
+                'approved',
+                'release authorized',
+                'paid',
+              ].map((st) => (
                 <button
                   key={st}
                   onClick={() => setFilterStatus(st)}
@@ -448,9 +586,9 @@ export function PaymentVoucherPage() {
                       </td>
                       <td className="py-3 px-4 text-slate-700">
                         <span className="font-medium">{v.paymentMode}</span>
-                        {v.chequeOrRefNo && (
-                          <div className="text-[10px] text-slate-500">Ref: {v.chequeOrRefNo}</div>
-                        )}
+                        <div className="text-[10px] font-mono text-slate-600">
+                          Ref: {v.paymentReferenceNo || v.chequeOrRefNo || 'Auto'}
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-right font-medium tabular-nums whitespace-nowrap">
                         {(v.totalGross || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
@@ -488,38 +626,53 @@ export function PaymentVoucherPage() {
                           >
                             <Printer className="w-4 h-4" />
                           </button>
-                          {v.status === 'Draft' && (
+                          {(v.status === 'Draft' || v.status === 'Acknowledged for PV Prep' || v.status === 'Rejected') && (
                             <>
                               <button
-                                title="Edit Draft"
+                                title="Edit / Prepare PV"
                                 onClick={() => openEditForm(v)}
                                 className="p-1.5 rounded-lg hover:bg-indigo-50 text-indigo-600 cursor-pointer"
                               >
                                 <Eye className="w-4 h-4" />
                               </button>
+                              {v.status === 'Draft' ? (
+                                <button
+                                  title="Step 1: Submit Request for Initial COO Acknowledgment"
+                                  onClick={() => submitForCooAckMutation.mutate(v.id)}
+                                  className="p-1.5 rounded-lg hover:bg-amber-50 text-amber-700 cursor-pointer"
+                                >
+                                  <ShieldCheck className="w-4 h-4" />
+                                </button>
+                              ) : null}
                               <button
-                                title="Submit for Approval"
-                                onClick={() => submitMutation.mutate(v.id)}
+                                title="Submit Prepared PV to COO"
+                                onClick={() =>
+                                  v.status === 'Acknowledged for PV Prep'
+                                    ? prepareForFinalCooMutation.mutate({ id: v.id })
+                                    : submitMutation.mutate(v.id)
+                                }
                                 className="p-1.5 rounded-lg hover:bg-emerald-50 text-emerald-600 cursor-pointer"
                               >
                                 <Send className="w-4 h-4" />
                               </button>
-                              <button
-                                title="Delete Draft"
-                                onClick={() => deleteMutation.mutate(v.id)}
-                                className="p-1.5 rounded-lg hover:bg-rose-50 text-rose-600 cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
+                              {v.status === 'Draft' || v.status === 'Rejected' ? (
+                                <button
+                                  title="Delete Draft"
+                                  onClick={() => deleteMutation.mutate(v.id)}
+                                  className="p-1.5 rounded-lg hover:bg-rose-50 text-rose-600 cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              ) : null}
                             </>
                           )}
-                          {(v.status === 'Submitted' || v.status === 'Under Review') && (
+                          {(v.status === 'Pending COO Acknowledgment' || v.status === 'Submitted' || v.status === 'Under Review' || v.status === 'Approved' || v.status === 'Release Authorized') && (
                             <button
-                              title="Approve / Advance Workflow"
-                              onClick={() => approveMutation.mutate({ id: v.id })}
-                              className="px-2 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-semibold hover:bg-emerald-700 cursor-pointer"
+                              title="Open in COO Payment Desk"
+                              onClick={() => setActiveTab('coo')}
+                              className="px-2 py-1 rounded-md bg-[#1b4d78] text-white text-[11px] font-semibold hover:bg-[#153e61] cursor-pointer"
                             >
-                              Approve
+                              COO Desk
                             </button>
                           )}
                         </div>
@@ -545,10 +698,10 @@ export function PaymentVoucherPage() {
                 Enter vendor/payee details, paying bank account, and distribution accounting lines.
               </p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => handleSaveForm(true)}
+                onClick={() => handleSaveForm('draft')}
                 className="px-3.5 py-2 rounded-xl border border-slate-300 text-slate-700 text-xs font-semibold hover:bg-slate-50 flex items-center gap-1.5 cursor-pointer"
               >
                 <Save className="w-4 h-4" />
@@ -556,11 +709,19 @@ export function PaymentVoucherPage() {
               </button>
               <button
                 type="button"
-                onClick={() => handleSaveForm(false)}
+                onClick={() => handleSaveForm('cooAck')}
+                className="px-3.5 py-2 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 flex items-center gap-1.5 cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                Step 1: Send for Initial COO Ack
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSaveForm('prepareCoo')}
                 className="px-4 py-2 rounded-xl bg-[#1b4d78] text-white text-xs font-semibold hover:bg-[#153e61] flex items-center gap-1.5 cursor-pointer"
               >
                 <Send className="w-4 h-4" />
-                Submit for Approval
+                Step 3: Submit Prepared PV to COO
               </button>
             </div>
           </div>
@@ -646,17 +807,44 @@ export function PaymentVoucherPage() {
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Cheque / Transfer Reference No
+                Payment Reference No. (Auto-Generated Sequential)
               </label>
               <input
                 type="text"
-                placeholder="e.g. CHQ-99412 or FT-2026-X"
+                readOnly
+                value={paymentReferenceNo || nextRefPreview || 'Auto-assigned on save (PAY-REF-YYYY-NNNN)'}
+                className="w-full rounded-lg border border-slate-200 bg-slate-100 px-3 py-1.5 text-xs font-mono font-semibold text-slate-700 cursor-not-allowed"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Cheque / Bank Transfer Slip No. (Optional)
+              </label>
+              <input
+                type="text"
+                placeholder="Entered at payment release (if applicable)"
                 value={chequeOrRefNo}
                 onChange={(e) => setChequeOrRefNo(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:ring-1 focus:ring-[#1b4d78]"
               />
             </div>
-            <div className="md:col-span-2">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Source / Payment Category
+              </label>
+              <select
+                value={sourceRequestType}
+                onChange={(e) => setSourceRequestType(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:ring-1 focus:ring-[#1b4d78]"
+              >
+                <option value="Direct Payment">Direct Payment / Invoice</option>
+                <option value="Advance Payment">Advance Payment Request</option>
+                <option value="Staff Claim">Staff Claim / Reimbursement</option>
+                <option value="Medical Claim">Medical Claim</option>
+                <option value="Local Purchase">Local Purchase Payment</option>
+              </select>
+            </div>
+            <div className="md:col-span-3">
               <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Project / Description / Assignment Purpose
               </label>
@@ -668,6 +856,64 @@ export function PaymentVoucherPage() {
                 className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:ring-1 focus:ring-[#1b4d78]"
               />
             </div>
+          </div>
+
+          {/* Supporting Documents (Visible in COO Review) */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-800">Supporting Documents (Reviewed by COO)</h3>
+                <p className="text-[11px] text-slate-500">
+                  {editingId
+                    ? 'Attach proformas, invoices, receipts, or request approvals for COO review.'
+                    : 'Save Draft first, then upload supporting documents here or from the COO Payment Desk.'}
+                </p>
+              </div>
+              {editingId ? (
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-teal-600 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100">
+                  <Upload className="h-3.5 w-3.5" />
+                  {attUploading ? 'Uploading…' : 'Attach Supporting Doc'}
+                  <input
+                    type="file"
+                    className="sr-only"
+                    disabled={attUploading}
+                    accept=".pdf,.doc,.docx,.jpg,.jpeg,.png"
+                    onChange={(e) => {
+                      void handleUploadFormAttachment(e.target.files?.[0])
+                      e.target.value = ''
+                    }}
+                  />
+                </label>
+              ) : null}
+            </div>
+            {editingVoucherObj?.attachments && editingVoucherObj.attachments.length > 0 ? (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {editingVoucherObj.attachments.map((att) => (
+                  <div key={att.id} className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => void downloadPaymentVoucherAttachment(editingVoucherObj.id, att)}
+                      className="inline-flex items-center gap-1 font-medium text-teal-800 hover:underline cursor-pointer"
+                    >
+                      <Download className="h-3 w-3" />
+                      {att.fileName}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void deletePaymentVoucherAttachment(editingVoucherObj.id, att.id).then(() =>
+                          queryClient.invalidateQueries({ queryKey: ['paymentVouchers'] }),
+                        )
+                      }
+                      className="text-rose-500 hover:text-rose-700 cursor-pointer"
+                      title="Remove attachment"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
           </div>
 
           {/* Section 2: Accounting Lines */}
@@ -696,7 +942,7 @@ export function PaymentVoucherPage() {
                     <th className="py-2.5 px-3 w-24 text-center">Division</th>
                     <th className="py-2.5 px-3 w-36 text-right">Gross (ETB)</th>
                     <th className="py-2.5 px-3 w-28 text-center">VAT Rate</th>
-                    <th className="py-2.5 px-3 w-36 text-center">WHT Rate</th>
+                    <th className="py-2.5 px-3 w-44">WHT Rule / Category</th>
                     <th className="py-2.5 px-3 w-36 text-right">Net (ETB)</th>
                     <th className="py-2.5 px-3 w-10 text-center"></th>
                   </tr>
@@ -705,10 +951,9 @@ export function PaymentVoucherPage() {
                   {lines.map((l, idx) => {
                     const gross = Number(l.grossAmount || 0)
                     const vRate = Number(l.vatRate || 0)
-                    const wRate = Number(l.whtRate || 0)
+                    const wCalc = lineWhtFor(l)
                     const vAmt = vRate > 0 ? Math.round(gross * (vRate / 100) * 100) / 100 : 0
-                    const wAmt = wRate > 0 ? Math.round(gross * (wRate / 100) * 100) / 100 : 0
-                    const net = Math.max(0, Math.round((gross + vAmt - wAmt) * 100) / 100)
+                    const net = Math.max(0, Math.round((gross + vAmt - wCalc.amount) * 100) / 100)
 
                     return (
                       <tr key={idx} className="hover:bg-slate-50/50">
@@ -766,16 +1011,29 @@ export function PaymentVoucherPage() {
                         </td>
                         <td className="py-2 px-3">
                           <select
-                            value={l.whtRate ?? 2}
-                            onChange={(e) =>
-                              handleLineChange(idx, 'whtRate', parseInt(e.target.value, 10))
-                            }
+                            value={l.transactionType || `custom:${l.whtRate ?? 0}`}
+                            onChange={(e) => {
+                              const val = e.target.value
+                              if (val === 'goods' || val === 'services' || val === 'exempt') {
+                                handleLineChange(idx, 'transactionType', val as PurchaseTransactionType)
+                              } else {
+                                const rate = Number(val.split(':')[1] ?? 0)
+                                setLines((prev) =>
+                                  prev.map((row, rIdx) =>
+                                    rIdx === idx ? { ...row, transactionType: 'custom', whtRate: rate } : row,
+                                  ),
+                                )
+                              }
+                            }}
                             className="w-full rounded border border-slate-200 px-1.5 py-1.5 text-xs focus:ring-1 focus:ring-[#1b4d78]"
                           >
-                            <option value={2}>2% Goods/Services</option>
-                            <option value={30}>30% Non-TIN</option>
-                            <option value={0}>0% Exempt</option>
+                            <option value="goods">Goods (&gt;20k → 3% WHT)</option>
+                            <option value="services">Services (&gt;10k → 3% WHT)</option>
+                            <option value="exempt">Exempt (0% WHT)</option>
+                            <option value="custom:2">Legacy 2% WHT</option>
+                            <option value="custom:30">30% Non-TIN</option>
                           </select>
+                          <div className="mt-0.5 text-[10px] text-slate-500">{wCalc.badge}</div>
                         </td>
                         <td className="py-2 px-3 text-right font-bold text-slate-900 tabular-nums whitespace-nowrap">
                           {net.toLocaleString('en-US', { minimumFractionDigits: 2 })}
@@ -895,8 +1153,10 @@ export function PaymentVoucherPage() {
                 <span className="text-slate-900">{selectedVoucher.paymentMode}</span>
               </div>
               <div className="flex justify-between border-b border-slate-200 pb-1">
-                <span className="font-semibold text-slate-600">Cheque / Ref No:</span>
-                <span className="text-slate-900">{selectedVoucher.chequeOrRefNo || 'N/A'}</span>
+                <span className="font-semibold text-slate-600">Payment Ref No:</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {selectedVoucher.paymentReferenceNo || selectedVoucher.chequeOrRefNo || 'N/A'}
+                </span>
               </div>
               <div className="col-span-2 flex justify-between pt-1">
                 <span className="font-semibold text-slate-600">Paying Bank Account:</span>
@@ -986,67 +1246,93 @@ export function PaymentVoucherPage() {
               </span>
             </div>
 
-            {/* 4-Signature Official Approval Block */}
+            {/* 4-Signature Official Approval Block (COO & CEO Parallel + Threshold Release) */}
             <div className="grid grid-cols-2 md:grid-cols-4 print:grid-cols-4 gap-3 text-xs border border-slate-300 rounded-lg p-3 text-center">
-              {/* 1. Prepared by */}
+              {/* 1. Initial COO / CEO Ack */}
               <div className="border-r border-slate-200 pr-2 flex flex-col justify-between h-28">
                 <div>
-                  <p className="font-bold text-slate-800 uppercase text-[10px]">1. Prepared By</p>
+                  <p className="font-bold text-slate-800 uppercase text-[10px]">1. Initial Exec Ack.</p>
                   <p className="text-[11px] font-semibold text-slate-900 mt-1">
-                    {selectedVoucher.preparedBy?.name || 'Leah Worku'}
+                    {selectedVoucher.cooInitialAcknowledgment?.name ||
+                      selectedVoucher.ceoInitialAcknowledgment?.name ||
+                      'Pending COO / CEO'}
                   </p>
                   <p className="text-[10px] text-slate-500">
-                    {selectedVoucher.preparedBy?.title || 'Finance Officer'}
+                    {selectedVoucher.cooInitialAcknowledgment?.title ||
+                      selectedVoucher.ceoInitialAcknowledgment?.title ||
+                      'COO / CEO Parallel'}
                   </p>
                 </div>
                 <div className="border-t border-slate-300 pt-1 text-[9px] text-slate-400">
-                  Signature & Date
+                  {selectedVoucher.cooInitialAcknowledgment?.date?.slice(0, 10) ||
+                    selectedVoucher.ceoInitialAcknowledgment?.date?.slice(0, 10) ||
+                    'Signature & Date'}
                 </div>
               </div>
 
-              {/* 2. Checked by */}
+              {/* 2. Prepared by (Liya / Payables) */}
               <div className="md:border-r border-slate-200 pr-2 flex flex-col justify-between h-28">
                 <div>
-                  <p className="font-bold text-slate-800 uppercase text-[10px]">2. Checked By</p>
+                  <p className="font-bold text-slate-800 uppercase text-[10px]">2. Prepared By</p>
                   <p className="text-[11px] font-semibold text-slate-900 mt-1">
-                    {selectedVoucher.checkedBy?.name || 'Yohannes Haile'}
+                    {selectedVoucher.preparedBy?.name || 'Liya (Payables)'}
                   </p>
                   <p className="text-[10px] text-slate-500">
-                    {selectedVoucher.checkedBy?.title || 'Senior Finance Specialist'}
+                    {selectedVoucher.preparedBy?.title || 'Finance Payables Officer'}
                   </p>
                 </div>
                 <div className="border-t border-slate-300 pt-1 text-[9px] text-slate-400">
-                  Signature & Date
+                  {selectedVoucher.preparedBy?.date?.slice(0, 10) || 'Signature & Date'}
                 </div>
               </div>
 
-              {/* 3. Approved by */}
+              {/* 3. Final COO / CEO Approval */}
               <div className="border-r border-slate-200 pr-2 flex flex-col justify-between h-28">
                 <div>
-                  <p className="font-bold text-slate-800 uppercase text-[10px]">3. Approved By</p>
+                  <p className="font-bold text-slate-800 uppercase text-[10px]">3. Final Exec Approval</p>
                   <p className="text-[11px] font-semibold text-slate-900 mt-1">
-                    {selectedVoucher.approvedBy?.name || 'Tesfaye Abebe'}
+                    {selectedVoucher.cooFinalApproval?.name ||
+                      selectedVoucher.ceoFinalApproval?.name ||
+                      selectedVoucher.approvedBy?.name ||
+                      'Pending COO / CEO'}
                   </p>
                   <p className="text-[10px] text-slate-500">
-                    {selectedVoucher.approvedBy?.title || 'Finance & Admin Director'}
+                    {selectedVoucher.cooFinalApproval?.title ||
+                      selectedVoucher.ceoFinalApproval?.title ||
+                      selectedVoucher.approvedBy?.title ||
+                      'COO / CEO'}
                   </p>
                 </div>
                 <div className="border-t border-slate-300 pt-1 text-[9px] text-slate-400">
-                  Signature & Date
+                  {selectedVoucher.cooFinalApproval?.date?.slice(0, 10) ||
+                    selectedVoucher.ceoFinalApproval?.date?.slice(0, 10) ||
+                    selectedVoucher.approvedBy?.date?.slice(0, 10) ||
+                    'Signature & Date'}
                 </div>
               </div>
 
-              {/* 4. Received by */}
+              {/* 4. Release Authorization (COO <= 5M / CEO > 5M) */}
               <div className="flex flex-col justify-between h-28">
                 <div>
-                  <p className="font-bold text-slate-800 uppercase text-[10px]">4. Received By</p>
-                  <p className="text-[11px] font-semibold text-slate-900 mt-1">
-                    {selectedVoucher.receivedBy?.name || selectedVoucher.payeeName}
+                  <p className="font-bold text-slate-800 uppercase text-[10px]">
+                    4. {(selectedVoucher.requiredReleaseRole || ((selectedVoucher.totalNet || selectedVoucher.totalGross) > 5_000_000 ? 'CEO' : 'COO'))} Release Auth.
                   </p>
-                  <p className="text-[10px] text-slate-500">Payee / Recipient</p>
+                  <p className="text-[11px] font-semibold text-slate-900 mt-1">
+                    {selectedVoucher.ceoReleaseAuthorization?.name ||
+                      selectedVoucher.cooReleaseAuthorization?.name ||
+                      selectedVoucher.receivedBy?.name ||
+                      'Pending Release Auth'}
+                  </p>
+                  <p className="text-[10px] text-slate-500">
+                    {selectedVoucher.ceoReleaseAuthorization?.paymentMode ||
+                      selectedVoucher.cooReleaseAuthorization?.paymentMode ||
+                      selectedVoucher.paymentMode}
+                  </p>
                 </div>
                 <div className="border-t border-slate-300 pt-1 text-[9px] text-slate-400">
-                  Signature & Date
+                  {selectedVoucher.ceoReleaseAuthorization?.date?.slice(0, 10) ||
+                    selectedVoucher.cooReleaseAuthorization?.date?.slice(0, 10) ||
+                    'Signature & Date'}
                 </div>
               </div>
             </div>

@@ -12,6 +12,9 @@ export const gatePassReportRoles: PortalRole[] = ['hod', 'procurement', 'audit',
 /** Roles that can open the ERP connector screen. */
 export const erpConnectorRoles: PortalRole[] = ['ictAdmin', 'ceo']
 
+/** Roles that can open ESSP Administration (module management + audit log). */
+export const portalAdminRoles: PortalRole[] = ['portalAdmin']
+
 export interface RoleQuickLink {
   label: string
   href: string
@@ -101,6 +104,12 @@ export const roleQuickLinks: RoleQuickLink[] = [
     label: 'Local Purchase',
     href: '/facility/local-purchase-request',
     description: 'Request local goods, services, consultancy, or other needs.',
+    roles: ['staff'],
+  },
+  {
+    label: 'Foreign Purchase',
+    href: '/facility/foreign-purchase-request',
+    description: 'Manage import requisitions, RFQs, POs, LC/permits, shipments, customs & landed cost.',
     roles: ['staff'],
   },
   {

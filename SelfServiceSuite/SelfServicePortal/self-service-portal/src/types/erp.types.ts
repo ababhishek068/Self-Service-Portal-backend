@@ -63,6 +63,8 @@ export interface Employee extends BusinessCentralEntity {
   canApprove?: boolean
   /** Business Central User ID (matches Approval Entry ApproverID). */
   userID?: string
+  /** True when the user signed in with an initial password and must set their own password. */
+  mustChangePassword?: boolean
 }
 
 export interface Attachment {
@@ -73,7 +75,24 @@ export interface Attachment {
   progress: number
   uploadedAt: string
   description?: string
+  attachedBy?: string
   contentBase64?: string
+}
+
+export interface AttachmentAuditEntry {
+  id: string
+  tableId: number
+  docNo: string
+  lineNo?: number
+  attachmentId?: string
+  action: 'Uploaded' | 'Replaced' | 'Deleted'
+  fileName: string
+  replacedFileName?: string
+  description: string
+  actorEmployeeNo: string
+  actorName: string
+  actorUserId: string
+  timestamp: string
 }
 
 export interface ApprovalStep {
@@ -130,6 +149,10 @@ export interface BaseRequest extends BusinessCentralEntity {
   /** Approval detail: how long the approver's comment may be (BC 1.0.3.581 keeps 200 characters). */
   approvalComment?: { max: number; sendBackMax: number }
   attachments: Attachment[]
+  /** Chronological audit trail of Uploaded / Replaced / Deleted attachment events. */
+  attachmentHistory?: AttachmentAuditEntry[]
+  /** Explicit server-side delete permission (false on LPRs linked to an approved Store Request). */
+  canDelete?: boolean
   /** Raw form payload retained for list filtering and ERP replay. */
   payload?: Record<string, unknown>
 }

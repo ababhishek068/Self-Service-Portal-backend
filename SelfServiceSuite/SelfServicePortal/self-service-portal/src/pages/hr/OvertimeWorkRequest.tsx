@@ -885,21 +885,20 @@ export function OvertimeWorkRequest() {
               ).map((line, index) => (
                 <li
                   key={`${line.overtimeDate}-${line.startTime}-${index}`}
-                  className="grid gap-1 rounded-lg border border-slate-100 px-3 py-2 text-sm md:grid-cols-[7rem_1fr_7rem_5rem_auto]"
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-slate-100 px-3 py-2 text-sm"
                 >
-                  <span className="font-medium">{shortDate(line.overtimeDate)}</span>
-                  <span>
-                    {clockText(line.startTime)} – {clockText(line.endTime)} ·{' '}
+                  <span className="whitespace-nowrap font-medium text-slate-900">{shortDate(line.overtimeDate)}</span>
+                  <span className="whitespace-nowrap text-slate-800">
+                    {clockText(line.startTime)} – {clockText(line.endTime)}
+                  </span>
+                  <span className="whitespace-nowrap text-slate-700">
                     {DAY_TYPES.find((d) => d.value === line.dayType)?.label.split(' (')[0] ?? line.dayType}
                   </span>
-                  <span className="inline-flex items-center gap-1 text-slate-600">
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap text-slate-600">
                     <MapPin className="h-3.5 w-3.5 shrink-0" />
                     {locationLabel(line.workLocation, line.workLocationOther)}
                   </span>
-                  <span className="tabular-nums text-slate-600">{line.totalHours}h</span>
-                  <span className="truncate text-slate-500" title={line.reason}>
-                    {line.reason || '—'}
-                  </span>
+                  <span className="whitespace-nowrap tabular-nums text-slate-700">{line.totalHours}h</span>
                 </li>
               ))}
             </ul>

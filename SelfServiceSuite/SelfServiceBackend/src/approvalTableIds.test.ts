@@ -33,6 +33,7 @@ import {
 } from './staffModules.js'
 import { soapFaultMessage } from './bcClient.js'
 import { correctionChanges, correctionLine } from './approvalCorrections.js'
+import { assertEmployeeLoginCredentials } from './auth.js'
 import {
   approverDocumentOutcome,
   buildApprovalTrail,
@@ -172,9 +173,10 @@ describe('Leave approval SOAP contract', () => {
     })
   })
 
-  it('treats a confirmed BC workflow as success after a late SOAP failure', () => {
+  it('treats a confirmed BC workflow as success after a late SOAP failure and rejects unconfirmed submissions', () => {
     assert.equal(leaveApprovalSubmissionAccepted(false, true), true)
-    assert.equal(leaveApprovalSubmissionAccepted(true, false), true)
+    assert.equal(leaveApprovalSubmissionAccepted(true, true), true)
+    assert.equal(leaveApprovalSubmissionAccepted(true, false), false)
     assert.equal(leaveApprovalSubmissionAccepted(false, false), false)
   })
 
@@ -3117,6 +3119,36 @@ describe('leave status is driven only by Business Central', () => {
     )
   })
 
+  it('shows Returned when the latest leave cycle was sent back for correction, and Pending Approval after resubmission', () => {
+    const cycle1 = '11111111-1111-1111-1111-111111111111'
+    const returnedEntries = [
+      {
+        EntryNo: 10,
+        Status: 'Rejected',
+        DocumentNo: 'LV-00009',
+        WorkflowStepInstanceID: cycle1,
+        Comment: '[RETURNED] Adjust flexible dates',
+      },
+      {
+        EntryNo: 11,
+        Status: 'Rejected',
+        DocumentNo: 'LV-00009',
+        WorkflowStepInstanceID: cycle1,
+      },
+    ]
+    assert.equal(
+      resolveLeaveStatus({ ApplicationCode: 'LV-00009', Status: 'Open' }, returnedEntries),
+      'Returned',
+    )
+    assert.equal(
+      resolveLeaveStatus(
+        { ApplicationCode: 'LV-00009', Status: 'Pending Approval' },
+        [...returnedEntries, { EntryNo: 12, Status: 'Open', DocumentNo: 'LV-00009' }],
+      ),
+      'Pending Approval',
+    )
+  })
+
   it('leaveIsPendingInBc reflects only Business Central data', () => {
     assert.equal(leaveIsPendingInBc({ Status: 'Open', ApprovalStatus: '' }, []), false)
     assert.equal(
@@ -3762,6 +3794,13 @@ describe('password reset email', () => {
     assert.match(passwordResetEmail('<b>x</b>', '1').message, /&lt;b&gt;x&lt;\/b&gt;/)
     assert.match(passwordResetEmail('  ', '1').message, /Dear Colleague,/)
   })
+
+  it('masks the employee inbox shown after a reset email is sent', async () => {
+    const { maskEmployeeEmail } = await import('./auth.js')
+    assert.equal(maskEmployeeEmail('abhishek@abhpartners.com'), 'a***@abhpartners.com')
+    assert.equal(maskEmployeeEmail('  a@x.com '), 'a***@x.com')
+    assert.equal(maskEmployeeEmail('not-an-email'), 'the email address on your employee profile')
+  })
 })
 
 describe('Advance Request without travel fields (ABH ESSP spec)', () => {
@@ -3802,6 +3841,15 @@ describe('Business Central unreachable', () => {
     assert.equal(error.status, 502)
     const other = new Error('Overtime request OTR-1 was not found.')
     assert.equal(bcConnectionError(other), other)
+  })
+
+  it('turns a SOAP timeout into a clear retry message', async () => {
+    const { bcConnectionError } = await import('./bcClient.js')
+    const raw = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })
+    const error = bcConnectionError(raw) as Error & { status?: number; code?: string }
+    assert.match(error.message, /did not answer in time/)
+    assert.equal(error.status, 503)
+    assert.equal(error.code, 'BC_TIMEOUT')
   })
 })
 
@@ -3979,5 +4027,44 @@ describe('Advance Request: approval cancelled but BC kept Pending Approval (UAT 
     )
     assert.equal(resolveModuleRequestStatus(header, 'staffClaim', cancelled), 'Pending Approval')
     assert.equal(resolveModuleRequestStatus(header, 'imprest', []), 'Pending Approval')
+  })
+})
+
+describe('Project worker initial ESSP login credentials (Password@123)', () => {
+  it('accepts initial Password@123 even when ChangedPassword is false and PortalPassword is empty or Password@123', async () => {
+    await assert.doesNotReject(() =>
+      assertEmployeeLoginCredentials(
+        { No: 'NID-EMN00006', Status: 'Active', ChangedPassword: false, Password: 'Password@123' },
+        'Password@123',
+      ),
+    )
+    await assert.doesNotReject(() =>
+      assertEmployeeLoginCredentials(
+        { No: 'NID-EMN00006', Status: 'Active', ChangedPassword: false, PortalPassword: 'Password@123' },
+        'Password@123',
+      ),
+    )
+  })
+
+  it('rejects wrong password with 401 and requires reset only when no password is set in BC', async () => {
+    await assert.rejects(
+      () =>
+        assertEmployeeLoginCredentials(
+          { No: 'NID-EMN00006', Status: 'Active', ChangedPassword: false, PortalPassword: 'Password@123' },
+          'WrongPass!1',
+        ),
+      (err: unknown) => (err as { status?: number; message?: string })?.status === 401,
+    )
+
+    await assert.rejects(
+      () =>
+        assertEmployeeLoginCredentials(
+          { No: 'NID-EMN00006', Status: 'Active', ChangedPassword: false },
+          'Password@123',
+        ),
+      (err: unknown) =>
+        (err as { status?: number; code?: string })?.status === 403 &&
+        (err as { code?: string })?.code === 'PASSWORD_RESET_REQUIRED',
+    )
   })
 })

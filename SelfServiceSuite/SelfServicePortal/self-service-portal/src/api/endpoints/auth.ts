@@ -1,9 +1,7 @@
 import {
   authGet,
   authPost,
-  clearApiBaseUrl,
   clearToken,
-  getApiBaseUrl,
   getToken,
   setApiBaseUrl,
   setToken,
@@ -88,6 +86,7 @@ function toEmployee(user: AuthUser): Employee {
     isHOD: roles.includes('hod') || Boolean(user.HOD),
     canApprove: Boolean(user.canApprove),
     userID: user.userID ?? '',
+    mustChangePassword: Boolean(user.mustChangePassword),
   }
 }
 
@@ -129,22 +128,19 @@ export async function registerRequest(input: RegisterInput): Promise<Employee> {
   return toEmployee(user)
 }
 
-async function withBcPasswordApi<T>(request: () => Promise<T>) {
-  const previousBaseUrl = getApiBaseUrl()
-  setApiBaseUrl(requireBcApiUrl())
-  try {
-    return await request()
-  } finally {
-    if (previousBaseUrl) setApiBaseUrl(previousBaseUrl)
-    else clearApiBaseUrl()
-  }
+/**
+ * Password reset is a portal route (`/api/auth/forgot-password`), the same backend as login.
+ * It must not be sent to VITE_BC_API_URL: that host is Business Central, which has no such route
+ * and answers with an empty 502 ("Business Central did not respond").
+ */
+function useApplicationAuthApi() {
+  setApiBaseUrl(requireApplicationApiUrl())
 }
 
 export async function requestPasswordReset(staffNo: string): Promise<string> {
-  return withBcPasswordApi(async () => {
-    const response = await authPost<{ message: string }>('/api/auth/forgot-password', { staffNo })
-    return response.message
-  })
+  useApplicationAuthApi()
+  const response = await authPost<{ message: string }>('/api/auth/forgot-password', { staffNo })
+  return response.message
 }
 
 export async function resetForgottenPassword(input: {
@@ -153,10 +149,9 @@ export async function resetForgottenPassword(input: {
   password: string
   passwordConfirmation: string
 }): Promise<string> {
-  return withBcPasswordApi(async () => {
-    const response = await authPost<{ message: string }>('/api/auth/reset-password', input)
-    return response.message
-  })
+  useApplicationAuthApi()
+  const response = await authPost<{ message: string }>('/api/auth/reset-password', input)
+  return response.message
 }
 
 export async function logoutRequest(): Promise<void> {
@@ -182,7 +177,15 @@ export async function fetchCurrentUser(): Promise<Employee | null> {
   }
 }
 
-export async function changePasswordRequest(currentPassword: string, newPassword: string): Promise<void> {
+export async function changePasswordRequest(
+  currentPassword: string,
+  newPassword: string,
+): Promise<Employee | null> {
   requireAuthApiUrl()
-  await authPost('/api/auth/change-password', { currentPassword, newPassword })
+  const response = await authPost<{ message?: string; user?: AuthUser; token?: string }>(
+    '/api/auth/change-password',
+    { currentPassword, newPassword },
+  )
+  if (response?.token) setToken(response.token)
+  return response?.user ? toEmployee(response.user) : null
 }

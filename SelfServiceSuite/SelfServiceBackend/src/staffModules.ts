@@ -10,6 +10,7 @@ import {
   soapMethodMissing as salaryAdvanceSoapMissing,
 } from './salaryAdvance.js'
 import { runStoreApprovalOnce, storeApprovalSubmissionComplete } from './storeApprovalSubmission.js'
+import { recordAdvanceDetailsLocally } from './advanceDetailsStore.js'
 import { Router, type Request, type Response, type NextFunction } from 'express'
 import { z } from 'zod'
 import {
@@ -787,6 +788,7 @@ const imprest: ModuleSpec = {
   afterSaveHeader: async ({ req, user, no }) => {
     if (!no) return
     const purposeCode = String(req.body?.purposeCode ?? req.body?.requestPurpose ?? '').trim()
+    const purposeLabel = String(req.body?.purposeLabel ?? req.body?.requestPurposeText ?? '').trim()
     const soapDate = (raw: unknown) => formatBcSoapDate(String(raw ?? '')) || '0001-01-01'
     const startDate = soapDate(req.body?.activityStartDate)
     const endDate = soapDate(req.body?.activityEndDate || req.body?.activityStartDate)
@@ -795,24 +797,43 @@ const imprest: ModuleSpec = {
       req.body?.justification ?? req.body?.requestJustification ?? '',
     )
       .trim()
-      .slice(0, 250)
+      .slice(0, 1000)
     const otherPurpose = String(req.body?.otherPurposeDetails ?? '').trim().slice(0, 250)
     const dateRequired = soapDate(req.body?.dateRequired)
+    recordAdvanceDetailsLocally(no, {
+      purposeCode,
+      purposeLabel,
+      otherPurposeDetails: otherPurpose,
+      requestJustification: justification,
+      activityLocation: location,
+      activityStartDate: startDate === '0001-01-01' ? '' : startDate,
+      activityEndDate: endDate === '0001-01-01' ? '' : endDate,
+      dateRequired: dateRequired === '0001-01-01' ? '' : dateRequired,
+    })
+    const detailsPayload = {
+      employeeNo: user.employeeNo,
+      docNo: no,
+      purposeCode,
+      otherPurposeDetails: otherPurpose,
+      requestJustification: justification,
+      activityLocation: location,
+      activityStartDate: startDate,
+      activityEndDate: endDate,
+      dateRequired,
+    }
 
     try {
-      await callSoapMethod('PortalAdvancePaymentDetails', {
-        employeeNo: user.employeeNo,
-        docNo: no,
-        purposeCode,
-        otherPurposeDetails: otherPurpose,
-        requestJustification: justification,
-        activityLocation: location,
-        activityStartDate: startDate,
-        activityEndDate: endDate,
-        dateRequired,
-      })
+      await callSoapMethod('PortalAdvancePaymentDetails', detailsPayload)
     } catch (error) {
-      if (!soapMethodMissing(error, 'PortalAdvancePaymentDetails')) {
+      if (justification.length > 250 && !soapMethodMissing(error, 'PortalAdvancePaymentDetails')) {
+        console.warn(
+          `[imprest] PortalAdvancePaymentDetails rejected >250 chars for ${no} (upgrade BC Request Justification to Text[1000]); retrying 250-char copy for BC while Portal keeps full 1000-char text`,
+        )
+        await callSoapMethod('PortalAdvancePaymentDetails', {
+          ...detailsPayload,
+          requestJustification: justification.slice(0, 250),
+        }).catch(() => undefined)
+      } else if (!soapMethodMissing(error, 'PortalAdvancePaymentDetails')) {
         console.warn(`[imprest] PortalAdvancePaymentDetails warning for ${no}:`, error)
       }
     }
@@ -2457,6 +2478,57 @@ export function portalAttachmentRequiredForModule(module: string) {
   // ABH's current policy makes attachments optional for purchase and store
   // requisitions. Claims retain their supporting-document requirement.
   return module === 'claim'
+}
+
+/**
+ * Whether any approval step on the request has already been Approved.
+ * Supports pre-approval attachment upload/replace/delete while Pending Approval
+ * (before the first approver approves) as well as Draft/Open/Returned.
+ */
+export function requestHasReceivedAnyApproval(
+  approvalSteps: Array<{ status?: unknown; approvedBy?: unknown; actorName?: unknown }> | undefined,
+  row?: ODataRecord | null,
+  module?: string,
+): boolean {
+  if (
+    Array.isArray(approvalSteps) &&
+    approvalSteps.some((step) => {
+      const s = String(step?.status ?? '').trim().toLowerCase()
+      return s === 'approved' || s === 'accepted'
+    })
+  ) {
+    return true
+  }
+  if (module === 'purchaseRequisition' && row) {
+    const lprStatus = String(row.ABHLPRStatus ?? row.ABH_LPR_Status ?? '').trim().toLowerCase()
+    const flowStage = String(row.ABHFlowStage ?? row.ABH_Flow_Stage ?? '').trim().toLowerCase()
+    if (
+      lprStatus.includes('pending finance') ||
+      lprStatus === 'approved' ||
+      flowStage === 'pending fad' ||
+      flowStage === 'ready for rfq' ||
+      Boolean(String(row.CreatedRFQNo ?? row.Created_RFQ_No ?? '').trim())
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export function canModifyAttachmentsBeforeApproval(
+  status: unknown,
+  approvalSteps: Array<{ status?: unknown; approvedBy?: unknown; actorName?: unknown }> | undefined,
+  row?: ODataRecord | null,
+  module?: string,
+): boolean {
+  const normalized = String(status ?? '').trim().toLowerCase()
+  if (normalized === 'draft' || normalized === 'open' || normalized === 'returned') {
+    return true
+  }
+  if (normalized === 'pending approval') {
+    return !requestHasReceivedAnyApproval(approvalSteps, row, module)
+  }
+  return false
 }
 
 /**

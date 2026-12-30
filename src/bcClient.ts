@@ -544,7 +544,30 @@ function decodeXml(value: string) {
  * as a bare "fetch failed", which the portal then showed as is. Say plainly that Business Central
  * could not be reached, with the network code, so users and IT know it is not the form.
  */
+function isBcTimeout(error: unknown) {
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current)
+    const name = 'name' in current ? String((current as { name?: unknown }).name ?? '') : ''
+    const code = 'code' in current ? String((current as { code?: unknown }).code ?? '') : ''
+    const message = current instanceof Error ? current.message : ''
+    if (name === 'TimeoutError' || name === 'AbortError' || code === 'ETIMEDOUT' || code === 'ABORT_ERR') {
+      return true
+    }
+    if (/aborted due to timeout|operation timed out/i.test(message)) return true
+    current = (current as { cause?: unknown }).cause
+  }
+  return false
+}
+
 export function bcConnectionError(error: unknown) {
+  if (isBcTimeout(error)) {
+    return Object.assign(
+      new Error('Business Central did not answer in time. Try again in a moment.'),
+      { status: 503, code: 'BC_TIMEOUT', cause: error },
+    )
+  }
   if (!(error instanceof TypeError) || !/fetch failed/i.test(error.message)) return error
   const cause = (error as { cause?: { code?: unknown; message?: unknown } }).cause
   const detail = String(cause?.code ?? cause?.message ?? '').trim()
@@ -563,8 +586,11 @@ export function soapFaultMessage(xml: string) {
 
 function soapFaultError(status: number, xml: string) {
   const fault = soapFaultMessage(xml)
+  const workflowDetail = fault
+    .replace(/^[\s\S]*?not supported by related approval workflow\.?\s*/i, '')
+    .trim()
   const friendlyFault = /not supported by related approval workflow/i.test(fault)
-    ? 'The Business Central approval workflow is not configured for this document type. Ask the BC administrator to enable it before requesting or cancelling approval.'
+    ? `The Business Central approval workflow is not configured or not enabled for this request.${workflowDetail ? ` (${workflowDetail})` : ' Ask the BC administrator to enable a matching workflow before requesting or cancelling approval.'}`
     : /Vendor Posting Group does not exist/i.test(fault)
       ? 'The Business Central vendor used by this requisition has no Vendor Posting Group. Ask the BC administrator to complete the vendor posting setup, then add the line again.'
     : /can't be evaluated into type Boolean/i.test(fault)
@@ -578,9 +604,9 @@ function soapFaultError(status: number, xml: string) {
           const match = fault.match(
             /length of the string is (\d+), but it must be less than or equal to (\d+).*Value:\s*(.+)$/i,
           )
-          const max = match?.[2] ?? '20'
+          const max = match?.[2] ?? '50'
           const value = match?.[3]?.trim() ?? 'that value'
-          return `A value from your employee profile is too long for Business Central (${value}). Ask HR to shorten the user ID, department, or dimension code to ${max} characters or less.`
+          return `A value provided is too long for Business Central (${value}). Maximum allowed length is ${max} characters.`
         })()
     : /No data found/i.test(fault)
       ? 'No leave allocation was found in Business Central for this leave type. Ask HR to allocate the type on your employee record, then generate the statement again.'
@@ -624,6 +650,8 @@ export async function callSoapMethod(
     url: config.BC_SOAP_CODEUNIT_URL,
     namespace: config.BC_SOAP_NAMESPACE,
   },
+  /** When set, abort a hung SOAP call (basic auth has no default timeout; NTLM curl does). */
+  timeoutMs?: number,
 ) {
   const body = soapEnvelope(methodName, params, endpoint.namespace)
   const headers = {
@@ -648,6 +676,7 @@ export async function callSoapMethod(
         url: endpoint.url,
         headers,
         body,
+        ...(timeoutMs ? { timeoutMs } : {}),
       })
       statusCode = response.statusCode
       if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -667,6 +696,7 @@ export async function callSoapMethod(
         ...authHeaders(),
       },
       body,
+      ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     })
 
     statusCode = response.status

@@ -4,12 +4,7 @@ setlocal
 cd /d "%~dp0..\.."
 
 if not exist ".env" (
-  call "%~dp0prepare-host-env.bat"
-)
-
-if not exist ".env" (
   echo ERROR: .env is missing in the SelfServiceBackend folder.
-  echo Copy deploy\windows\host.env.example to .env and edit it first.
   pause
   exit /b 1
 )

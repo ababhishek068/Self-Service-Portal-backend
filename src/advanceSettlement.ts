@@ -1,7 +1,19 @@
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { callSoapMethod } from './bcClient.js'
 import { parseSoapJson } from './localPurchaseFlow.js'
+import { soapMethodMissing } from './staffModules.js'
+import {
+  calculateReceiptWithholdingTax,
+  deleteStoredSettlementReceipt,
+  listStoredSettlementReceipts,
+  normalizeSettlementReceiptType,
+  summarizeReceiptWithholding,
+  upsertStoredSettlementReceipt,
+  type SettlementReceiptEntry,
+  type SettlementReceiptType,
+} from './withholdingTax.js'
 
 export type SettleableAdvance = {
   advanceNo: string
@@ -102,6 +114,23 @@ export type AdvanceSettlementContext = {
   supportsExpenseEntries: boolean
   /** BC 1.0.3.669: Option 1 (full with receipt) / Option 2 (with and without receipt) settlement. */
   supportsSettlementOptions: boolean
+  /** BC 1.0.3.723: the Finance Checker closes a posted settlement; settlement is done only after closing. */
+  supportsSettlementClosing: boolean
+  settlementDone: boolean
+  financeReview: 'waiting' | 'sentBack' | 'closed' | ''
+  financeClosedOn: string
+  /** BC 1.0.3.728: Settlement V2 additive keys. */
+  flowStage: string
+  linkedAdvancesTotal: number
+  linkedPvNos: string[]
+  /** Returned by Payables / Reviewer before posting so the originating employee can correct receipts & resubmit. */
+  returnedForCorrection?: boolean
+  returnComment?: string
+  returnedBy?: string
+  returnedAt?: string
+  /** Receipt-by-receipt entries & 3% WHT calculation summary. */
+  receipts?: SettlementReceiptEntry[]
+  whtSummary?: ReturnType<typeof summarizeReceiptWithholding>
   awaitingReceipt: AwaitingReceiptAdvance[]
   surrenderNo: string
   status: string
@@ -165,6 +194,73 @@ function outcomeKey(value: unknown): AdvanceSettlementContext['settlementOutcome
   return ''
 }
 
+function financeReviewKey(value: unknown): AdvanceSettlementContext['financeReview'] {
+  const key = str(value)
+  if (key === 'waiting' || key === 'sentBack' || key === 'closed') return key
+  const lower = key.toLowerCase()
+  if (lower.includes('checker') || lower === 'waiting') return 'waiting'
+  if (lower.includes('sent back') || lower === 'sentback') return 'sentBack'
+  if (lower === 'closed') return 'closed'
+  return ''
+}
+
+function parsePvNos(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map((v) => str(v)).filter(Boolean)
+  }
+  const text = str(value)
+  if (!text) return []
+  return text
+    .split(/[,;|]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function parseSettlementLines(value: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object')
+    .map((row) => {
+      const actualSpent = num(row.actualSpent ?? row.ActualSpent ?? row.grossAmount)
+      const receiptTypeRaw = row.receiptType ?? row.ReceiptType
+      const receiptType = receiptTypeRaw !== undefined && str(receiptTypeRaw) !== '' ? normalizeSettlementReceiptType(receiptTypeRaw) : undefined
+      const vatPercent = row.vatPercent !== undefined ? num(row.vatPercent) : row.vatRate !== undefined ? num(row.vatRate) : undefined
+      const hasVatOrType = receiptType !== undefined || vatPercent !== undefined
+      const calc = hasVatOrType && actualSpent > 0
+        ? calculateReceiptWithholdingTax({
+            receiptType: receiptType ?? 'Receipt with TIN No',
+            vatPercent: vatPercent ?? 0,
+            transactionType: row.purchaseCategory ?? row.transactionType ?? 'exempt',
+            grossAmount: actualSpent,
+          })
+        : null
+      const beforeVatAmount =
+        row.beforeVatAmount !== undefined
+          ? num(row.beforeVatAmount)
+          : calc
+            ? calc.beforeVatAmount
+            : actualSpent
+      const vatAmount =
+        row.vatAmount !== undefined ? num(row.vatAmount) : calc ? calc.vatAmount : 0
+      const includingTotal =
+        row.includingTotal !== undefined
+          ? num(row.includingTotal)
+          : calc
+            ? calc.includingTotal
+            : actualSpent
+      const taxRemark = str(row.taxRemark ?? row.TaxRemark) || (calc ? calc.ruleSummary : '')
+      return {
+        ...row,
+        ...(receiptType ? { receiptType } : {}),
+        beforeVatAmount,
+        vatPercent: vatPercent ?? calc?.vatPercent ?? 0,
+        vatAmount,
+        includingTotal,
+        ...(taxRemark ? { taxRemark } : {}),
+      }
+    })
+}
+
 export function parseAdvanceSettlementContext(returnValue: unknown): AdvanceSettlementContext {
   const raw = parseSoapJson(returnValue)
   const advances = Array.isArray(raw.settleableAdvances) ? raw.settleableAdvances : []
@@ -210,6 +306,17 @@ export function parseAdvanceSettlementContext(returnValue: unknown): AdvanceSett
     receiptAfterApproval: bool(raw.receiptAfterApproval),
     supportsExpenseEntries: bool(raw.supportsExpenseEntries),
     supportsSettlementOptions: bool(raw.supportsSettlementOptions),
+    supportsSettlementClosing: bool(raw.supportsSettlementClosing),
+    settlementDone: raw.settlementDone === undefined ? false : bool(raw.settlementDone),
+    financeReview: financeReviewKey(raw.financeReview),
+    financeClosedOn: str(raw.financeClosedOn),
+    flowStage: str(raw.flowStage),
+    linkedAdvancesTotal: num(raw.linkedAdvancesTotal),
+    linkedPvNos: parsePvNos(raw.linkedPvNos),
+    returnedForCorrection: bool(raw.returnedForCorrection),
+    returnComment: str(raw.returnComment),
+    returnedBy: str(raw.returnedBy),
+    returnedAt: str(raw.returnedAt),
     awaitingReceipt,
     surrenderNo: str(raw.surrenderNo),
     status: str(raw.status),
@@ -249,9 +356,7 @@ export function parseAdvanceSettlementContext(returnValue: unknown): AdvanceSett
           paymentDate: str(advanceRaw.paymentDate),
         }
       : undefined,
-    lines: Array.isArray(raw.lines)
-      ? (raw.lines.filter((row) => row && typeof row === 'object') as Array<Record<string, unknown>>)
-      : [],
+    lines: parseSettlementLines(raw.lines),
   }
 }
 
@@ -391,7 +496,391 @@ export async function getAdvanceSettlementContext(employeeNo: string, surrenderN
     // Non-fatal if reading local confirmations fails
   }
 
+  try {
+    const returnOverlay = surrenderNo ? getSettlementReturnOverlay(surrenderNo) : null
+    if (returnOverlay && returnOverlay.active && !context.returnedForCorrection) {
+      context.returnedForCorrection = true
+      context.returnComment = returnOverlay.comment
+      context.returnedBy = returnOverlay.returnedBy
+      context.returnedAt = returnOverlay.returnedAt
+    }
+
+    const bcReceipts: SettlementReceiptEntry[] = (context.lines ?? [])
+      .filter((line) =>
+        str(
+          line.receiptDate ||
+            line.vendorName ||
+            line.purchaseCategory ||
+            line.referenceNo ||
+            line.receiptType ||
+            line.beforeVatAmount ||
+            line.vatAmount,
+        ),
+      )
+      .map((line, index) => {
+        const amount = num(line.actualSpent ?? line.issuedAmount ?? 0)
+        const txType = str(line.purchaseCategory || 'exempt')
+        const vatPercent = line.vatPercent !== undefined ? num(line.vatPercent) : 0
+        const receiptType: SettlementReceiptType = line.receiptType
+          ? normalizeSettlementReceiptType(line.receiptType)
+          : 'Receipt with TIN No'
+        const calc = calculateReceiptWithholdingTax({
+          receiptType,
+          vatPercent,
+          transactionType: txType,
+          grossAmount: amount,
+        })
+        const entryNo = Number(line.lineNo ?? index + 1)
+        const beforeVatAmount =
+          line.beforeVatAmount !== undefined && num(line.beforeVatAmount) > 0
+            ? num(line.beforeVatAmount)
+            : calc.beforeVatAmount
+        const vatAmount =
+          line.vatAmount !== undefined ? num(line.vatAmount) : calc.vatAmount
+        const includingTotal =
+          line.includingTotal !== undefined && num(line.includingTotal) > 0
+            ? num(line.includingTotal)
+            : calc.includingTotal
+        return {
+          id: `bc-${entryNo}`,
+          entryNo,
+          surrenderNo: context.surrenderNo || surrenderNo,
+          receiptNo: str(line.referenceNo || line.cashReceiptNo || `LINE-${entryNo}`),
+          receiptDate: bcDate(line.receiptDate) || context.advance?.paymentDate || new Date().toISOString().slice(0, 10),
+          vendorName: str(line.vendorName || context.advance?.employeeName || 'Supplier / Payee'),
+          vendorTin: str(line.vendorTin),
+          receiptType: calc.receiptType,
+          transactionType: calc.transactionType,
+          description: str(line.expenseDescription || line.accountName),
+          grossAmount: calc.grossAmount,
+          beforeVatAmount,
+          vatPercent: calc.vatPercent,
+          vatAmount,
+          includingTotal,
+          thresholdAmount: calc.thresholdAmount,
+          whtEligible: line.whtApplicable !== undefined ? bool(line.whtApplicable) : calc.whtEligible,
+          whtRate: line.whtRate !== undefined ? num(line.whtRate) : calc.whtRate,
+          whtAmount: line.whtAmount !== undefined ? num(line.whtAmount) : calc.whtAmount,
+          netAmount: line.netAmount !== undefined ? num(line.netAmount) : calc.netAmount,
+          taxRemark: str(line.taxRemark) || calc.ruleSummary,
+          verifiedByFinance: bool(line.verifiedByFinance),
+          updatedAt: new Date().toISOString(),
+        }
+      })
+      .filter((row) => row.grossAmount > 0)
+
+    const localReceipts = surrenderNo ? listStoredSettlementReceipts(surrenderNo) : []
+    const receipts = localReceipts.length > 0 ? localReceipts : bcReceipts
+    context.receipts = receipts
+    context.whtSummary = summarizeReceiptWithholding(receipts)
+  } catch {
+    // Non-fatal if receipt enrichment fails
+  }
+
   return context
+}
+
+type SettlementReturnOverlay = {
+  surrenderNo: string
+  active: boolean
+  comment: string
+  returnedBy: string
+  returnedAt: string
+}
+
+function returnOverlayPath() {
+  const root =
+    process.env.PORTAL_DATA_DIR ||
+    process.env.PORTAL_DATA ||
+    path.join(process.cwd(), 'data')
+  return path.join(root, 'advance-settlement-returns.json')
+}
+
+function readReturnOverlays(): Record<string, SettlementReturnOverlay> {
+  try {
+    const file = returnOverlayPath()
+    if (!existsSync(file)) return {}
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, SettlementReturnOverlay>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeReturnOverlays(store: Record<string, SettlementReturnOverlay>) {
+  try {
+    const file = returnOverlayPath()
+    const dir = path.dirname(file)
+    if (!existsSync(dir)) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+    }
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8')
+    renameSync(tmp, file)
+  } catch {
+    // Non-fatal if disk overlay write fails
+  }
+}
+
+export function getSettlementReturnOverlay(surrenderNo: string): SettlementReturnOverlay | null {
+  const key = surrenderNo.trim().toUpperCase()
+  if (!key) return null
+  return readReturnOverlays()[key] ?? null
+}
+
+export async function clearSettlementReturnOverlay(surrenderNo: string) {
+  const key = surrenderNo.trim().toUpperCase()
+  if (!key) return
+  const store = readReturnOverlays()
+  if (!store[key]) return
+  store[key] = { ...store[key]!, active: false }
+  const file = returnOverlayPath()
+  await mkdir(path.dirname(file), { recursive: true })
+  writeReturnOverlays(store)
+}
+
+export async function returnAdvanceSettlementForCorrection(input: {
+  surrenderNo: string
+  comment: string
+  actorUserId: string
+  actorName: string
+}) {
+  const surrenderNo = input.surrenderNo.trim().toUpperCase()
+  const comment = input.comment.trim()
+  if (!surrenderNo) throw Object.assign(new Error('Settlement document number is required.'), { status: 422 })
+  if (comment.length < 3) {
+    throw Object.assign(new Error('Specify the reason for returning this settlement (at least 3 characters).'), { status: 422 })
+  }
+
+  let bcNative = false
+  let refreshedContext: AdvanceSettlementContext | undefined
+  try {
+    const res = await callSoapMethod('PortalAdvanceSettlementReturn', {
+      surrenderNo,
+      commentText: comment.slice(0, 250),
+      actorUserID: input.actorUserId,
+    })
+    bcNative = true
+    if (res.returnValue) {
+      const parsed = parseAdvanceSettlementContext(res.returnValue)
+      if (parsed.surrenderNo) refreshedContext = parsed
+    }
+  } catch (error) {
+    if (!soapMethodMissing(error, 'PortalAdvanceSettlementReturn')) {
+      throw error
+    }
+  }
+
+  const now = new Date().toISOString()
+  const store = readReturnOverlays()
+  store[surrenderNo] = {
+    surrenderNo,
+    active: !bcNative,
+    comment,
+    returnedBy: input.actorName || input.actorUserId,
+    returnedAt: now,
+  }
+  const file = returnOverlayPath()
+  await mkdir(path.dirname(file), { recursive: true })
+  writeReturnOverlays(store)
+
+  return {
+    ok: true,
+    surrenderNo,
+    bcNative,
+    returnedForCorrection: true,
+    returnComment: comment,
+    returnedBy: input.actorName || input.actorUserId,
+    returnedAt: now,
+    ...(refreshedContext ? { context: refreshedContext } : {}),
+  }
+}
+
+function bcV2MissingError(method: string) {
+  return Object.assign(
+    new Error(`Settlement V2 step (${method}) needs Business Central 1.0.3.728 or newer. Ask the BC administrator to publish it.`),
+    { status: 501, code: 'BC_728_REQUIRED' },
+  )
+}
+
+/** BC 1.0.3.728: Initiator submits draft/returned settlement to OD / Logistics. */
+export async function submitSettlementToOd(surrenderNo: string, actorUserID: string) {
+  const docNo = surrenderNo.trim().toUpperCase()
+  if (!docNo) throw Object.assign(new Error('Settlement document number is required.'), { status: 422 })
+  try {
+    await callSoapMethod('PortalSettlementSubmitToOd', { surrenderNo: docNo, actorUserID })
+  } catch (error) {
+    if (soapMethodMissing(error, 'PortalSettlementSubmitToOd')) throw bcV2MissingError('PortalSettlementSubmitToOd')
+    throw error
+  }
+  await clearSettlementReturnOverlay(docNo).catch(() => null)
+  return { ok: true, surrenderNo: docNo }
+}
+
+/** BC 1.0.3.728: OD / Logistics sends summary & Per Diem back to Initiator for confirmation. */
+export async function sendSettlementSummaryFromOd(surrenderNo: string, actorUserID: string) {
+  const docNo = surrenderNo.trim().toUpperCase()
+  if (!docNo) throw Object.assign(new Error('Settlement document number is required.'), { status: 422 })
+  try {
+    await callSoapMethod('PortalSettlementOdSendSummary', { surrenderNo: docNo, actorUserID })
+  } catch (error) {
+    if (soapMethodMissing(error, 'PortalSettlementOdSendSummary')) throw bcV2MissingError('PortalSettlementOdSendSummary')
+    throw error
+  }
+  return { ok: true, surrenderNo: docNo }
+}
+
+/** BC 1.0.3.728: Initiator confirms OD's prepared Summary & Per Diem. */
+export async function confirmSettlementSummaryByInitiator(surrenderNo: string, actorUserID: string) {
+  const docNo = surrenderNo.trim().toUpperCase()
+  if (!docNo) throw Object.assign(new Error('Settlement document number is required.'), { status: 422 })
+  try {
+    await callSoapMethod('PortalSettlementConfirmSummary', { surrenderNo: docNo, actorUserID })
+  } catch (error) {
+    if (soapMethodMissing(error, 'PortalSettlementConfirmSummary')) throw bcV2MissingError('PortalSettlementConfirmSummary')
+    throw error
+  }
+  return { ok: true, surrenderNo: docNo }
+}
+
+/** BC 1.0.3.728: Checker / Director / FD / COO approves the active settlement step. */
+export async function approveSettlementV2Step(surrenderNo: string, actorUserID: string) {
+  const docNo = surrenderNo.trim().toUpperCase()
+  if (!docNo) throw Object.assign(new Error('Settlement document number is required.'), { status: 422 })
+  try {
+    await callSoapMethod('PortalSettlementApproveStep', { surrenderNo: docNo, actorUserID })
+  } catch (error) {
+    if (soapMethodMissing(error, 'PortalSettlementApproveStep')) throw bcV2MissingError('PortalSettlementApproveStep')
+    throw error
+  }
+  return { ok: true, surrenderNo: docNo }
+}
+
+/** BC 1.0.3.728: Link another advance request / PV into a settlement (for multi-advance reconciliation). */
+export async function linkAdvanceToSettlement(surrenderNo: string, advanceNo: string) {
+  const docNo = surrenderNo.trim().toUpperCase()
+  const advNo = advanceNo.trim().toUpperCase()
+  if (!docNo || !advNo) {
+    throw Object.assign(new Error('Settlement document number and Advance number are required.'), { status: 422 })
+  }
+  try {
+    await callSoapMethod('PortalSettlementLinkAdvance', { surrenderNo: docNo, advanceNo: advNo })
+  } catch (error) {
+    if (soapMethodMissing(error, 'PortalSettlementLinkAdvance')) throw bcV2MissingError('PortalSettlementLinkAdvance')
+    throw error
+  }
+  return { ok: true, surrenderNo: docNo, advanceNo: advNo }
+}
+
+/** BC 1.0.3.728: OD / Logistics generates Per Diem lines on the settlement. */
+export async function generateSettlementPerDiem(input: {
+  surrenderNo: string
+  fromPlace: string
+  toPlace: string
+  startDateText: string
+  endDateText: string
+  dailyRate: number
+}) {
+  const docNo = input.surrenderNo.trim().toUpperCase()
+  const fromPlace = input.fromPlace.trim()
+  const toPlace = input.toPlace.trim()
+  const startDateText = input.startDateText.trim()
+  const endDateText = input.endDateText.trim()
+  const dailyRate = Number(input.dailyRate || 0)
+  if (!docNo) throw Object.assign(new Error('Settlement document number is required.'), { status: 422 })
+  if (!fromPlace || !toPlace) throw Object.assign(new Error('From Place and To Place are required.'), { status: 422 })
+  if (!startDateText || !endDateText) throw Object.assign(new Error('Start and End dates are required.'), { status: 422 })
+  if (endDateText < startDateText) throw Object.assign(new Error('End date must be on or after Start date.'), { status: 422 })
+  if (!(dailyRate > 0)) throw Object.assign(new Error('Daily Per Diem rate must be greater than zero.'), { status: 422 })
+  try {
+    await callSoapMethod('PortalSettlementGeneratePerDiem', {
+      surrenderNo: docNo,
+      fromPlace,
+      toPlace,
+      startDateText,
+      endDateText,
+      dailyRate,
+    })
+  } catch (error) {
+    if (soapMethodMissing(error, 'PortalSettlementGeneratePerDiem')) {
+      throw bcV2MissingError('PortalSettlementGeneratePerDiem')
+    }
+    throw error
+  }
+  return { ok: true, surrenderNo: docNo }
+}
+
+export async function saveAdvanceSettlementReceipt(input: {
+  id?: string
+  entryNo?: number
+  surrenderNo: string
+  receiptNo: string
+  receiptDate: string
+  vendorName: string
+  vendorTin?: string
+  receiptType?: unknown
+  vatPercent?: number
+  transactionType: unknown
+  description: string
+  grossAmount: number
+  taxRemark?: string
+  verifiedByFinance?: boolean
+  verifiedBy?: string
+  recordedBy?: string
+}) {
+  const calc = calculateReceiptWithholdingTax({
+    receiptType: input.receiptType,
+    vatPercent: input.vatPercent,
+    transactionType: input.transactionType,
+    grossAmount: input.grossAmount,
+  })
+  let bcEntryNo = input.entryNo ?? 0
+  try {
+    const res = await callSoapMethod('PortalAdvanceSettlementSaveReceipt', {
+      surrenderNo: input.surrenderNo.trim(),
+      entryNo: bcEntryNo,
+      receiptNo: input.receiptNo.trim().slice(0, 50),
+      receiptDateText: input.receiptDate.trim(),
+      vendorName: input.vendorName.trim().slice(0, 100),
+      vendorTin: String(input.vendorTin ?? '').trim().slice(0, 20),
+      purchaseCategory: calc.transactionType === 'goods' ? 1 : calc.transactionType === 'services' ? 2 : 3,
+      expenseDescription: input.description.trim().slice(0, 250),
+      grossAmount: calc.grossAmount,
+    })
+    const parsedNo = Number(res.returnValue ?? 0)
+    if (Number.isFinite(parsedNo) && parsedNo > 0) bcEntryNo = parsedNo
+  } catch (error) {
+    if (!soapMethodMissing(error, 'PortalAdvanceSettlementSaveReceipt')) {
+      throw error
+    }
+  }
+
+  const receipts = upsertStoredSettlementReceipt({
+    ...input,
+    entryNo: bcEntryNo || input.entryNo,
+  })
+  return {
+    receipts,
+    whtSummary: summarizeReceiptWithholding(receipts),
+  }
+}
+
+export async function removeAdvanceSettlementReceipt(surrenderNo: string, receiptId: string) {
+  const bcEntryMatch = /^bc-(\d+)$/i.exec(receiptId)
+  const numericEntry = bcEntryMatch ? Number(bcEntryMatch[1]) : Number(receiptId)
+  if (Number.isFinite(numericEntry) && numericEntry > 0) {
+    await callSoapMethod('PortalAdvanceSettlementDeleteReceipt', {
+      surrenderNo: surrenderNo.trim(),
+      entryNo: numericEntry,
+    }).catch((error) => {
+      if (!soapMethodMissing(error, 'PortalAdvanceSettlementDeleteReceipt')) throw error
+    })
+  }
+  const receipts = deleteStoredSettlementReceipt(surrenderNo, receiptId)
+  return {
+    receipts,
+    whtSummary: summarizeReceiptWithholding(receipts),
+  }
 }
 
 export async function saveAdvanceSettlementDetails(input: {

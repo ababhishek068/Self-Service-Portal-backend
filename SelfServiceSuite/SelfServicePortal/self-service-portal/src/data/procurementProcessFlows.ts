@@ -64,9 +64,9 @@ export const purchaseRequisitionProcess: ProcurementProcessStep[] = [
     phase: '4',
     heading: 'Purchase Order',
     icon: 'order',
-    owner: 'Procurement → Operations Manager → FAD',
+    owner: 'Procurement → Operations Manager → Finance → FAD',
     action:
-      'Procurement creates the PO from the winning quote (the PO totals the quoted amount). The Operations Manager approves the PO, then FAD approves it.',
+      'Procurement creates the PO from the winning quote (the PO totals the quoted amount). The Operations Manager and Finance review the PO, then FAD approves it and chooses Pay after delivery or Pay before delivery (advance).',
     portal: true,
     erp: true,
   },
@@ -74,9 +74,9 @@ export const purchaseRequisitionProcess: ProcurementProcessStep[] = [
     phase: '5',
     heading: 'Goods Receiving (GRN) & Issue',
     icon: 'receiving',
-    owner: 'Store Keeper → Requester',
+    owner: 'Store Manager → Store Keeper → Requester',
     action:
-      'The Store Keeper prepares the local receive and posts the GRN into the store, then uses Issue after LPR receive (GIV). The requester confirms receipt.',
+      'The Store Manager assigns the receiving store. The Store Keeper prepares the local receive and posts the GRN into the store, then uses Issue after LPR receive (GIV). On Pay before delivery, GRN happens after the Cashier pays the advance PV.',
     portal: true,
     erp: true,
   },
@@ -84,9 +84,9 @@ export const purchaseRequisitionProcess: ProcurementProcessStep[] = [
     phase: '6',
     heading: 'Invoice & Payment',
     icon: 'payment',
-    owner: 'Procurement → Operations Manager → Finance → FAD → Finance',
+    owner: 'Procurement → Operations Manager → Finance → FAD → Cashier → COO',
     action:
-      'Procurement records the vendor invoice. The Operations Manager approves it, Finance verifies PO + GRN + invoice, F&A (FAD) approves the payment, and Finance pays the vendor from the chosen bank and closes the LPR.',
+      'Pay after delivery: Procurement records the vendor invoice after GRN, Operations Manager approves, Finance verifies PO + GRN + invoice, FAD approves payment, and Finance pays and closes the LPR. Pay before delivery: Procurement enters the supplier advance invoice, Operations Manager / Finance / FAD approve, the Cashier posts the advance and creates the PV, COO approves the PV, the Cashier pays it, then after GRN Finance posts the final invoice (advance deducted) or records any supplier refund.',
     portal: true,
     erp: true,
   },
@@ -94,7 +94,8 @@ export const purchaseRequisitionProcess: ProcurementProcessStep[] = [
 
 export const ABH_PURCHASE_REQUEST_PROCESS_FLOWS = [
   'LPR (Procurement Officer) → Operations Manager → FAD → RFQ → Operations Manager → Vendor Quotes → Evaluation (Operations Manager, Technical if required) → FAD Final Supplier',
-  'PO → Operations Manager → FAD → Store Keeper GRN → Issue to Requester (GIV) → Invoice → Operations Manager → Finance Verify → F&A Payment Approval → Pay & Close',
+  'Pay after delivery: PO → Ops → Finance → FAD → Store Assign → GRN & GIV → Invoice → Ops → Finance Verify → FAD Payment → Finance Pay & Close',
+  'Pay before delivery: PO → Ops → Finance → FAD (Pay before delivery) → Advance Invoice → Ops → Finance → FAD → Cashier Create PV → COO Approve PV → Cashier Pay PV → GRN & GIV → Finance Final Invoice (or Supplier Refund)',
 ] as const
 
 /** ABH Store Requisition Process — as on the BC store pages (meeting 20 Oct 2026). */

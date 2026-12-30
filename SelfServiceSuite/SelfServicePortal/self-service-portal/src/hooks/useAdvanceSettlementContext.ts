@@ -39,6 +39,29 @@ export function settlementOptionTotal(option: string, receipted: number, nonRece
   return Math.round(((receipted || 0) + (option === 'option2' ? nonReceipted || 0 : 0)) * 100) / 100
 }
 
+/**
+ * Computes authoritative reconciliation figures. Whenever individual receipts have been added under
+ * Receipt-by-Receipt Details, their gross sum drives Supported Expenses (with receipt), Total Actual
+ * Expenditure, and Remaining Balance — so Section 3 always matches the actual receipts (e.g. 20k + 12k = 32k).
+ */
+export function reconciledSettlementTotals(ctx: AdvanceSettlementContext) {
+  const option = ctx.settlementOption ?? 'option1'
+  const receiptsList = ctx.receipts ?? []
+  const receiptCount = receiptsList.length
+  const receiptsSum =
+    Math.round(receiptsList.reduce((sum, r) => sum + (Number(r.grossAmount) || 0), 0) * 100) / 100
+  const hasReceipts = receiptCount > 0 && receiptsSum > 0
+  const receipted = hasReceipts ? receiptsSum : ctx.receiptedAmount ?? 0
+  const nonReceipted = option === 'option2' ? ctx.nonReceiptedAmount ?? 0 : 0
+  const total = ctx.supportsSettlementOptions
+    ? settlementOptionTotal(option, receipted, nonReceipted)
+    : hasReceipts
+      ? receiptsSum
+      : ctx.totalActualExpenses
+  const balance = Math.round((ctx.totalAdvanceReceived - total) * 100) / 100
+  return { option, hasReceipts, receiptCount, receiptsSum, receipted, nonReceipted, total, balance }
+}
+
 export function sameAmount(left: number, right: number) {
   return Math.abs((left || 0) - (right || 0)) < 0.005
 }
@@ -49,27 +72,42 @@ export function sameAmount(left: number, right: number) {
  */
 export function settlementMissing(ctx: AdvanceSettlementContext, documents?: number) {
   const missing: string[] = []
+  const recon = reconciledSettlementTotals(ctx)
   if (ctx.supportsSettlementOptions) {
-    const option = ctx.settlementOption ?? 'option1'
-    const receipted = ctx.receiptedAmount ?? 0
-    const nonReceipted = ctx.nonReceiptedAmount ?? 0
-    const total = settlementOptionTotal(option, receipted, nonReceipted)
-    const balance = Math.round((ctx.totalAdvanceReceived - total) * 100) / 100
+    const { option, receipted, nonReceipted, total, balance } = recon
+    // Always derive outcome from numeric balance when expenses are entered so stale BC flags
+    // can never trigger Additional Claim when expenses are below the advance.
     const effectiveOutcome =
-      ctx.settlementOutcome || (balance > 0.005 ? 'refundDue' : balance < -0.005 ? 'additionalClaim' : 'fullySettled')
+      total > 0
+        ? balance > 0.005
+          ? 'refundDue'
+          : balance < -0.005
+            ? 'additionalClaim'
+            : 'fullySettled'
+        : ctx.settlementOutcome || 'fullySettled'
 
     if (!(receipted > 0)) missing.push('the saved expense entry of the settlement option')
     else if (option === 'option2' && !(nonReceipted > 0)) missing.push('the expense amount without receipt')
-    if (!String(ctx.settlementReceiptNo ?? '').trim()) missing.push('the receipt / reference number')
+    const hasReceiptEntries = (ctx.receipts?.length ?? 0) > 0
+    if (!String(ctx.settlementReceiptNo ?? '').trim() && !hasReceiptEntries) {
+      missing.push('at least one individual receipt entry')
+    }
     if (documents !== undefined && documents < 1) missing.push('the receipt or supporting document')
     if (effectiveOutcome === 'refundDue') {
-      const refundAmt = ctx.refundAmount || Math.abs(balance) || ctx.settlementBalance
+      const refundAmt = Math.max(0, balance > 0.005 ? balance : ctx.refundAmount || ctx.settlementBalance)
+      const exceedsLimit = refundAmt > 5000
       const isPayLater =
-        (ctx.refundSettlementOption === 'payLater' || ctx.refundPaymentReference === 'PENDING_REPAYMENT') &&
-        refundAmt < 5000
-      if (!isPayLater) {
+        !exceedsLimit &&
+        (ctx.refundSettlementOption === 'payLater' || ctx.refundPaymentReference === 'PENDING_REPAYMENT')
+      if (exceedsLimit && (!ctx.refundDate || !ctx.refundPaymentReference.trim() || ctx.refundPaymentReference === 'PENDING_REPAYMENT')) {
+        missing.push(
+          `full repayment details (remaining balance ETB ${refundAmt.toLocaleString()} exceeds the ETB 5,000 limit)`,
+        )
+      } else if (!isPayLater) {
         if (!ctx.refundDate) missing.push('the repayment date')
-        if (!ctx.refundPaymentReference.trim()) missing.push('the payment receipt / reference')
+        if (!ctx.refundPaymentReference.trim() || ctx.refundPaymentReference === 'PENDING_REPAYMENT') {
+          missing.push('the payment receipt / reference')
+        }
       }
     }
     if (effectiveOutcome === 'additionalClaim' && ctx.additionalClaimJustification.trim().length < 3) {
@@ -79,17 +117,30 @@ export function settlementMissing(ctx: AdvanceSettlementContext, documents?: num
     return missing
   }
   if (!(ctx.totalActualExpenses > 0)) missing.push('at least one actual expense amount')
+  const generalBalance = Math.round((ctx.totalAdvanceReceived - ctx.totalActualExpenses) * 100) / 100
   const generalOutcome =
-    ctx.settlementOutcome ||
-    (ctx.settlementBalance > 0.005 ? 'refundDue' : ctx.settlementBalance < -0.005 ? 'additionalClaim' : 'fullySettled')
+    ctx.totalActualExpenses > 0
+      ? generalBalance > 0.005
+        ? 'refundDue'
+        : generalBalance < -0.005
+          ? 'additionalClaim'
+          : 'fullySettled'
+      : ctx.settlementOutcome || 'fullySettled'
   if (generalOutcome === 'refundDue') {
-    const refundAmt = ctx.refundAmount || Math.abs(ctx.settlementBalance)
+    const refundAmt = Math.max(0, generalBalance > 0.005 ? generalBalance : ctx.refundAmount || ctx.settlementBalance)
+    const exceedsLimit = refundAmt > 5000
     const isPayLater =
-      (ctx.refundSettlementOption === 'payLater' || ctx.refundPaymentReference === 'PENDING_REPAYMENT') &&
-      refundAmt < 5000
-    if (!isPayLater) {
+      !exceedsLimit &&
+      (ctx.refundSettlementOption === 'payLater' || ctx.refundPaymentReference === 'PENDING_REPAYMENT')
+    if (exceedsLimit && (!ctx.refundDate || !ctx.refundPaymentReference.trim() || ctx.refundPaymentReference === 'PENDING_REPAYMENT')) {
+      missing.push(
+        `full repayment details (remaining balance ETB ${refundAmt.toLocaleString()} exceeds the ETB 5,000 limit)`,
+      )
+    } else if (!isPayLater) {
       if (!ctx.refundDate) missing.push('the repayment date')
-      if (!ctx.refundPaymentReference.trim()) missing.push('the payment receipt / reference')
+      if (!ctx.refundPaymentReference.trim() || ctx.refundPaymentReference === 'PENDING_REPAYMENT') {
+        missing.push('the payment receipt / reference')
+      }
     }
   }
   if (generalOutcome === 'additionalClaim' && ctx.additionalClaimJustification.trim().length < 3) {

@@ -1,4 +1,5 @@
 import { createPortal } from 'react-dom'
+import type { ReactNode } from 'react'
 import { AlertTriangle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 
@@ -7,6 +8,7 @@ interface ConfirmDialogProps {
   title: string
   description: string
   confirmLabel?: string
+  children?: ReactNode
   onConfirm: () => void
   onCancel: () => void
 }
@@ -16,6 +18,7 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel = 'Confirm',
+  children,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -30,11 +33,12 @@ export function ConfirmDialog({
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-50">
             <AlertTriangle className="h-5 w-5 text-amber-600" />
           </div>
-          <div>
+          <div className="min-w-0 flex-1">
             <h2 className="text-lg font-semibold text-slate-950">{title}</h2>
             <p className="mt-1 text-sm text-slate-600">{description}</p>
           </div>
         </div>
+        {children ? <div className="mt-4">{children}</div> : null}
         <div className="mt-5 flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onCancel}>
             Cancel

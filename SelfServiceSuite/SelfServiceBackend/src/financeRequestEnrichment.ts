@@ -2,6 +2,7 @@ import type { AuthUser } from './auth.js'
 import type { ODataRecord } from './bcClient.js'
 import { fetchEmployeeCustomerAccountNo, fetchEmployeeRecordFast } from './employeeProfile.js'
 import { mapEmployee, type PortalModuleKey } from './erpMappings.js'
+import { getAdvanceDetailsLocally } from './advanceDetailsStore.js'
 import { getAdvanceReceiptConfirmationLocally, isAdvanceReceiptConfirmedLocally } from './advanceSettlement.js'
 
 const FINANCE_DETAIL_MODULES = new Set<PortalModuleKey>([
@@ -231,6 +232,44 @@ export function enrichFinanceHeaderRow(
 
   if (module === 'imprest') {
     const docNo = text(enriched, ['No', 'No_', 'DocumentNo', 'Document_No'])
+    if (docNo) {
+      const savedDetails = getAdvanceDetailsLocally(docNo)
+      if (savedDetails) {
+        const bcJust = text(enriched, ['RequestJustification', 'Request_Justification', 'requestJustification'])
+        if (savedDetails.requestJustification && savedDetails.requestJustification.length > bcJust.length) {
+          enriched.RequestJustification = savedDetails.requestJustification
+          enriched.Request_Justification = savedDetails.requestJustification
+        }
+        if (savedDetails.purposeCode && !text(enriched, ['RequestPurposeCode', 'Request_Purpose_Code'])) {
+          enriched.RequestPurposeCode = savedDetails.purposeCode
+          enriched.Request_Purpose_Code = savedDetails.purposeCode
+        }
+        if (savedDetails.purposeLabel && !text(enriched, ['RequestPurposeText', 'Request_Purpose_Text'])) {
+          enriched.RequestPurposeText = savedDetails.purposeLabel
+          enriched.Request_Purpose_Text = savedDetails.purposeLabel
+        }
+        if (savedDetails.otherPurposeDetails && !text(enriched, ['OtherPurposeDetails', 'Other_Purpose_Details'])) {
+          enriched.OtherPurposeDetails = savedDetails.otherPurposeDetails
+          enriched.Other_Purpose_Details = savedDetails.otherPurposeDetails
+        }
+        if (savedDetails.activityLocation && !text(enriched, ['ActivityLocation', 'Activity_Location'])) {
+          enriched.ActivityLocation = savedDetails.activityLocation
+          enriched.Activity_Location = savedDetails.activityLocation
+        }
+        if (savedDetails.activityStartDate && !text(enriched, ['ActivityStartDate', 'Activity_Start_Date'])) {
+          enriched.ActivityStartDate = savedDetails.activityStartDate
+          enriched.Activity_Start_Date = savedDetails.activityStartDate
+        }
+        if (savedDetails.activityEndDate && !text(enriched, ['ActivityEndDate', 'Activity_End_Date'])) {
+          enriched.ActivityEndDate = savedDetails.activityEndDate
+          enriched.Activity_End_Date = savedDetails.activityEndDate
+        }
+        if (savedDetails.dateRequired && !text(enriched, ['DateRequired', 'Date_Required'])) {
+          enriched.DateRequired = savedDetails.dateRequired
+          enriched.Date_Required = savedDetails.dateRequired
+        }
+      }
+    }
     if (docNo && isAdvanceReceiptConfirmedLocally(docNo)) {
       enriched.ReceiptConfirmed = true
       enriched.Receipt_Confirmed = true

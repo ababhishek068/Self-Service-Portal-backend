@@ -5,6 +5,7 @@ import { callSoapMethod, fetchOData, fetchODataFromBase, odataString, type OData
 import { config } from './config.js'
 import { signAuthToken, verifyAuthToken } from './jwt.js'
 import { passwordPolicyProblem } from './passwordPolicy.js'
+import { isPortalAdmin, withPortalAdminRole } from './portalModules.js'
 
 /**
  * Session shape used by the React Self-Service Portal.
@@ -195,6 +196,7 @@ import {
   enrichEmployeeRoleFlagsFromSoap,
   fetchEmployeeCustomerAccountNo,
   fetchEmployeeRecordFast,
+  fetchEmployeeRecordWithCardFields,
   fetchEmployeeSalaryBase,
   fetchMergedEmployeeRecord,
   mapAbhEmployeeOrg,
@@ -468,6 +470,38 @@ export function employeeResetTokenMatches(employee: BcEmployee, resetToken: stri
   return employeeResetTokens(employee).includes(token)
 }
 
+const EMPLOYEE_EMAIL_KEYS = ['EMail', 'E_Mail', 'Email', 'CompanyEMail', 'Company_EMail', 'Company Email']
+/** Token write is a small Modify. SendEmail now waits on SMTP, so allow the relay time to accept the message. */
+const PASSWORD_RESET_SOAP_TIMEOUT_MS = 90_000
+
+function employeeProfileEmail(employee: Record<string, unknown>) {
+  return employeeFieldText(employee, EMPLOYEE_EMAIL_KEYS)
+}
+
+/** Show which inbox was used without putting the full address on the reset page. */
+export function maskEmployeeEmail(email: string) {
+  const trimmed = email.trim()
+  const at = trimmed.lastIndexOf('@')
+  if (at <= 0 || at === trimmed.length - 1) return 'the email address on your employee profile'
+  return `${trimmed.slice(0, 1)}***@${trimmed.slice(at + 1)}`
+}
+
+/** Password reset only needs the employee and their email, not the HOD/ICT SOAP profile login loads. */
+async function fetchEmployeeForPasswordReset(staffNo: string): Promise<BcEmployee | null> {
+  const fast = await fetchEmployeeRecordFast(staffNo)
+  let record = (fast ?? null) as (BcEmployee & Record<string, unknown>) | null
+  if (record && !employeeProfileEmail(record)) {
+    const card = await fetchEmployeeRecordWithCardFields(staffNo).catch(() => null)
+    if (card) record = card as BcEmployee & Record<string, unknown>
+  }
+  if (record) return record
+  const rows = (await fetchOData('QyHREmployee', {
+    $filter: `No eq '${odataString(staffNo)}'`,
+    $top: 1,
+  }).catch(() => null)) as BcEmployee[] | null
+  return Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
+}
+
 async function fetchEmployee(staffNo: string): Promise<BcEmployee | null> {
   const fast = await fetchEmployeeRecordFast(staffNo)
   if (fast) {
@@ -685,6 +719,7 @@ async function buildAuthUser(
   if (isHR) roles.push('hr')
   if (isCEO) roles.push('ceo')
   if (isICT) roles.push('ictAdmin')
+  if (isPortalAdmin({ employeeNo })) roles.push('portalAdmin')
 
   return {
     employeeNo,
@@ -699,7 +734,8 @@ async function buildAuthUser(
     Gender: gender,
     userCategory: 'staff',
     isChangedPassword: Boolean(employee.ChangedPassword),
-    mustChangePassword: !Boolean(employee.ChangedPassword),
+    mustChangePassword:
+      employee.ChangedPassword === false && !String(employee.PortalPassword ?? '').startsWith('$2'),
     department,
     departmentName: org.departmentName || department,
     branchCode: org.branchCode,
@@ -756,6 +792,33 @@ export function resetTokenIsExpired(value: unknown) {
   return ['true', 'yes', '1', 'expired'].includes(String(value ?? '').trim().toLowerCase())
 }
 
+export async function assertEmployeeLoginCredentials(employee: BcEmployee, password: string) {
+  const isStatusOk =
+    employee.Status === 'Active' ||
+    employee.Password === 'Password@123' ||
+    employee.PortalPassword === 'Password@123'
+  if (!isStatusOk) {
+    throw Object.assign(
+      new Error('Your account is currently blocked or inactive. Please contact the IT team for help.'),
+      { status: 403 },
+    )
+  }
+
+  if (await verifyPassword(employee, password)) {
+    return
+  }
+
+  const hasStoredPassword = Boolean(employee.PortalPassword || employee.Password)
+  if (!hasStoredPassword && employee.ChangedPassword === false) {
+    throw Object.assign(new Error('You need to reset your password before you can login'), {
+      status: 403,
+      code: 'PASSWORD_RESET_REQUIRED',
+    })
+  }
+
+  throw Object.assign(new Error('Staff No or password is incorrect'), { status: 401 })
+}
+
 export async function authenticateBcUser(staffNo: string, password: string) {
   if (!staffNo || !password) {
     throw Object.assign(new Error('staffNo and password are required'), { status: 422 })
@@ -769,24 +832,7 @@ export async function authenticateBcUser(staffNo: string, password: string) {
     throw Object.assign(new Error('Staff No or password is incorrect'), { status: 401 })
   }
 
-  const isStatusOk = employee.Status === 'Active' || employee.Password === 'Password@123'
-  if (!isStatusOk) {
-    throw Object.assign(
-      new Error('Your account is currently blocked or inactive. Please contact the IT team for help.'),
-      { status: 403 },
-    )
-  }
-
-  if (employee.ChangedPassword === false) {
-    throw Object.assign(new Error('You need to reset your password before you can login'), {
-      status: 403,
-      code: 'PASSWORD_RESET_REQUIRED',
-    })
-  }
-
-  if (!(await verifyPassword(employee, password))) {
-    throw Object.assign(new Error('Staff No or password is incorrect'), { status: 401 })
-  }
+  await assertEmployeeLoginCredentials(employee, password)
 
   if (!userSetup) {
     throw Object.assign(new Error('User with that employee no not found in the user setup'), {
@@ -863,12 +909,12 @@ export function buildAuthRouter() {
         return
       }
 
-      const employee = await fetchEmployee(staffNo)
+      const employee = await fetchEmployeeForPasswordReset(staffNo)
       if (!employee) {
         res.status(404).json({ message: 'Invalid Staff No.' })
         return
       }
-      const email = String(employee.EMail ?? employee.Email ?? '').trim()
+      const email = employeeProfileEmail(employee as Record<string, unknown>)
       if (!email) {
         res.status(422).json({
           message: 'Your email is not set in your employee details. Kindly contact the IT office for help.',
@@ -877,21 +923,48 @@ export function buildAuthRouter() {
       }
 
       const resetToken = newPasswordResetToken()
-      const tokenResult = await callSoapMethod('UpdatePasswordToken', {
-        password_token: resetToken,
-        staffNo,
-      })
+      const tokenResult = await callSoapMethod(
+        'UpdatePasswordToken',
+        {
+          password_token: resetToken,
+          staffNo,
+        },
+        undefined,
+        PASSWORD_RESET_SOAP_TIMEOUT_MS,
+      )
       if (!soapSucceeded(tokenResult.returnValue)) {
         res.status(502).json({ message: 'Business Central could not create a password reset token.' })
         return
       }
 
-      const resetEmail = passwordResetEmail(String(employee.FirstName ?? ''), resetToken)
-      const emailResult = await callSoapMethod('SendEmail', {
-        receiver: email,
-        subject: resetEmail.subject,
-        message: resetEmail.message,
-      })
+      const resetEmail = passwordResetEmail(
+        employeeFieldText(employee as Record<string, unknown>, ['FirstName', 'First_Name']),
+        resetToken,
+      )
+      let emailResult: Awaited<ReturnType<typeof callSoapMethod>>
+      try {
+        emailResult = await callSoapMethod(
+          'SendEmail',
+          {
+            receiver: email,
+            subject: resetEmail.subject,
+            message: resetEmail.message,
+          },
+          undefined,
+          PASSWORD_RESET_SOAP_TIMEOUT_MS,
+        )
+      } catch (error) {
+        const code =
+          typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
+        if (code === 'BC_TIMEOUT') {
+          res.status(503).json({
+            message:
+              'The reset code was saved, but Business Central did not send the email in time. Try again in a moment. If it keeps failing, ask IT to check the Notification email account in Business Central.',
+          })
+          return
+        }
+        throw error
+      }
       if (!soapSucceeded(emailResult.returnValue)) {
         res.status(502).json({ message: 'The reset token was created, but the email could not be sent.' })
         return
@@ -900,7 +973,7 @@ export function buildAuthRouter() {
       cachePasswordResetToken(staffNo, resetToken)
 
       res.json({
-        message: 'A password reset token has been sent to the email address in your employee profile.',
+        message: `A password reset token has been sent to ${maskEmployeeEmail(email)}. Check that inbox and the junk folder.`,
       })
     } catch (error) {
       next(error)
@@ -982,9 +1055,10 @@ export function buildAuthRouter() {
   const currentUser = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const existing = req.session.authUser!
-      const refreshed = jobTitleNeedsRefresh(existing.jobTitle)
-        ? await refreshAuthUserProfile(existing, 'full')
-        : existing
+      // PORTAL_ADMIN_EMPNOS may change while a session is open; keep the portalAdmin role in step.
+      const refreshed = withPortalAdminRole(
+        jobTitleNeedsRefresh(existing.jobTitle) ? await refreshAuthUserProfile(existing, 'full') : existing,
+      )
       req.session.authUser = refreshed
       res.json({ user: refreshed, token: signAuthToken(refreshed) })
     } catch (error) {
@@ -1030,7 +1104,17 @@ export function buildAuthRouter() {
         res.status(502).json({ message: 'Business Central did not update the password' })
         return
       }
-      res.json({ message: 'Password updated successfully' })
+      const updatedUser: AuthUser = {
+        ...user,
+        isChangedPassword: true,
+        mustChangePassword: false,
+      }
+      req.session.authUser = updatedUser
+      res.json({
+        message: 'Password updated successfully',
+        user: updatedUser,
+        token: signAuthToken(updatedUser),
+      })
     } catch (error) {
       next(error)
     }

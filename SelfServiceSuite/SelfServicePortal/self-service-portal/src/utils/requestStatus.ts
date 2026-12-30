@@ -97,9 +97,68 @@ export function approvalStepsSummary(steps: ApprovalStep[]) {
   return who ? `Latest: ${latest.status} · ${who}` : `Latest: ${latest.status}`
 }
 
-/** Lines and attachments can be deleted only before approval submission. */
-export function canDeleteRequestItems(status: string | undefined, module?: string) {
-  return isEditableRequestStatus(status, module)
+/** Lines can be deleted only before approval submission; attachments can be modified before any approval step is Approved. */
+export function hasReceivedAnyApproval(request?: {
+  status?: string
+  approvalSteps?: ApprovalStep[]
+  payload?: Record<string, unknown>
+  requestType?: string
+}) {
+  if (!request) return false
+  if (
+    Array.isArray(request.approvalSteps) &&
+    request.approvalSteps.some((step) => {
+      const s = String(step?.status ?? '').trim().toLowerCase()
+      return s === 'approved' || s === 'accepted'
+    })
+  ) {
+    return true
+  }
+  if (request.requestType === 'purchaseRequisition' && request.payload) {
+    const lprStatus = String(request.payload.ABHLPRStatus ?? request.payload.ABH_LPR_Status ?? '').trim().toLowerCase()
+    const flowStage = String(request.payload.ABHFlowStage ?? request.payload.ABH_Flow_Stage ?? '').trim().toLowerCase()
+    if (
+      lprStatus.includes('pending finance') ||
+      lprStatus === 'approved' ||
+      flowStage === 'pending fad' ||
+      flowStage === 'ready for rfq' ||
+      Boolean(String(request.payload.CreatedRFQNo ?? request.payload.Created_RFQ_No ?? '').trim())
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+export function canModifyRequestAttachments(
+  request?: {
+    status?: string
+    approvalSteps?: ApprovalStep[]
+    payload?: Record<string, unknown>
+    requestType?: string
+  },
+  module?: string,
+) {
+  if (!request) return false
+  const effectiveStatus = editingStatus(request)
+  if (isEditableRequestStatus(effectiveStatus, module ?? request.requestType)) return true
+  const normalized = String(effectiveStatus ?? request.status ?? '').trim().toLowerCase()
+  if (normalized === 'returned') return true
+  if (normalized === 'pending approval') return !hasReceivedAnyApproval(request)
+  return false
+}
+
+export function canDeleteRequestItems(
+  statusOrRequest:
+    | string
+    | { status?: string; approvalSteps?: ApprovalStep[]; payload?: Record<string, unknown>; requestType?: string }
+    | undefined,
+  module?: string,
+) {
+  if (typeof statusOrRequest === 'object' && statusOrRequest !== null) {
+    return canModifyRequestAttachments(statusOrRequest, module)
+  }
+  return isEditableRequestStatus(statusOrRequest, module)
 }
 
 /** Modules that support permanent document delete via DeletePortalDraftDocument / leave delete. */
@@ -107,22 +166,44 @@ export const DOCUMENT_DELETE_MODULES = new Set([
   'leave',
   'imprest',
   'imprestSurrender',
+  'imprest-surrender',
   'staffClaim',
+  'claim',
   'pettyCash',
+  'petty-cash',
   'pettyCashReplenishment',
+  'petty-cash-replenishment',
   'purchaseRequisition',
+  'purchase-requisition',
   'storeRequisition',
+  'store-requisition',
   'fuelRequest',
+  'fuel',
   'maintenance',
   'transport',
   'transferOrder',
+  'transfer-order',
   'training',
   'salaryAdvance',
+  'salary-advance',
   'gatePass',
+  'gate-pass',
 ])
 
-/** Whole-document delete: Draft/Open/New, plus Cancelled/Rejected cleanup. */
-export function canDeleteDocumentDraft(status: string | undefined, module?: string) {
+/** Whole-document delete: Draft/Open/New, plus Cancelled/Rejected cleanup, never for Store-linked LPRs. */
+export function canDeleteDocumentDraft(
+  status: string | undefined,
+  module?: string,
+  requestOrPayload?: { canDelete?: boolean; payload?: Record<string, unknown> } | Record<string, unknown>,
+) {
+  if (requestOrPayload) {
+    const rec = requestOrPayload as { canDelete?: unknown; payload?: Record<string, unknown>; LocalPurchaseFromStore?: unknown }
+    if (rec.canDelete === false) return false
+    const payload = rec.payload ?? (rec as Record<string, unknown>)
+    if (payload.canDelete === false || payload.LocalPurchaseFromStore === true || rec.LocalPurchaseFromStore === true) {
+      return false
+    }
+  }
   if (module && !DOCUMENT_DELETE_MODULES.has(module) && module !== 'leave') return false
   // Store must follow the same safe lifecycle as Leave: a pending approval is
   // cancelled first, which reopens the BC header, and only that editable draft
@@ -136,9 +217,18 @@ export function canDeleteDocumentDraft(status: string | undefined, module?: stri
   return normalized === 'cancelled' || normalized === 'canceled' || normalized === 'rejected'
 }
 
-/** Upload attachments only while the header is still editable (Draft/Open). Locked after approval submission. */
-export function canUploadRequestAttachments(status: string | undefined, module?: string) {
-  return isEditableRequestStatus(status, module)
+/** Upload/replace/delete attachments while Draft/Open/Returned, or Pending Approval before any approval step is Approved. */
+export function canUploadRequestAttachments(
+  statusOrRequest:
+    | string
+    | { status?: string; approvalSteps?: ApprovalStep[]; payload?: Record<string, unknown>; requestType?: string }
+    | undefined,
+  module?: string,
+) {
+  if (typeof statusOrRequest === 'object' && statusOrRequest !== null) {
+    return canModifyRequestAttachments(statusOrRequest, module)
+  }
+  return isEditableRequestStatus(statusOrRequest, module)
 }
 
 /** Portal modules whose BC document types accept UploadDocumentAttachment (see staffModules). */

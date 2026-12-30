@@ -37,7 +37,7 @@ import {
   type EndpointConfig,
 } from '@/api/endpoints/requestEndpoint'
 import { formatCurrency, formatDate } from '@/utils/formatters'
-import { approvalHistorySteps, canDeleteDocumentDraft, canDeleteRequestItems, canRequestApproval, canUploadRequestAttachments, editingStatus, isEditableRequestStatus, PORTAL_ATTACHMENT_MODULES, sentBackInfo, shouldShowApprovalHistory } from '@/utils/requestStatus'
+import { approvalHistorySteps, canDeleteDocumentDraft, canModifyRequestAttachments, canRequestApproval, editingStatus, isEditableRequestStatus, PORTAL_ATTACHMENT_MODULES, sentBackInfo, shouldShowApprovalHistory } from '@/utils/requestStatus'
 import type { Attachment, PortalRequest } from '@/types/erp.types'
 
 type BasicFieldType = 'text' | 'number' | 'date' | 'textarea' | 'select' | 'checkbox' | 'files'
@@ -610,7 +610,7 @@ export function RequestFormPage({
                     Cancel
                   </Button>
                 ) : null}
-                {canDeleteDocumentDraft(row.status, moduleConfig.module) ? (
+                {canDeleteDocumentDraft(row.status, moduleConfig.module, row) ? (
                   <Button
                     type="button"
                     variant="ghost"
@@ -713,7 +713,7 @@ export function RequestFormPage({
                       Cancel
                     </Button>
                   ) : null}
-                  {canDeleteDocumentDraft(selected.status, moduleConfig.module) ? (
+                  {canDeleteDocumentDraft(selected.status, moduleConfig.module, selected) ? (
                     <Button
                       type="button"
                       variant="destructive"
@@ -809,8 +809,10 @@ export function RequestFormPage({
                   <RequestAttachments
                     requestId={selected.id}
                     attachments={selected.attachments}
-                    canUpload={canUploadRequestAttachments(editingStatus(selected))}
-                    canDelete={canDeleteRequestItems(editingStatus(selected))}
+                    attachmentHistory={selected.attachmentHistory}
+                    canUpload={canModifyRequestAttachments(selected, moduleConfig.module)}
+                    canDelete={canModifyRequestAttachments(selected, moduleConfig.module)}
+                    canReplace={canModifyRequestAttachments(selected, moduleConfig.module)}
                     onUpdated={() => {
                       void refreshLists()
                       void detailQuery.refetch()

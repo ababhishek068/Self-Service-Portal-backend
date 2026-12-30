@@ -134,6 +134,15 @@ const envSchema = z.object({
   ICT_OVERRIDE_EMPNOS: csvList,
   /** Explicit HR portal administrators when the employee department/title is not usable. */
   HR_OVERRIDE_EMPNOS: csvList,
+  /** Employee Nos allowed to open ESSP Administration (module on/off switches + module audit log). */
+  PORTAL_ADMIN_EMPNOS: csvList,
+  /**
+   * Folder for portal data such as module settings and the module audit log. Blank uses
+   * %ProgramData%\ABH-Portal (module settings under port-<PORT>) on Windows, ./data elsewhere.
+   */
+  PORTAL_DATA_DIR: z.string().optional().default(''),
+  /** How often open portal sessions re-read module visibility (seconds). */
+  PORTAL_MODULES_REFRESH_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
   /** BC department codes/names that grant HR policy administration. */
   HR_DEPARTMENT_CODES: z
     .string()

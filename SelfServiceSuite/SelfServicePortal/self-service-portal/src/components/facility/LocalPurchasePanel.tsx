@@ -1,4 +1,5 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, ClipboardList, FileText, PackageCheck, Receipt, ShoppingCart, Truck } from 'lucide-react'
 import { useConfirm } from '@/components/feedback/ConfirmProvider'
@@ -8,19 +9,24 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import {
+  deleteLocalPurchaseQuoteAttachment,
   getLocalPurchaseBankAccounts,
   getLocalPurchaseState,
   getLocalPurchaseVendors,
   getLprPaymentOptions,
+  replaceLocalPurchaseQuoteAttachment,
   runLocalPurchaseAction,
   uploadLocalPurchaseQuoteAttachment,
+  uploadLprRfqAttachment,
   upsertLocalPurchaseVendorQuote,
   type LocalPurchaseNextAction,
   type LocalPurchaseVendorQuote,
+  type VendorQuoteAttachment,
 } from '@/api/endpoints/requestEndpoint'
 import { useLocalPurchaseAccess } from '@/hooks/useLocalPurchaseAccess'
 import { LprCommentDialog } from '@/components/facility/LprCommentDialog'
 import { LprDraftLineEditor } from '@/components/facility/LprDraftLineEditor'
+import { LprRfqAttachments } from '@/components/facility/LprRfqAttachments'
 import type { PortalRequest } from '@/types/erp.types'
 import { readFileAsBase64 } from '@/utils/readFileAsBase64'
 import { StatusNotice } from '@/components/feedback/StatusNotice'
@@ -60,11 +66,16 @@ const INLINE_ACTIONS = new Set([
 const STORE_MANAGER_ACTIONS = new Set(['ASSIGN_STORE', 'SET_RECEIVE_ITEM', 'CONFIRM_STORE'])
 const RETURN_ACTIONS = new Set([
   'REJECT_LPR',
+  'CANCEL_LPR',
+  'DELETE_LPR',
   'SEND_BACK_LPR',
+  'SEND_BACK_LPR_TO_STORE',
   'SEND_BACK_RFQ',
   'REJECT_RFQ',
+  'CANCEL_RFQ',
   'SEND_BACK_PO',
   'REJECT_PO',
+  'CANCEL_PO',
   'SEND_BACK_INVOICE',
 ])
 
@@ -77,6 +88,7 @@ const ROLE_LABELS: Record<string, string> = {
   fad: 'FAD',
   finance: 'Finance',
   financeChecker: 'Finance Checker',
+  cashier: 'Cashier',
   technical: 'Technical',
   ceo: 'CEO',
   auditor: 'Auditor',
@@ -241,6 +253,7 @@ function scrollToDoc(id: string) {
  * is not live in BC yet, or when the document is not a Local LPR.
  */
 export function LocalPurchasePanel({ request, fallback }: { request: PortalRequest; fallback: ReactNode }) {
+  const navigate = useNavigate()
   const toast = useToast()
   const confirm = useConfirm()
   const queryClient = useQueryClient()
@@ -249,8 +262,11 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
   const [commentAction, setCommentAction] = useState<LocalPurchaseNextAction | null>(null)
   // The vendor quote line a Change Winner (FAD) is for, kept while FAD writes the reason.
   const [commentLinkedNo, setCommentLinkedNo] = useState('')
+  const [commentAttachment, setCommentAttachment] = useState<File | null>(null)
   const [storeCardOpen, setStoreCardOpen] = useState(false)
   const [vendorInvoiceNo, setVendorInvoiceNo] = useState('')
+  const [advanceInvoiceAmount, setAdvanceInvoiceAmount] = useState('')
+  const [payBeforeDelivery, setPayBeforeDelivery] = useState(false)
   const [bankAccountNo, setBankAccountNo] = useState('')
   const access = useLocalPurchaseAccess()
   const stateQuery = useQuery({
@@ -303,13 +319,65 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
     onSuccess: refresh,
   })
   const attachMutation = useMutation({
-    mutationFn: ({ lineNo, file, rfqNo }: { lineNo: number; file: File; rfqNo: string }) =>
+    mutationFn: ({
+      lineNo,
+      file,
+      rfqNo,
+      documentKind,
+    }: {
+      lineNo: number
+      file: File
+      rfqNo: string
+      documentKind: 'financial' | 'technical'
+    }) =>
       readFileAsBase64(file).then((contentBase64) =>
         uploadLocalPurchaseQuoteAttachment(request.id, lineNo, {
           rfqNo,
           fileName: file.name,
           contentBase64,
-          description: `Vendor quote — ${file.name}`,
+          documentKind,
+          description:
+            documentKind === 'technical'
+              ? `Supporting Technical Document — ${file.name}`
+              : `Financial Quotation — ${file.name}`,
+        }),
+      ),
+    onSuccess: refresh,
+  })
+  const deleteQuoteAttachmentMutation = useMutation({
+    mutationFn: ({
+      lineNo,
+      rfqNo,
+      attachmentId,
+    }: {
+      lineNo: number
+      rfqNo: string
+      attachmentId: string
+    }) => deleteLocalPurchaseQuoteAttachment(request.id, lineNo, rfqNo, attachmentId),
+    onSuccess: refresh,
+  })
+  const replaceQuoteAttachmentMutation = useMutation({
+    mutationFn: ({
+      lineNo,
+      attachment,
+      file,
+      rfqNo,
+    }: {
+      lineNo: number
+      attachment: VendorQuoteAttachment
+      file: File
+      rfqNo: string
+    }) =>
+      readFileAsBase64(file).then((contentBase64) =>
+        replaceLocalPurchaseQuoteAttachment(request.id, lineNo, attachment.id, {
+          rfqNo,
+          fileName: file.name,
+          contentBase64,
+          documentKind: attachment.category,
+          description:
+            attachment.category === 'technical'
+              ? `Supporting Technical Document — ${file.name}`
+              : `Financial Quotation — ${file.name}`,
         }),
       ),
     onSuccess: refresh,
@@ -326,7 +394,12 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
   const isLocalFlow = Boolean(text(lpr?.flowStage) || rfq || po)
   if (stateQuery.isError || !state || !isLocalFlow) return <>{fallback}</>
 
-  const busy = actionMutation.isPending || quoteMutation.isPending || attachMutation.isPending
+  const busy =
+    actionMutation.isPending ||
+    quoteMutation.isPending ||
+    attachMutation.isPending ||
+    deleteQuoteAttachmentMutation.isPending ||
+    replaceQuoteAttachmentMutation.isPending
   const nextActions = state.nextActions
   const allowed = (code: string) => nextActions.some((action) => action.actionCode === code && action.allowed)
   const ribbon = nextActions.filter((action) => action.allowed && !INLINE_ACTIONS.has(action.actionCode))
@@ -340,13 +413,23 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
   )
   const issueAfterLpr = nextActions.find((action) => action.actionCode === 'ISSUE_AFTER_LPR')
   const updateLprLine = nextActions.find((action) => action.actionCode === 'UPDATE_LPR_LINE' && action.allowed)
-  // A comment is a must only to send back, reject, recommend (Technical) or change the winner;
-  // a routine approval still opens the box, as its confirmation, and the comment may stay empty.
+  // Comments are required only when sending back, rejecting, submitting technical review,
+  // or changing the winning quote. Routine approvals go straight to a confirmation prompt,
+  // except APPROVE_PO_FAD which opens the dialog solely to choose the payment mode.
   const needsComment = (action: LocalPurchaseNextAction) =>
     Boolean(action.commentRequired) || action.actionCode === 'SUBMIT_TECHNICAL_REVIEW'
-  const asksComment = (action: LocalPurchaseNextAction) => needsComment(action) || Boolean(action.commentOptional)
-  const needsVendorInvoiceNo = ribbon.some((action) => action.actionCode === 'CREATE_LOCAL_INVOICE')
-  const needsBank = ribbon.some((action) => action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT')
+  const asksComment = (action: LocalPurchaseNextAction) =>
+    needsComment(action) || Boolean(action.commentOptional) || action.actionCode === 'APPROVE_PO_FAD'
+  const needsVendorInvoiceNo = ribbon.some((action) =>
+    ['CREATE_LOCAL_INVOICE', 'SUBMIT_ADVANCE_INVOICE', 'RESUBMIT_ADVANCE_INVOICE'].includes(action.actionCode),
+  )
+  const isAdvanceInvoiceAction = ribbon.some((action) =>
+    ['SUBMIT_ADVANCE_INVOICE', 'RESUBMIT_ADVANCE_INVOICE'].includes(action.actionCode),
+  )
+  const isRefundCloseAction = ribbon.some((action) => action.actionCode === 'CLOSE_ADVANCE_WITH_REFUND')
+  const needsBank = ribbon.some(
+    (action) => action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT' || action.actionCode === 'CLOSE_ADVANCE_WITH_REFUND',
+  )
   const bankOptions = (bankQuery.data?.bankAccounts ?? []).map((bank) => ({
     value: bank.no,
     label: [bank.no, bank.name, bank.currencyCode].filter(Boolean).join(' — '),
@@ -359,14 +442,20 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
   const receipts = state.chain.receipts ?? []
   const fadSelectWinner = allowed('SELECT_WINNER_FAD')
   const canEditQuotes = allowed('UPSERT_VENDOR_QUOTE')
+  const hidePricing = state.hidePricing === true
+  const canUploadRfqDocs =
+    (access.roles.includes('technical') && text(rfq?.flowStage).toUpperCase() === 'PENDING TECHNICAL') ||
+    access.roles.some((role) => role === 'procurement' || role === 'projectProcurement' || role === 'operationsManager')
 
   const run = async (
     action: LocalPurchaseNextAction,
     extra: { linkedDocumentNo?: string; commented?: boolean } = {},
   ) => {
-    // Approve, send back and reject open the comment box first; it is the confirmation too.
+    // Only comment-required actions and PO FAD payment-mode selection open the dialog first.
     if (asksComment(action) && !extra.commented) {
       setActionComment('')
+      setPayBeforeDelivery(false)
+      setCommentAttachment(null)
       setCommentLinkedNo(extra.linkedDocumentNo ?? '')
       setCommentAction(action)
       return
@@ -388,12 +477,25 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
         return
       }
     }
-    if (action.actionCode === 'CREATE_LOCAL_INVOICE' && !vendorInvoiceNo.trim()) {
+    const isAdvanceInv = action.actionCode === 'SUBMIT_ADVANCE_INVOICE' || action.actionCode === 'RESUBMIT_ADVANCE_INVOICE'
+    const effectiveInvoiceNo = (vendorInvoiceNo.trim() || (isAdvanceInv ? text(po?.advanceVendorInvoiceNo) : '')).trim()
+    if ((action.actionCode === 'CREATE_LOCAL_INVOICE' || isAdvanceInv) && !effectiveInvoiceNo) {
       toast.error('Enter the real Vendor Invoice No. from the supplier invoice.', 'Vendor Invoice No. required')
       return
     }
-    if (action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT' && !bankAccountNo) {
-      toast.error('Choose the bank account this payment is made from.', 'Bank account required')
+    const rawAdvAmt = advanceInvoiceAmount.trim()
+    const parsedAdvAmt = rawAdvAmt ? Number(rawAdvAmt) : 0
+    if (isAdvanceInv && rawAdvAmt && (!Number.isFinite(parsedAdvAmt) || parsedAdvAmt <= 0)) {
+      toast.error('Enter a valid positive amount (or leave blank to use the PO total including VAT).', 'Invalid amount')
+      return
+    }
+    if ((action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT' || action.actionCode === 'CLOSE_ADVANCE_WITH_REFUND') && !bankAccountNo) {
+      toast.error(
+        action.actionCode === 'CLOSE_ADVANCE_WITH_REFUND'
+          ? 'Choose the bank account that received the supplier refund.'
+          : 'Choose the bank account this payment is made from.',
+        'Bank account required',
+      )
       return
     }
     const yes =
@@ -401,30 +503,52 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
       (await confirm({
         title: action.label,
         message:
-          action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT'
-            ? `${action.label} on ${action.documentNo} from bank ${bankAccountNo}?`
-            : `${action.label} on ${action.documentNo}?`,
-        confirmLabel: action.label,
+          action.actionCode === 'DELETE_LPR'
+            ? `Permanently delete draft Purchase Requisition ${action.documentNo}? This cannot be undone.`
+            : action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT'
+              ? `${action.label} on ${action.documentNo} from bank ${bankAccountNo}?`
+              : action.actionCode === 'CLOSE_ADVANCE_WITH_REFUND'
+                ? `${action.label} on ${action.documentNo} into bank ${bankAccountNo}?`
+                : `${action.label} on ${action.documentNo}?`,
+        confirmLabel: action.actionCode === 'DELETE_LPR' ? 'Delete Draft' : action.label,
+        ...(action.actionCode === 'DELETE_LPR' ? { tone: 'danger' as const } : {}),
       }))
     if (!yes) return
     try {
+      if (action.actionCode === 'SUBMIT_TECHNICAL_REVIEW' && commentAttachment && rfqNo) {
+        const contentBase64 = await readFileAsBase64(commentAttachment)
+        await uploadLprRfqAttachment(request.id, {
+          rfqNo,
+          fileName: commentAttachment.name,
+          contentBase64,
+          description: `Technical Evaluation — ${commentAttachment.name}`,
+        })
+        await queryClient.invalidateQueries({ queryKey: ['local-purchase', request.id, 'rfq-attachments', rfqNo] })
+      }
       const response = await actionMutation.mutateAsync({
         actionCode: action.actionCode,
         documentNo: action.documentNo,
         linkedDocumentNo: extra.linkedDocumentNo ?? '',
         actionComment: comment,
         payload:
-          action.actionCode === 'CREATE_LOCAL_INVOICE'
-            ? { vendorInvoiceNo: vendorInvoiceNo.trim() }
-            : action.actionCode === 'SUBMIT_TECHNICAL_REVIEW'
-              ? { technicalComment: comment }
-              : action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT'
-                ? { bankAccountNo }
-                : undefined,
+          action.actionCode === 'APPROVE_PO_FAD'
+            ? { payBeforeDelivery }
+            : isAdvanceInv
+              ? { vendorInvoiceNo: effectiveInvoiceNo, ...(parsedAdvAmt > 0 ? { amount: parsedAdvAmt } : {}) }
+              : action.actionCode === 'CREATE_LOCAL_INVOICE'
+                ? { vendorInvoiceNo: effectiveInvoiceNo }
+                : action.actionCode === 'SUBMIT_TECHNICAL_REVIEW'
+                  ? { technicalComment: comment }
+                  : action.actionCode === 'CLOSE_LPR_AFTER_PAYMENT' || action.actionCode === 'CLOSE_ADVANCE_WITH_REFUND'
+                    ? { bankAccountNo }
+                    : undefined,
       })
       setActionComment('')
       setCommentAction(null)
+      setCommentAttachment(null)
+      setPayBeforeDelivery(false)
       setVendorInvoiceNo('')
+      setAdvanceInvoiceAmount('')
       setBankAccountNo('')
       const resultNo = text(response.result?.resultNo)
       toast.success(
@@ -438,12 +562,45 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
               ? `Winner approved on ${action.documentNo}. Business Central created the Purchase Order as a draft: Procurement completes it, then submits it to the Operations Manager.`
             : action.actionCode === 'SUBMIT_PO_OPS'
               ? `PO ${action.documentNo} submitted to the Operations Manager for approval.`
+            : action.actionCode === 'APPROVE_PO_FAD'
+              ? payBeforeDelivery
+                ? `PO ${action.documentNo} approved (Pay before delivery). Next: Procurement enters the supplier advance invoice, and the Store Manager assigns the store.`
+                : `PO ${action.documentNo} approved (Pay after delivery).`
+            : action.actionCode === 'CREATE_ADVANCE_PV'
+              ? `Advance Payment Voucher ${resultNo || ''} created. Next: COO approves the PV and the Cashier posts it in Business Central.`
+            : action.actionCode === 'POST_ADVANCE_FINAL_INVOICE'
+              ? `Final invoice ${resultNo || ''} posted (advance deducted).`
+            : action.actionCode === 'CLOSE_ADVANCE_WITH_REFUND'
+              ? `Supplier refund recorded and LPR ${action.documentNo} closed.`
+            : action.actionCode === 'SEND_BACK_LPR_TO_STORE'
+              ? `LPR ${action.documentNo} returned to Store Manager. Notifications sent and audit history recorded.`
+            : action.actionCode === 'RESUBMIT_LPR_FROM_STORE'
+              ? `LPR ${action.documentNo} resubmitted to Procurement Officer.`
+            : action.actionCode === 'DELETE_LPR'
+              ? `Draft Purchase Requisition ${action.documentNo} deleted.`
+            : action.actionCode === 'CANCEL_LPR'
+              ? `Purchase Requisition ${action.documentNo} cancelled.`
+            : action.actionCode === 'CANCEL_RFQ'
+              ? `Local RFQ ${action.documentNo} cancelled.`
+            : action.actionCode === 'CANCEL_PO'
+              ? `Local PO ${action.documentNo} cancelled.`
             : resultNo && resultNo !== action.documentNo
             ? `${action.label} — ${resultNo}`
             : `${action.label} completed.`,
       )
+      if (action.actionCode === 'DELETE_LPR') {
+        navigate('/facility/purchase-requisition', { replace: true })
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Action failed', action.label)
+      const msg = error instanceof Error ? error.message : 'Action failed'
+      if (!extra.commented && /\b(comment|reason)\b/i.test(msg)) {
+        setActionComment('')
+        setCommentLinkedNo(extra.linkedDocumentNo ?? '')
+        setCommentAction({ ...action, commentRequired: true })
+        toast.info(msg, 'Comment required')
+        return
+      }
+      toast.error(msg, action.label)
     }
   }
 
@@ -462,11 +619,19 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
     }
   }
 
-  const attach = async (quote: LocalPurchaseVendorQuote, file: File | undefined) => {
+  const attach = async (
+    quote: LocalPurchaseVendorQuote,
+    file: File | undefined,
+    documentKind: 'financial' | 'technical',
+  ) => {
     if (!file) return
     try {
-      await attachMutation.mutateAsync({ lineNo: quote.lineNo, file, rfqNo })
-      toast.success(`Quote file attached for ${quote.vendorName || quote.vendorNo}.`)
+      await attachMutation.mutateAsync({ lineNo: quote.lineNo, file, rfqNo, documentKind })
+      toast.success(
+        documentKind === 'technical'
+          ? `Technical document attached for ${quote.vendorName || quote.vendorNo}.`
+          : `Financial quotation attached for ${quote.vendorName || quote.vendorNo}.`,
+      )
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Could not attach the quote file', 'Attachments')
     }
@@ -510,7 +675,8 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
   const isThisLpr = lprNo.toUpperCase() === requestNo
   const processStep = text(po?.processStep || rfq?.processStep || lpr?.processStep)
   const flowStage = text(po?.flowStage) || text(rfq?.flowStage) || text(lpr?.flowStage)
-  const invoiceNo = text(po?.postedInvoiceNo) || text(po?.createdInvoiceNo)
+  const invoiceNo = text(po?.postedInvoiceNo) || text(po?.createdInvoiceNo) || text(po?.advancePostedInvoiceNo)
+  const advancePvNo = text(po?.advancePvNo)
   const grnNos = receipts.map((row) => text(row.no)).filter(Boolean)
   const cardTitle = poNo && poNo.toUpperCase() === requestNo
     ? 'Purchase Order'
@@ -564,6 +730,15 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
     ...(grnNos.length
       ? [{ key: 'grn', label: 'Goods Receipt (GRN)', no: grnNos.join(', '), state: 'Posted', icon: PackageCheck }]
       : []),
+    ...(advancePvNo
+      ? [{
+          key: 'advance-pv',
+          label: 'Advance Payment Voucher',
+          no: advancePvNo,
+          state: po?.advancePaid ? 'Paid by Cashier' : 'COO / Cashier',
+          icon: Receipt,
+        }]
+      : []),
     ...(invoiceNo
       ? [{
           key: 'invoice',
@@ -604,7 +779,7 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
         { label: 'Quote Due Date', value: dateValue(bcDate(rfq.quoteDueDate)) },
         { label: 'Minimum Quotes Required', value: String(minQuotes) },
         { label: 'Selected Vendor', value: text(rfq.selectedVendorNo), emphasis: 'user' },
-        { label: 'Vendor Selection Reason', value: text(rfq.selectionReason) },
+        ...(!hidePricing ? [{ label: 'Vendor Selection Reason', value: text(rfq.selectionReason) }] : []),
         { label: 'RFQ Approved By (Operations Manager)', value: text(rfq.opsRfqApprovedBy), emphasis: 'user' },
         { label: 'Evaluation Reviewed By (Operations Manager)', value: text(rfq.opsEvalReviewedBy), emphasis: 'user' },
         { label: 'Technical Comment', value: technicalComment },
@@ -636,6 +811,7 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
     initial: kind === 'date' ? bcDate(poCard[name]).slice(0, 10) : card(name),
   })
   const yesNo = (value: unknown) => (value === true || String(value).toLowerCase() === 'true' ? 'Yes' : 'No')
+  const amountText = (value: number) => value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const poTotals = (() => {
     const lines = poLines ?? []
     const subtotal = lines.reduce((sum, line) => sum + Number(line.lineAmount ?? 0), 0)
@@ -682,6 +858,32 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
         { label: 'Created Invoice No.', value: text(po.createdInvoiceNo) },
         { label: 'Invoice 3-Way Verified', value: yesNo(po.invoiceVerified) },
         { label: 'CEO Payment Approved', value: yesNo(po.ceoPayApproved) },
+        ...('payBeforeDelivery' in po
+          ? [
+              {
+                label: 'Payment Mode',
+                value: po.payBeforeDelivery ? 'Pay before delivery (advance)' : 'Pay after delivery',
+              },
+            ]
+          : []),
+        ...(po.payBeforeDelivery
+          ? [
+              { label: 'Supplier Advance Invoice No.', value: text(po.advanceVendorInvoiceNo) },
+              {
+                label: 'Advance Invoice Amount',
+                value: Number(po.advanceInvoiceAmount ?? 0) > 0 ? amountText(Number(po.advanceInvoiceAmount)) : '',
+              },
+              { label: 'Posted Advance Invoice No.', value: text(po.advancePostedInvoiceNo) },
+              { label: 'Advance Payment Voucher', value: text(po.advancePvNo) },
+              { label: 'Advance Paid', value: yesNo(po.advancePaid) },
+              {
+                label: 'Final Invoices Posted',
+                value: Number(po.finalInvoiceCount ?? 0) > 0 ? String(po.finalInvoiceCount) : '',
+              },
+              { label: 'Refund Credit Memo No.', value: text(po.refundCreditMemoNo) },
+              { label: 'Refund Doc. No.', value: text(po.refundDocNo) },
+            ]
+          : []),
         { label: 'LPR Closed', value: yesNo(po.lprClosed) },
         { label: 'Send Back Comment', value: text(po.sendBackComment) },
         { label: 'Rejection Reason', value: text(po.rejectionReason) },
@@ -758,7 +960,6 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
       }
     : {}
   // Totals under the lines as on the BC subform (2 | 2 | 2), amounts in the local currency.
-  const amountText = (value: number) => value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const totalsCurrency = poCurrency || 'ETB'
   const poTotalFields: CardField[] = [
     { label: `Subtotal Excl. Tax (${totalsCurrency})`, value: amountText(poTotals.subtotal) },
@@ -940,6 +1141,8 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
             ? 'Technical recommendation'
             : commentAction?.actionCode === 'SELECT_WINNER_FAD'
               ? 'Reason for changing the winner (your recommendation after the technical evaluation)'
+            : commentAction?.actionCode === 'SEND_BACK_LPR_TO_STORE'
+              ? 'Reason for returning to Store Manager (Store Manager, Store Keeper, and requester are notified)'
             : commentAction && RETURN_ACTIONS.has(commentAction.actionCode)
               ? 'Reason (the Procurement Officer sees it)'
               : commentAction && !needsComment(commentAction)
@@ -947,14 +1150,60 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
                 : 'Comment'
         }
         required={Boolean(commentAction && needsComment(commentAction))}
+        hideComment={commentAction?.actionCode === 'APPROVE_PO_FAD'}
         value={actionComment}
         busy={busy}
         danger={Boolean(commentAction && RETURN_ACTIONS.has(commentAction.actionCode))}
         onChange={setActionComment}
-        onCancel={() => setCommentAction(null)}
+        onCancel={() => {
+          setCommentAttachment(null)
+          setCommentAction(null)
+        }}
+        allowAttachment={commentAction?.actionCode === 'SUBMIT_TECHNICAL_REVIEW'}
+        attachmentFile={commentAttachment}
+        onAttachmentChange={setCommentAttachment}
         onConfirm={() => {
           if (commentAction) void run(commentAction, { commented: true, linkedDocumentNo: commentLinkedNo })
         }}
+        extra={
+          commentAction?.actionCode === 'APPROVE_PO_FAD' ? (
+            <fieldset className="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3">
+              <legend className="px-1 text-xs font-semibold text-slate-700">Payment mode</legend>
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+                <input
+                  type="radio"
+                  name="lpr-pay-mode"
+                  checked={!payBeforeDelivery}
+                  onChange={() => setPayBeforeDelivery(false)}
+                  disabled={busy}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="font-medium text-slate-900">Pay after delivery (normal)</span>
+                  <span className="block text-xs text-slate-500">
+                    Store Keeper receives goods (GRN) first, then invoice and payment after delivery.
+                  </span>
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+                <input
+                  type="radio"
+                  name="lpr-pay-mode"
+                  checked={payBeforeDelivery}
+                  onChange={() => setPayBeforeDelivery(true)}
+                  disabled={busy}
+                  className="mt-1"
+                />
+                <span>
+                  <span className="font-medium text-slate-900">Pay before delivery (advance)</span>
+                  <span className="block text-xs text-slate-500">
+                    Supplier advance invoice → Ops → Finance → FAD → Cashier creates Payment Voucher → COO approves → Cashier pays before delivery.
+                  </span>
+                </span>
+              </label>
+            </fieldset>
+          ) : null
+        }
       />
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <div className="flex flex-wrap items-end justify-between gap-2 px-4 pt-3">
@@ -1001,20 +1250,43 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
 
         <div className="space-y-3 px-4 py-3">
           {needsVendorInvoiceNo ? (
-            <div className="max-w-md space-y-1.5">
-              <Label htmlFor={`lpr-vendor-invoice-${request.id}`}>Vendor Invoice No.</Label>
-              <Input
-                id={`lpr-vendor-invoice-${request.id}`}
-                value={vendorInvoiceNo}
-                onChange={(event) => setVendorInvoiceNo(event.target.value)}
-                placeholder="Number printed on the supplier invoice"
-                disabled={busy}
-              />
+            <div className="grid max-w-2xl grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor={`lpr-vendor-invoice-${request.id}`}>
+                  {isAdvanceInvoiceAction ? 'Supplier Advance Invoice No.' : 'Vendor Invoice No.'}
+                </Label>
+                <Input
+                  id={`lpr-vendor-invoice-${request.id}`}
+                  value={vendorInvoiceNo}
+                  onChange={(event) => setVendorInvoiceNo(event.target.value)}
+                  placeholder={text(po?.advanceVendorInvoiceNo) || 'Number printed on the supplier invoice'}
+                  disabled={busy}
+                />
+              </div>
+              {isAdvanceInvoiceAction ? (
+                <div className="space-y-1.5">
+                  <Label htmlFor={`lpr-advance-amount-${request.id}`}>Advance Invoice Amount (incl. VAT)</Label>
+                  <Input
+                    id={`lpr-advance-amount-${request.id}`}
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={advanceInvoiceAmount}
+                    onChange={(event) => setAdvanceInvoiceAmount(event.target.value)}
+                    placeholder={
+                      poTotals.inclVat > 0 ? `Blank = PO total (${amountText(poTotals.inclVat)})` : 'Blank = PO total incl. VAT'
+                    }
+                    disabled={busy}
+                  />
+                </div>
+              ) : null}
             </div>
           ) : null}
           {needsBank ? (
             <div className="max-w-md space-y-1.5">
-              <Label htmlFor={`lpr-bank-${request.id}`}>Pay from bank account</Label>
+              <Label htmlFor={`lpr-bank-${request.id}`}>
+                {isRefundCloseAction ? 'Bank account receiving the supplier refund' : 'Pay from bank account'}
+              </Label>
               <Select
                 id={`lpr-bank-${request.id}`}
                 options={bankOptions}
@@ -1056,10 +1328,31 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
               {editHint}
               {processStep ? <p className="mt-1 text-xs font-normal">Process Step (BC): {processStep}</p> : null}
             </StatusNotice>
+          ) : flowStage.toUpperCase() === 'ADVANCE PV CREATED' ? (
+            <StatusNotice tone="waiting" className="">
+              <p>
+                Waiting for COO (approve Payment Voucher {advancePvNo || 'in BC'}) and Cashier (post Payment Voucher in Business Central).
+              </p>
+              {processStep ? <p className="mt-1 text-xs font-normal">Process Step (BC): {processStep}</p> : null}
+            </StatusNotice>
           ) : processStep || editHint ? (
             <StatusNotice tone="info" className="">
               {processStep ? <p>Process Step (BC): {processStep}</p> : null}
               {editHint}
+            </StatusNotice>
+          ) : null}
+          {flowStage.toUpperCase() === 'RETURNED TO STORE' || text(lpr?.lprStatus).toUpperCase() === 'RETURNED TO STORE' ? (
+            <StatusNotice tone="warning" className="">
+              <p className="font-semibold">
+                Returned to Store Manager{text(lpr?.returnedToStoreBy) ? ` by ${text(lpr?.returnedToStoreBy)}` : ''}
+              </p>
+              {text(lpr?.returnedToStoreReason) ? (
+                <p className="mt-0.5 text-sm">Reason: {text(lpr?.returnedToStoreReason)}</p>
+              ) : null}
+              <p className="mt-1 text-xs font-normal">
+                Store Manager / Store Keeper: review the return comments, update the LPR or Store Requisition details/attachments, and click{' '}
+                <strong>Resubmit LPR to Procurement</strong>.
+              </p>
             </StatusNotice>
           ) : null}
           {issueAfterLpr ? (
@@ -1123,7 +1416,7 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
             lprRequestId={request.id}
             documents={[
               { kind: 'VENDOR_RFQ', label: 'Print Vendor RFQ', fileName: `Vendor-RFQ-${rfqNo}.pdf` },
-              ...(quotes.length
+              ...(quotes.length && !hidePricing
                 ? [{ kind: 'RFQ_ANALYSIS' as const, label: 'RFQ Response Analysis', fileName: `RFQ-Response-Analysis-${rfqNo}.pdf` }]
                 : []),
             ]}
@@ -1140,9 +1433,10 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
             <BcLinesTable
               title="Lines"
               lines={rfqLines}
-              columns={ORDER_LINE_COLUMNS}
+              columns={ORDER_LINE_COLUMNS.filter((column) => !hidePricing || column.key !== 'directUnitCost')}
               docNo={rfqNo}
               editable={editing.rfq}
+              showTotal={!hidePricing}
               busy={busy}
               totalHeader="Line Amount"
               onSave={(isNew, payload) =>
@@ -1151,6 +1445,13 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
               onDelete={(line) => saveDoc('DELETE_RFQ_LINE', rfqNo, { lineNo: Number(line.lineNo) }, `Line deleted from ${rfqNo}.`)}
             />
           ) : null}
+          <LprRfqAttachments
+            lprRequestId={request.id}
+            rfqNo={rfqNo}
+            canUpload={canUploadRfqDocs}
+            isTechnical={access.roles.includes('technical')}
+            busy={busy}
+          />
         </ChainDocBlock>
       ) : null}
 
@@ -1168,24 +1469,52 @@ export function LocalPurchasePanel({ request, fallback }: { request: PortalReque
 
       {rfq ? (
         <VendorQuotesSection
+          lprRequestId={request.id}
           rfqNo={rfqNo}
           quotes={quotes}
           minQuotes={minQuotes}
           rfqLines={rfqLines ?? []}
           canEdit={canEditQuotes}
           canSelectWinner={fadSelectWinner}
+          hidePricing={hidePricing}
           busy={busy}
           vendorOptions={vendorOptions}
           vendorsLoading={vendorQuery.isLoading}
           formId={`lpr-quote-${request.id}`}
           onSave={saveQuote}
-          onAttach={(quote, file) => void attach(quote, file)}
+          onAttach={(quote, file, documentKind) => void attach(quote, file, documentKind)}
+          onDeleteAttachment={async (quote, attachment) => {
+            try {
+              await deleteQuoteAttachmentMutation.mutateAsync({
+                lineNo: quote.lineNo,
+                rfqNo,
+                attachmentId: attachment.id,
+              })
+              toast.success(`Deleted "${attachment.fileName}".`)
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : 'Could not delete attachment', 'Attachments')
+            }
+          }}
+          onReplaceAttachment={async (quote, attachment, file) => {
+            try {
+              await replaceQuoteAttachmentMutation.mutateAsync({
+                lineNo: quote.lineNo,
+                attachment,
+                file,
+                rfqNo,
+              })
+              toast.success(`Replaced "${attachment.fileName}" with "${file.name}".`)
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : 'Could not replace attachment', 'Attachments')
+            }
+          }}
           onDelete={deleteQuote}
           onSelectWinner={selectWinner}
+          attachmentHistory={state?.quotes.attachmentHistory}
         />
       ) : null}
 
-      {po ? (
+      {po && !hidePricing ? (
         <ChainDocBlock id="lpr-doc-po">
           {/* The BC Purchase Order card: title, General, Lines, totals, Invoice Details, Shipping and Payment. */}
           <div className="flex flex-wrap items-end justify-between gap-3">

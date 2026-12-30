@@ -3,6 +3,7 @@ import { listModuleRequests } from '@/api/endpoints/requestEndpoint'
 import { fetchSalaryAdvanceContext, salaryAdvanceModule } from '@/api/endpoints/salaryAdvance'
 import { SalaryAdvanceDocument } from '@/components/hr/SalaryAdvanceDocument'
 import { SalaryAdvanceForm } from '@/components/hr/SalaryAdvanceForm'
+import { ExecPaymentGateCard } from '@/components/finance/ExecPaymentGateCard'
 import { MultiStepRequestPage } from '@/components/shared/MultiStepRequestPage'
 import { SALARY_ADVANCE_AFTER_APPROVAL, SALARY_ADVANCE_APPROVERS } from '@/data/processStages'
 import { FINANCE_CANCEL_STATUSES } from '@/lib/utils'
@@ -55,6 +56,14 @@ export function SalaryAdvance() {
           ? 'Click Edit and complete the Salary Advance form (amount, repayment period, declaration) before submitting.'
           : null
       }}
+      detailSupplement={({ request }) => (
+        <ExecPaymentGateCard
+          moduleType="salaryAdvance"
+          docNo={request.requestNo}
+          amount={Number(request.amount || request.payload?.TotalNetAmount || request.payload?.RequestedAmount || 0)}
+          status={request.status}
+        />
+      )}
       detailOverride={({ request, details }) => (isEsspSalaryAdvance(request) ? <SalaryAdvanceDocument request={request} /> : details)}
       // Requests made before the ESSP form (percentage of salary).
       detailFields={[

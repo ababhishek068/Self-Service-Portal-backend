@@ -6,7 +6,6 @@ import {
   type AdvanceSettlementContext,
   type SettlementOption,
 } from '@/api/endpoints/advanceSettlement'
-import { uploadRequestAttachment } from '@/api/endpoints/requestEndpoint'
 import { useToast } from '@/components/feedback/ToastProvider'
 import { DocumentList } from '@/components/finance/SettlementExpenseEntries'
 import { Button } from '@/components/ui/button'
@@ -20,7 +19,6 @@ import {
 } from '@/hooks/useAdvanceSettlementContext'
 import { cn } from '@/lib/utils'
 import { formatAmount } from '@/utils/formatters'
-import { readFileAsBase64 } from '@/utils/readFileAsBase64'
 import type { PortalRequest } from '@/types/erp.types'
 
 const OPTIONS: Array<{ value: SettlementOption; title: string; text: string }> = [
@@ -69,27 +67,48 @@ export function SettlementOptionForm({
   const savedReceiptNo = ctx.settlementReceiptNo ?? ''
   const saved = savedReceipted > 0
 
+  const { hasReceipts, receiptCount, receiptsSum } = {
+    hasReceipts: (ctx.receipts?.length ?? 0) > 0,
+    receiptCount: ctx.receipts?.length ?? 0,
+    receiptsSum:
+      Math.round((ctx.receipts ?? []).reduce((sum, r) => sum + (Number(r.grossAmount) || 0), 0) * 100) / 100,
+  }
+  const effectiveSavedReceipted = hasReceipts && receiptsSum > 0 ? receiptsSum : savedReceipted
+
   const [option, setOption] = useState<SettlementOption>(savedOption)
-  // Option 1's single amount defaults to the advance; Option 2 keeps its own two amounts.
-  const [fullAmount, setFullAmount] = useState(amountText(saved && savedOption === 'option1' ? savedReceipted : advance))
-  const [withReceipt, setWithReceipt] = useState(amountText(saved && savedOption === 'option2' ? savedReceipted : 0))
+  // Option 1's single amount tracks the sum of individual receipts when present, otherwise saved/advance.
+  const [fullAmount, setFullAmount] = useState(
+    amountText(hasReceipts && receiptsSum > 0 ? receiptsSum : saved && savedOption === 'option1' ? savedReceipted : advance),
+  )
+  const [withReceipt, setWithReceipt] = useState(
+    amountText(hasReceipts && receiptsSum > 0 ? receiptsSum : saved && savedOption === 'option2' ? savedReceipted : 0),
+  )
   const [withoutReceipt, setWithoutReceipt] = useState(amountText(saved && savedOption === 'option2' ? savedNonReceipted : 0))
-  const [receiptNo, setReceiptNo] = useState(savedReceiptNo)
   const groupName = useId()
 
-  const receipted = option === 'option1' ? parseAmount(fullAmount) : parseAmount(withReceipt)
+  useEffect(() => {
+    if (hasReceipts && receiptsSum > 0) {
+      setFullAmount(amountText(receiptsSum))
+      if (option === 'option2') setWithReceipt(amountText(receiptsSum))
+    }
+  }, [hasReceipts, receiptsSum, option])
+
+  const receipted = hasReceipts && receiptsSum > 0 ? receiptsSum : option === 'option1' ? parseAmount(fullAmount) : parseAmount(withReceipt)
   const nonReceipted = option === 'option2' ? parseAmount(withoutReceipt) : 0
   const total = settlementOptionTotal(option, receipted, nonReceipted)
   const matches = sameAmount(total, advance)
-  const documents = request.attachments ?? []
+  // Keep any previously uploaded settlement-level documents visible (read-only) with Preview/Download;
+  // new uploads happen individually per receipt line in Receipt-by-Receipt Details below.
+  const existingGeneralDocs = (request.attachments ?? []).filter(
+    (att) => !/^\[R:/i.test(String(att.description ?? '')),
+  )
 
   const dirty =
     editable &&
     (!saved ||
       option !== savedOption ||
       !sameAmount(receipted, savedReceipted) ||
-      !sameAmount(nonReceipted, option === 'option2' ? savedNonReceipted : 0) ||
-      receiptNo.trim() !== savedReceiptNo)
+      !sameAmount(nonReceipted, option === 'option2' ? savedNonReceipted : 0))
   useEffect(() => {
     rememberSettlementOptionDirty(ctx.surrenderNo, dirty)
   }, [ctx.surrenderNo, dirty])
@@ -101,9 +120,7 @@ export function SettlementOptionForm({
       : 'Enter the expense amount with receipt.'
     : option === 'option2' && !(nonReceipted > 0)
       ? 'Enter the expense amount without receipt, or choose Option 1.'
-      : !receiptNo.trim()
-        ? 'Enter the receipt / reference number.'
-        : ''
+      : ''
 
   const save = useMutation({
     mutationFn: () =>
@@ -112,56 +129,44 @@ export function SettlementOptionForm({
         settlementOption: option,
         receiptedAmount: receipted,
         nonReceiptedAmount: nonReceipted,
-        receiptNo: receiptNo.trim(),
+        receiptNo: savedReceiptNo || '',
       }),
     onSuccess: async () => {
       rememberSettlementOptionDirty(ctx.surrenderNo, false)
       await queryClient.invalidateQueries({ queryKey: [...SETTLEMENT_QUERY_ROOT] })
       toast.success(
-        option === 'option1'
-          ? 'Expense entry saved. After submission this settlement goes directly to Finance.'
-          : 'Expense entries saved. After submission this settlement goes to the First Line Manager, then FAD.',
+        hasReceipts
+          ? `Expense total synced (${formatAmount(receipted)} from ${receiptCount} ${receiptCount === 1 ? 'receipt' : 'receipts'}).`
+          : 'Expense entry saved. Add individual receipts and their attachments in Receipt-by-Receipt Details below.',
       )
     },
     onError: (error) =>
       toast.error(error instanceof Error ? error.message : 'Business Central did not save the expense entry.', 'Not saved'),
   })
 
-  const uploadReceipts = (files: File[]) =>
-    Promise.all(
-      files.map(async (file) =>
-        uploadRequestAttachment(request.id, {
-          fileName: file.name,
-          fileType: file.type || 'application/octet-stream',
-          size: file.size,
-          contentBase64: await readFileAsBase64(file),
-          description: `${receiptNo.trim() ? `Receipt ${receiptNo.trim()}: ` : 'Receipt: '}${file.name}`.slice(0, 250),
-        }),
-      ),
-    )
+  void effectiveSavedReceipted
 
-  const supportingDocuments = (
+  const supportingDocuments = existingGeneralDocs.length > 0 ? (
     <div className="space-y-1">
-      <p className="text-sm font-medium text-slate-700">Supporting Documents {editable ? <span className="text-rose-600">*</span> : null}</p>
+      <p className="text-xs font-medium text-slate-600">Existing Uploaded Documents</p>
       <DocumentList
         request={request}
-        documents={documents}
-        editable={editable}
-        onFiles={uploadReceipts}
-        uploadLabel="Upload receipt or supporting document"
+        documents={existingGeneralDocs}
+        editable={false}
+        onFiles={async () => undefined}
+        uploadLabel=""
       />
     </div>
-  )
+  ) : null
 
-  const receiptField = (id: string) => (
-    <div className="space-y-1.5">
-      <Label htmlFor={id}>Receipt / Reference Number {editable ? <span className="text-rose-600">*</span> : null}</Label>
-      {editable ? (
-        <Input id={id} value={receiptNo} maxLength={50} placeholder="e.g. RCPT-2026-00123" onChange={(event) => setReceiptNo(event.target.value)} />
-      ) : (
-        <ReadOnlyValue>{savedReceiptNo || '—'}</ReadOnlyValue>
-      )}
-    </div>
+  const perReceiptHint = (
+    <p className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-900">
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#1b4d78]" />
+      <span>
+        Enter each receipt number and attach its supporting document individually under{' '}
+        <strong>Receipt-by-Receipt Details &amp; Withholding Tax Validation</strong> below.
+      </span>
+    </p>
   )
 
   const amountField = (id: string, label: string, value: string, onChange: (value: string) => void, readOnly: number) => (
@@ -231,7 +236,7 @@ export function SettlementOptionForm({
           <h4 className="mt-2 text-base font-semibold text-slate-900">Full Settlement – With Receipt</h4>
           <div className="mt-3 space-y-4">
             {amountField('so-full-amount', 'Expense Amount (ETB)', fullAmount, setFullAmount, savedReceipted)}
-            {receiptField('so-full-receipt')}
+            {perReceiptHint}
             {supportingDocuments}
           </div>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -251,7 +256,7 @@ export function SettlementOptionForm({
             <div className="space-y-3">
               <p className="rounded-md bg-sky-50 px-3 py-1.5 text-sm font-semibold text-slate-900">Entry 1: Supported Expense (With Receipt)</p>
               {amountField('so-with-amount', 'Expense Amount (ETB)', withReceipt, setWithReceipt, savedReceipted)}
-              {receiptField('so-with-receipt')}
+              {perReceiptHint}
               {supportingDocuments}
             </div>
             <div className="space-y-3">

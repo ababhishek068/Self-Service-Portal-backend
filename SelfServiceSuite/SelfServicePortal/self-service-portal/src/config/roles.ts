@@ -17,6 +17,8 @@ export type PortalRole =
   | 'ictAdmin'
   | 'audit'
   | 'ceo'
+  /** ESSP Administration (module on/off switches); granted from PORTAL_ADMIN_EMPNOS on the backend. */
+  | 'portalAdmin'
 
 /** Every authenticated user is at least a staff member. */
 export const DEFAULT_ROLE: PortalRole = 'staff'
@@ -31,6 +33,7 @@ export const allRoles: PortalRole[] = [
   'ictAdmin',
   'audit',
   'ceo',
+  'portalAdmin',
 ]
 
 /** Human-readable label for each role (shown in the UI). */
@@ -44,6 +47,7 @@ export const roleLabels: Record<PortalRole, string> = {
   ictAdmin: 'ICT Admin',
   audit: 'Audit',
   ceo: 'CEO',
+  portalAdmin: 'Portal Admin',
 }
 
 /** Short label for compact spaces such as the top bar badge. */
@@ -57,6 +61,7 @@ export const roleShortLabels: Record<PortalRole, string> = {
   ictAdmin: 'ICT',
   audit: 'Audit',
   ceo: 'CEO',
+  portalAdmin: 'Admin',
 }
 
 /**
@@ -103,6 +108,9 @@ const roleAliases: Record<string, PortalRole> = {
   ceo: 'ceo',
   executive: 'ceo',
   exec: 'ceo',
+  // Not "admin": that alias has always meant ICT Admin.
+  portaladmin: 'portalAdmin',
+  'portal admin': 'portalAdmin',
 }
 
 function normaliseRoleToken(value: string): PortalRole | null {

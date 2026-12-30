@@ -14,6 +14,7 @@ import {
 } from '@/api/endpoints/requestEndpoint'
 import type { PortalRequest } from '@/types/erp.types'
 import { StatusNotice } from '@/components/feedback/StatusNotice'
+import { LprCommentDialog } from '@/components/facility/LprCommentDialog'
 
 type ActionOwner = 'finance' | 'stock' | 'procurement' | 'procurementOrStock' | 'audit'
 
@@ -314,6 +315,8 @@ export function PurchaseOperationsPanel({ request }: { request: PortalRequest })
   const queryClient = useQueryClient()
   const [linkedDocumentNo, setLinkedDocumentNo] = useState('')
   const [actionComment, setActionComment] = useState('')
+  const [commentDialogAction, setCommentDialogAction] = useState<{ action: ProcessAction; documentNo: string } | null>(null)
+  const [dialogComment, setDialogComment] = useState('')
   const actorIds = [employee?.employeeNo, employee?.userID]
     .map((value) => text(value).toUpperCase())
     .filter(Boolean)
@@ -422,7 +425,8 @@ export function PurchaseOperationsPanel({ request }: { request: PortalRequest })
       return
     }
     if (action.requiresComment && !comment) {
-      toast.error('Enter a reason before returning this request.', 'Comment required')
+      setDialogComment('')
+      setCommentDialogAction({ action, documentNo })
       return
     }
     const yes = await confirm({
@@ -445,6 +449,36 @@ export function PurchaseOperationsPanel({ request }: { request: PortalRequest })
 
   return (
     <section className="rounded-lg border border-teal-200 bg-teal-50/80 p-4 text-sm text-slate-800">
+      <LprCommentDialog
+        open={commentDialogAction !== null}
+        title={commentDialogAction?.action.confirmTitle ?? 'Return request'}
+        documentNo={request.requestNo}
+        label="Reason / Comment"
+        required
+        value={dialogComment}
+        busy={mutation.isPending}
+        danger={Boolean(commentDialogAction?.action.returnAction)}
+        onChange={setDialogComment}
+        onCancel={() => {
+          setCommentDialogAction(null)
+          setDialogComment('')
+        }}
+        onConfirm={() => {
+          if (!commentDialogAction || !dialogComment.trim()) return
+          const target = commentDialogAction
+          const comment = dialogComment.trim()
+          setCommentDialogAction(null)
+          setDialogComment('')
+          void mutation
+            .mutateAsync({
+              actionCode: target.action.code,
+              documentNo: target.action.documentLabel ? target.documentNo : '',
+              comment,
+            })
+            .then(() => toast.success(`${target.action.label} completed.`))
+            .catch((error) => toast.error(error instanceof Error ? error.message : 'Action failed', target.action.confirmTitle))
+        }}
+      />
       <p className="font-semibold text-[var(--portal-navy)]">Purchase status</p>
       <p className="mt-1 text-slate-600">Complete only the action assigned to your role at the current stage.</p>
       {processQuery.isError ? (

@@ -8,7 +8,8 @@ import { AdvanceOutstandingNotice } from '@/components/finance/AdvanceOutstandin
 import { settleByText } from '@/api/endpoints/advanceOutstanding'
 import { AdvanceSettlementSections } from '@/pages/finance/AdvanceSettlementPanel'
 import { settlementSubmitProblem } from '@/hooks/useAdvanceSettlementContext'
-import { fetchAdvanceSettlementContext } from '@/api/endpoints/advanceSettlement'
+import { fetchAdvanceSettlementContext, fetchSettlementReviewQueue } from '@/api/endpoints/advanceSettlement'
+import { fetchPaymentControlAccess } from '@/api/endpoints/paymentVoucher'
 import { listModuleRequests } from '@/api/endpoints/requestEndpoint'
 import { imprestSurrenderHeaderSchema } from '@/schemas/requestSchemas'
 import { formatCurrency, formatDate } from '@/utils/formatters'
@@ -325,6 +326,15 @@ export function ImprestSurrender() {
       ).filter((no) => !locallyConfirmed.has(no.toUpperCase()))
     : []
 
+  const accessQuery = useQuery({
+    queryKey: ['finance', 'payment-vouchers', 'access'],
+    queryFn: fetchPaymentControlAccess,
+    staleTime: 60_000,
+  })
+  const canReviewSettlements = Boolean(
+    accessQuery.data?.isFinanceReviewer || accessQuery.data?.canActAsExec,
+  )
+
   const handleReceiptConfirmed = (advanceNo: string) => {
     setLocallyConfirmed((prev) => new Set(prev).add(advanceNo.toUpperCase()))
     void settleableQuery.refetch()
@@ -371,8 +381,38 @@ export function ImprestSurrender() {
       attachmentsTitle="Supporting documents"
       attachmentCategoryHint="Attach every expense receipt; for Advance Surrender the refund payment receipt, for Additional Reimbursement the documents for the extra expenses. Several files can be attached."
       module={module}
-      queryKey={['finance', 'advance-settlement']}
-      listRequests={() => listModuleRequests(module)}
+      queryKey={['finance', 'advance-settlement', canReviewSettlements ? 'reviewer' : 'self']}
+      listRequests={async () => {
+        const own = await listModuleRequests(module)
+        if (!canReviewSettlements) return own
+        const queue = await fetchSettlementReviewQueue().catch(() => ({ items: [] }))
+        const seen = new Set(own.map((r) => r.requestNo.toUpperCase()))
+        const extra: PortalRequest[] = queue.items
+          .filter((item) => !seen.has(item.no.toUpperCase()))
+          .map((item) => ({
+            id: `imprestSurrender-${item.no}`,
+            requestNo: item.no,
+            requestType: 'imprestSurrender' as const,
+            title: `${item.employeeName || item.employeeNo} · ${item.imprestIssueDocNo || 'Settlement'}${item.flowStage ? ` (${item.flowStage})` : ''}`,
+            status: (item.status as PortalRequest['status']) || 'Pending Approval',
+            makerEmployeeNo: item.employeeNo,
+            makerName: item.employeeName,
+            departmentCode: '',
+            departmentName: '',
+            responsibleCenter: '',
+            amount: item.totalAmount || item.actualSpent || 0,
+            sourceDocument: {
+              documentNo: item.no,
+              erpEntity: 'QyImprestSurrenderHeader',
+            },
+            createdAt: item.date || new Date().toISOString().slice(0, 10),
+            auditTrail: [],
+            approvalSteps: [],
+            attachments: [],
+            payload: item as unknown as Record<string, unknown>,
+          }))
+        return [...own, ...extra]
+      }}
       newButtonLabel="New Advance Settlement"
       headerSchema={imprestSurrenderHeaderSchema}
       headerDefaults={{ imprest: defaultAdvance }}
@@ -535,10 +575,15 @@ export function ImprestSurrender() {
         },
         { label: 'Status', paths: ['request.status'], format: 'status' },
         {
-          // Spec rule 8: complete only once Finance has finalized (posted) the reconciliation.
+          // BC 1.0.3.723: Posted settlement goes to Finance Checker before it is done.
           label: 'Settlement Status',
           paths: [],
           resolve: (request) => {
+            const payload = request.payload ?? {}
+            const review = String(payload.FinanceReviewStatus ?? payload.Finance_Review_Status ?? '').trim()
+            if (/with\s*finance\s*checker|waiting/i.test(review)) return 'Posted. Waiting for Finance to close it.'
+            if (/sent\s*back/i.test(review)) return 'Finance is correcting it. You do not need to do anything.'
+            if (/^closed$/i.test(review)) return 'Settlement is done.'
             const status = request.status.trim().toLowerCase()
             if (status === 'posted' || status === 'completed' || status === 'closed') return 'Reconciled and closed (posted in Business Central)'
             if (status === 'approved') return 'Approved — Finance finalizes the reconciliation'

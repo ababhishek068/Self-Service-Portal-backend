@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import { AmbientLayer } from '@/components/layout/AmbientLayer'
+import { ModuleGate } from '@/components/shared/ModuleGate'
 
 export function MainContent() {
   const location = useLocation()
@@ -15,7 +16,10 @@ export function MainContent() {
       <AmbientLayer />
       <div ref={scrollRef} className="portal-scrollbar-light relative z-10 min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         <div key={location.pathname} className="animate-page-in">
-          <Outlet />
+          {/* A page whose ESSP module is switched off shows a notice instead (deep links, open tabs). */}
+          <ModuleGate>
+            <Outlet />
+          </ModuleGate>
         </div>
       </div>
     </div>

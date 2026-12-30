@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { addDays, format, parseISO } from 'date-fns'
-import { Eye, Trash2 } from 'lucide-react'
+import { Eye, Trash2, CalendarDays, Plus, Calendar } from 'lucide-react'
 import { useSearchParams } from 'react-router-dom'
 import { PageWrapper } from '@/components/layout/PageWrapper'
 import { DataTable, type DataTableColumn } from '@/components/shared/DataTable'
@@ -14,6 +14,7 @@ import { StatusBadge } from '@/components/shared/StatusBadge'
 import { ApprovalTimeline } from '@/components/shared/ApprovalTimeline'
 import { HistorySection } from '@/components/shared/HistorySection'
 import { RequestProgress } from '@/components/shared/RequestProgress'
+import { SentBackNotice } from '@/components/shared/SentBackNotice'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -46,9 +47,64 @@ import {
 } from '@/api/endpoints/requestEndpoint'
 import type { ApprovalStep, PortalRequest } from '@/types/erp.types'
 import { env } from '@/config/env'
-import { approvalStepsSummary, canDeleteRequestItems, canUploadRequestAttachments } from '@/utils/requestStatus'
+import {
+  approvalStepsSummary,
+  canModifyRequestAttachments,
+  sentBackInfo,
+} from '@/utils/requestStatus'
 
 const DASH = '—'
+
+export type LeaveSchedulePeriod = 'FULL' | 'AM' | 'PM' | 'DUTY'
+
+export interface FlexibleLeaveDay {
+  date: string
+  dayOfWeek: string
+  period: LeaveSchedulePeriod
+  units: number
+}
+
+function generateDatesBetween(startIso: string, endIso: string): FlexibleLeaveDay[] {
+  if (!startIso || !endIso) return []
+  try {
+    const start = parseISO(startIso)
+    const end = parseISO(endIso)
+    if (end < start) return []
+    const days: FlexibleLeaveDay[] = []
+    let curr = start
+    let guard = 0
+    while (curr <= end && guard < 100) {
+      guard++
+      const iso = format(curr, 'yyyy-MM-dd')
+      const dayNum = curr.getDay()
+      const dayOfWeek = format(curr, 'EEEE')
+      if (dayNum !== 0) {
+        days.push({
+          date: iso,
+          dayOfWeek,
+          period: 'FULL',
+          units: 1.0,
+        })
+      }
+      curr = addDays(curr, 1)
+    }
+    return days
+  } catch {
+    return []
+  }
+}
+
+function computeNextWorkingDay(isoDate: string): string {
+  try {
+    let next = addDays(parseISO(isoDate), 1)
+    if (next.getDay() === 0) {
+      next = addDays(next, 1)
+    }
+    return format(next, 'yyyy-MM-dd')
+  } catch {
+    return isoDate
+  }
+}
 
 const halfDayOptions = [
   { value: '0', label: 'Normal' },
@@ -181,7 +237,7 @@ function normalizeLeaveTypeCode(value: unknown) {
 function effectiveLeaveStatus(request: PortalRequest | undefined): string {
   if (!request) return ''
   if (request.status === 'Posted') return 'Posted'
-  if (['Approved', 'Rejected', 'Cancelled'].includes(request.status)) return request.status
+  if (['Approved', 'Rejected', 'Cancelled', 'Returned'].includes(request.status)) return request.status
 
   const approvalStatuses = request.approvalSteps.map((step) => step.status)
   if (approvalStatuses.some((status) => status === 'Rejected')) return 'Rejected'
@@ -222,36 +278,6 @@ function resolveCreatedLeaveDocumentNo(result: {
     return raw
   }
   return ''
-}
-
-
-async function syncLeaveStatusFromBc(
-  requestNo: string,
-  requestId: string,
-  queryClient: ReturnType<typeof useQueryClient>,
-) {
-  // Gentle background reconcile: a handful of checks spaced out, not a
-  // rapid poll. The backend already confirms pending before responding, so
-  // this only covers the case where BC is still catching up.
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 4000))
-    try {
-      const detail = await fetchLeaveRequestDetail(requestNo, { silent: true })
-      if (['Pending Approval', 'Approved', 'Rejected', 'Cancelled'].includes(detail.status)) {
-        queryClient.setQueryData(['hr', 'leave-detail', requestId], detail)
-        queryClient.setQueryData<LeaveListRow[]>(['hr', 'leave-list'], (rows) =>
-          (rows ?? []).map((row) =>
-            row.ApplicationCode === requestNo ? { ...row, Status: detail.status } : row,
-          ),
-        )
-        return
-      }
-    } catch {
-      // keep polling until BC reflects the approval
-    }
-  }
-  void queryClient.invalidateQueries({ queryKey: ['hr', 'leave-list'] })
-  void queryClient.invalidateQueries({ queryKey: ['hr', 'leave-detail', requestId] })
 }
 
 function upsertCreatedLeaveListRow(rows: LeaveListRow[] | undefined, created: LeaveListRow) {
@@ -366,6 +392,11 @@ export function LeaveRequest() {
   const [reason, setReason] = useState('')
   const [familyMember, setFamilyMember] = useState('')
   const [deliveryDate, setDeliveryDate] = useState('')
+  const [leavePatternMode, setLeavePatternMode] = useState<'consecutive' | 'flexible'>('consecutive')
+  const [flexibleDays, setFlexibleDays] = useState<FlexibleLeaveDay[]>([])
+  const [rangeStart, setRangeStart] = useState('')
+  const [rangeEnd, setRangeEnd] = useState('')
+  const [singleDateInput, setSingleDateInput] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
 
@@ -503,6 +534,7 @@ export function LeaveRequest() {
   }, [pendingScrollToDetail, selectedRequestId])
 
   useEffect(() => {
+    if (leavePatternMode === 'flexible') return
     setEndDate('')
     setReturnDate('')
 
@@ -565,6 +597,72 @@ export function LeaveRequest() {
     }
   }, [halfDay])
 
+  useEffect(() => {
+    if (leavePatternMode !== 'flexible') return
+    const activeDays = flexibleDays.filter((d) => d.period !== 'DUTY')
+    if (activeDays.length === 0) {
+      setAppliedDays('')
+      setStartDate('')
+      setEndDate('')
+      setReturnDate('')
+      return
+    }
+    const total = activeDays.reduce((sum, d) => sum + d.units, 0)
+    const sortedDates = [...activeDays].map((d) => d.date).sort()
+    const earliest = sortedDates[0] || ''
+    const latest = sortedDates[sortedDates.length - 1] || ''
+    const nextReturn = latest ? computeNextWorkingDay(latest) : ''
+
+    setAppliedDays(total > 0 ? String(total) : '')
+    setStartDate(earliest)
+    setEndDate(latest)
+    setReturnDate(nextReturn)
+    setHalfDay('0')
+  }, [flexibleDays, leavePatternMode])
+
+  const updateFlexibleDayPeriod = (date: string, newPeriod: LeaveSchedulePeriod) => {
+    let units = 1.0
+    if (newPeriod === 'AM' || newPeriod === 'PM') units = 0.5
+    else if (newPeriod === 'DUTY') units = 0.0
+
+    setFlexibleDays((prev) =>
+      prev.map((item) => (item.date === date ? { ...item, period: newPeriod, units } : item)),
+    )
+  }
+
+  const removeFlexibleDay = (date: string) => {
+    setFlexibleDays((prev) => prev.filter((item) => item.date !== date))
+  }
+
+  const addSingleFlexibleDay = (date: string) => {
+    if (!date) return
+    if (flexibleDays.some((d) => d.date === date)) {
+      toast.error('Date already added to schedule')
+      return
+    }
+    const dayOfWeek = format(parseISO(date), 'EEEE')
+    setFlexibleDays((prev) =>
+      [...prev, { date, dayOfWeek, period: 'FULL' as LeaveSchedulePeriod, units: 1.0 }].sort((a, b) =>
+        a.date.localeCompare(b.date),
+      ),
+    )
+    setSingleDateInput('')
+  }
+
+  const handleGenerateRange = () => {
+    if (!rangeStart || !rangeEnd) {
+      toast.error('Please enter both Period Start and Period End dates')
+      return
+    }
+    const generated = generateDatesBetween(rangeStart, rangeEnd)
+    if (generated.length === 0) {
+      toast.error('Period End date must be on or after Period Start date')
+      return
+    }
+    setFlexibleDays(generated)
+    toast.success(`Generated schedule with ${generated.length} working days. You can adjust each day below.`)
+  }
+
   const clearLeaveInputs = () => {
     setLeaveType('')
     setAppliedDays('')
@@ -578,6 +676,11 @@ export function LeaveRequest() {
     setFamilyMember('')
     setDeliveryDate('')
     setReason('')
+    setLeavePatternMode('consecutive')
+    setFlexibleDays([])
+    setRangeStart('')
+    setRangeEnd('')
+    setSingleDateInput('')
   }
 
   const resetForm = () => {
@@ -770,6 +873,26 @@ export function LeaveRequest() {
       setError(`The maximum number of days you can apply for is ${formatDays(maximumApplicationDays)}.`)
       return
     }
+    const isFlexible = leavePatternMode === 'flexible' && flexibleDays.length > 0
+    const activeDays = isFlexible ? flexibleDays.filter((d) => d.period !== 'DUTY') : []
+    let finalReason = reason.trim()
+    if (isFlexible) {
+      if (activeDays.length === 0) {
+        setError('Please select at least one leave day (Full Day, Morning, or Afternoon) in your flexible schedule.')
+        return
+      }
+      const scheduleSummary = activeDays
+        .map((d) => `${formatPretty(d.date)} (${d.period === 'FULL' ? 'Full Day' : d.period === 'AM' ? 'Morning' : 'Afternoon'})`)
+        .join(', ')
+      finalReason = `[Flexible Schedule: ${scheduleSummary}] — ${reason.trim()}`
+    }
+
+    // Business Central "HR Leave Application"."Reason for leave" field has a strict Text[50] limit.
+    const userReason = reason.trim()
+    const bcReason = isFlexible
+      ? (userReason ? `Flexible: ${userReason}` : 'Flexible schedule leave').slice(0, 50)
+      : userReason.slice(0, 50)
+
     const confirmed = await confirm({
       title: 'Create leave application',
       message:
@@ -794,7 +917,9 @@ export function LeaveRequest() {
         startDate: isMaternityLeave ? deliveryDate : submittedStartDate,
         isHalfDayLeave: halfDay,
         reliever,
-        reason,
+        reason: bcReason,
+        fullReason: finalReason,
+        flexibleSchedule: isFlexible ? activeDays : undefined,
         endDate: isMaternityLeave ? '' : endDate,
         returnDate: isMaternityLeave ? '' : returnDate,
         familyMember: isMourningLeave ? familyMember : '',
@@ -903,17 +1028,22 @@ export function LeaveRequest() {
     const selected = detailQuery.data
     if (!selected) return
     const effectiveStatus = effectiveLeaveStatus(selected)
-    if (effectiveStatus !== 'Pending Approval') {
+    const sentBack = sentBackInfo(selected)
+    const canReopen =
+      effectiveStatus === 'Pending Approval' ||
+      (effectiveStatus === 'Returned' && Boolean(sentBack?.reopenRequired))
+    if (!canReopen) {
       toast.error(
         effectiveStatus === 'Approved'
           ? 'Approved leave applications cannot be cancelled.'
-          : ['Open', 'Draft'].includes(effectiveStatus)
+          : ['Open', 'Draft', 'Returned'].includes(effectiveStatus)
             ? 'This application is already a draft. Use Delete Draft to remove it permanently.'
             : 'This leave application can no longer be cancelled.',
         'Cancellation blocked',
       )
       return
     }
+
     const confirmed = await confirm({
       title: 'Cancel pending approval',
       message: `Cancel approval for ${selected.requestNo} and reopen it as a draft?`,
@@ -967,13 +1097,17 @@ export function LeaveRequest() {
     const selected = detailQuery.data
     if (!selected) return
     const effectiveStatus = effectiveLeaveStatus(selected)
-    if (!['Open', 'Draft'].includes(effectiveStatus)) {
+    const sentBack = sentBackInfo(selected)
+    const isReopenedSentBack = effectiveStatus === 'Returned' && !sentBack?.reopenRequired
+    if (!['Open', 'Draft'].includes(effectiveStatus) && !isReopenedSentBack) {
       toast.error(
         effectiveStatus === 'Cancelled'
           ? 'Cancelled leave applications cannot be sent for approval.'
           : effectiveStatus === 'Approved'
             ? 'This leave application is already approved.'
-            : 'This leave application cannot be sent for approval in its current state.',
+            : effectiveStatus === 'Returned'
+              ? 'Press Reopen to Correct first before sending this leave application for approval.'
+              : 'This leave application cannot be sent for approval in its current state.',
         'Approval blocked',
       )
       return
@@ -1023,7 +1157,6 @@ export function LeaveRequest() {
     })
     try {
       const result = await requestLeaveApproval(selected.requestNo)
-      if (!result.ok) throw new Error(result.message || 'Approval request failed')
       const confirmed =
         result.confirmedInBc ?? ['Pending Approval', 'Approved'].includes(result.status ?? '')
       if (!confirmed && result.diagnostic) {
@@ -1037,12 +1170,16 @@ export function LeaveRequest() {
           result.diagnostic.senderDocs,
         )
       }
+      if (!result.ok || !confirmed) {
+        void queryClient.invalidateQueries({ queryKey: ['hr', 'leave-detail', selected.id] })
+        void queryClient.invalidateQueries({ queryKey: ['hr', 'leave-list'] })
+        throw new Error(
+          result.message ||
+            'Business Central did not move this leave application to Pending Approval (still Open). Verify workflow setup and try again.',
+        )
+      }
       const nextStatus =
-        confirmed && result.status && result.status !== 'Open'
-          ? result.status
-          : confirmed
-            ? 'Pending Approval'
-            : selected.status
+        result.status && result.status !== 'Open' ? result.status : 'Pending Approval'
       const nextApprovalSteps =
         result.approvalSteps && result.approvalSteps.length > 0
           ? result.approvalSteps
@@ -1052,13 +1189,11 @@ export function LeaveRequest() {
         status: nextStatus,
         approvalSteps: nextApprovalSteps,
       })
-      if (confirmed) {
-        queryClient.setQueryData<LeaveListRow[]>(['hr', 'leave-list'], (rows) =>
-          (rows ?? []).map((row) =>
-            row.ApplicationCode === selected.requestNo ? { ...row, Status: nextStatus } : row,
-          ),
-        )
-      }
+      queryClient.setQueryData<LeaveListRow[]>(['hr', 'leave-list'], (rows) =>
+        (rows ?? []).map((row) =>
+          row.ApplicationCode === selected.requestNo ? { ...row, Status: nextStatus } : row,
+        ),
+      )
       toast.success(result.message || 'Leave application sent for approval')
       await queryClient.invalidateQueries({ queryKey: ['dashboard'] })
       const approvedLeaveType = payloadValue(selected.payload ?? {}, [
@@ -1069,9 +1204,6 @@ export function LeaveRequest() {
       ])
       if (approvedLeaveType && approvedLeaveType !== '—') {
         await queryClient.invalidateQueries({ queryKey: ['hr', 'leave-balance', approvedLeaveType] })
-      }
-      if (!confirmed) {
-        void syncLeaveStatusFromBc(selected.requestNo, selected.id, queryClient)
       }
       try {
         const detail = await fetchLeaveRequestDetail(selected.requestNo)
@@ -1181,14 +1313,18 @@ export function LeaveRequest() {
     }
     return []
   }, [selected, selectedEffectiveStatus, approvalRouteQuery.data])
+  const selectedSentBack = sentBackInfo(selected)
+  const selectedReopenedSentBack = selectedEffectiveStatus === 'Returned' && !selectedSentBack?.reopenRequired
   const selectedIsMutable = selected
-    ? ['Open', 'Draft', 'Pending Approval'].includes(selectedEffectiveStatus)
+    ? ['Open', 'Draft', 'Pending Approval', 'Returned'].includes(selectedEffectiveStatus)
     : false
   const selectedCanRequestApproval = selected
-    ? ['Open', 'Draft'].includes(selectedEffectiveStatus)
+    ? ['Open', 'Draft'].includes(selectedEffectiveStatus) || selectedReopenedSentBack
     : false
   const selectedCanDelete = selectedCanRequestApproval
-  const selectedCanCancel = selectedEffectiveStatus === 'Pending Approval'
+  const selectedCanCancel =
+    selectedEffectiveStatus === 'Pending Approval' ||
+    (selectedEffectiveStatus === 'Returned' && Boolean(selectedSentBack?.reopenRequired))
 
   return (
     <PageWrapper
@@ -1293,135 +1429,352 @@ export function LeaveRequest() {
                   You have no available leave balance for this type. Contact HR if you believe this is incorrect.
                 </div>
               ) : null}
-              <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
-                {!isHourly ? (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="appliedDays">Applied Days</Label>
-                    <Input
-                      id="appliedDays"
-                      type="number"
-                      step="0.5"
-                      min="0.5"
-                      value={appliedDays}
-                      onChange={(e) => setAppliedDays(e.target.value)}
-                      disabled={halfDay !== '0'}
-                    />
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="appliedHours">Applied Hours</Label>
-                    <Input
-                      id="appliedHours"
-                      type="number"
-                      step="0.5"
-                      min="0.5"
-                      max="4"
-                      value={appliedHours}
-                      onChange={(e) => setAppliedHours(e.target.value)}
-                    />
-                  </div>
-                )}
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="halfDay">Select Whether Half Day</Label>
-                  <Select
-                    id="halfDay"
-                    value={halfDay}
-                    onChange={(e) => setHalfDay(e.target.value as HalfDayValue)}
-                    options={halfDayOptions.map((o) => ({ value: o.value, label: o.label }))}
-                  />
+              {!isMaternityLeave && !isHourly ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+                  <Label className="text-xs font-semibold text-slate-800">Application Schedule Pattern</Label>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    Choose whether you are applying for consecutive calendar days or a custom flexible schedule with alternate days &amp; morning/afternoon shifts.
+                  </p>
+                  <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      onClick={() => setLeavePatternMode('consecutive')}
+                      className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs font-semibold transition-all ${
+                        leavePatternMode === 'consecutive'
+                          ? 'border-emerald-600 bg-emerald-50 text-emerald-900 shadow-sm ring-1 ring-emerald-500/20'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                      }`}
+                    >
+                      <Calendar className="h-4 w-4 text-emerald-600 flex-shrink-0" />
+                      <div>
+                        <div>Consecutive Days (Standard)</div>
+                        <div className="text-[10px] font-normal text-slate-500">Continuous single date range</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setLeavePatternMode('flexible')}
+                      className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs font-semibold transition-all ${
+                        leavePatternMode === 'flexible'
+                          ? 'border-teal-600 bg-teal-50 text-teal-900 shadow-sm ring-1 ring-teal-500/20'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                      }`}
+                    >
+                      <CalendarDays className="h-4 w-4 text-teal-600 flex-shrink-0" />
+                      <div>
+                        <div>Flexible / Alternate Days &amp; Shifts</div>
+                        <div className="text-[10px] font-normal text-slate-500">Alternate days, Morning / Afternoon shifts</div>
+                      </div>
+                    </button>
+                  </div>
                 </div>
+              ) : null}
 
-                {!isMaternityLeave && !isHourly ? (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="startDate">Start Date</Label>
-                    <Input
-                      id="startDate"
-                      type="date"
-                      value={startDate}
-                      onChange={(e) => setStartDate(e.target.value)}
-                      min={requiresMedicalAttachment ? todayIso : undefined}
-                      max={requiresMedicalAttachment ? tomorrowIso : undefined}
-                    />
-                    {requiresMedicalAttachment ? (
-                      <p className="text-xs text-slate-500">
-                        Sick leave may start today or tomorrow only.
+              {leavePatternMode === 'flexible' && !isMaternityLeave && !isHourly ? (
+                <div className="rounded-xl border border-teal-200 bg-white p-4 shadow-sm space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                        <CalendarDays className="h-4 w-4 text-teal-600" />
+                        Flexible Leave Dates &amp; Shift Breakdown
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        Select specific dates, alternate days (on duty vs on leave), and morning or afternoon half days.
                       </p>
+                    </div>
+                    {flexibleDays.length > 0 ? (
+                      <span className="rounded-full bg-teal-100 px-3 py-1 text-xs font-bold text-teal-800">
+                        Total: {appliedDays || '0'} day(s) selected
+                      </span>
                     ) : null}
                   </div>
-                ) : !isMaternityLeave ? (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="startDateTime">Start Date Time</Label>
-                    <Input
-                      id="startDateTime"
-                      type="datetime-local"
-                      value={startDateTime}
-                      onChange={(e) => setStartDateTime(e.target.value)}
-                      min={requiresMedicalAttachment ? `${todayIso}T00:00` : undefined}
-                      max={requiresMedicalAttachment ? `${tomorrowIso}T23:59` : undefined}
-                    />
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="deliveryDate">
-                      Expected Delivery Date <span className="text-red-500">*</span>
-                    </Label>
-                    <Input
-                      id="deliveryDate"
-                      type="date"
-                      value={deliveryDate}
-                      onChange={(e) => setDeliveryDate(e.target.value)}
-                      required
-                    />
-                    <p className="text-xs text-slate-500">
-                      Business Central calculates maternity start, end, and return dates from this delivery date.
-                    </p>
-                  </div>
-                )}
-              </div>
 
-              <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
-                {!isMaternityLeave ? (
-                  <>
-                    <div className="space-y-1.5">
-                      <Label>Duration</Label>
-                      <p className="flex h-10 items-center text-sm font-semibold text-slate-700">
-                        {appliedDays || appliedHours || DASH}
-                      </p>
+                  {/* Range generator & single date adder */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 bg-slate-50 p-3 rounded-lg border border-slate-200 text-xs">
+                    <div className="sm:col-span-3">
+                      <Label className="text-[11px] font-semibold text-slate-600">Period Start Date</Label>
+                      <Input
+                        type="date"
+                        value={rangeStart}
+                        onChange={(e) => setRangeStart(e.target.value)}
+                        className="mt-1 h-8 text-xs bg-white"
+                      />
                     </div>
-                    <div className="space-y-1.5">
-                      <Label>End Date</Label>
-                      <p className="flex h-10 items-center text-sm font-semibold text-slate-700">
-                        {datesLoading ? <Skeleton className="h-5 w-32" /> : endDate ? formatPretty(endDate) : DASH}
-                      </p>
+                    <div className="sm:col-span-3">
+                      <Label className="text-[11px] font-semibold text-slate-600">Period End Date</Label>
+                      <Input
+                        type="date"
+                        value={rangeEnd}
+                        onChange={(e) => setRangeEnd(e.target.value)}
+                        className="mt-1 h-8 text-xs bg-white"
+                      />
                     </div>
-                    <div className="space-y-1.5">
-                      <Label>Return Date</Label>
-                      <p className="flex h-10 items-center text-sm font-semibold text-slate-700">
-                        {datesLoading ? (
-                          <Skeleton className="h-5 w-32" />
-                        ) : returnDate ? (
-                          `${formatPretty(returnDate)}${returnDate === endDate ? ' (Afternoon)' : ''}`
-                        ) : DASH}
-                      </p>
+                    <div className="sm:col-span-3 flex items-end">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={handleGenerateRange}
+                        className="h-8 w-full border-teal-300 text-teal-800 hover:bg-teal-50"
+                      >
+                        Generate Date Range
+                      </Button>
                     </div>
-                    {!isHourly &&
-                    halfDay === '0' &&
-                    !datesLoading &&
-                    saturdayCountedAsHalfDay(startDate, endDate, returnDate, Number(appliedDays)) ? (
-                      <p className="rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-900 sm:col-span-3">
-                        Saturday is half a working day at ABH, so each Saturday in this period uses 0.5 leave day
-                        {returnDate === endDate
-                          ? ' — the leave ends at midday on the End Date and you return that afternoon. Add 0.5 day to be off the whole End Date.'
-                          : '.'}
-                      </p>
-                    ) : null}
-                  </>
-                ) : (
-                  <div className="sm:col-span-3 rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-sm text-sky-900">
-                    Start, end, and return dates are calculated automatically after you save the application.
+                    <div className="sm:col-span-3 flex items-end gap-1">
+                      <div className="flex-1">
+                        <Label className="text-[11px] font-semibold text-slate-600">Add Individual Date</Label>
+                        <Input
+                          type="date"
+                          value={singleDateInput}
+                          onChange={(e) => setSingleDateInput(e.target.value)}
+                          className="mt-1 h-8 text-xs bg-white"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => addSingleFlexibleDay(singleDateInput)}
+                        className="h-8 bg-teal-600 text-white hover:bg-teal-700 px-2.5"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </Button>
+                    </div>
                   </div>
-                )}
+
+                  {/* Schedule table */}
+                  {flexibleDays.length > 0 ? (
+                    <div className="overflow-x-auto rounded-lg border border-slate-200">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-100/80 font-semibold text-slate-600 border-b border-slate-200">
+                          <tr>
+                            <th className="py-2 px-3">Date</th>
+                            <th className="py-2 px-3">Day of Week</th>
+                            <th className="py-2 px-3">Leave Shift / Period</th>
+                            <th className="py-2 px-3">Units (Days)</th>
+                            <th className="py-2 px-3 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {flexibleDays.map((item) => (
+                            <tr
+                              key={item.date}
+                              className={`transition-colors ${
+                                item.period === 'DUTY' ? 'bg-slate-50/50 text-slate-400' : 'bg-white hover:bg-teal-50/20'
+                              }`}
+                            >
+                              <td className="py-2 px-3 font-semibold text-slate-800">
+                                {formatPretty(item.date)}
+                              </td>
+                              <td className="py-2 px-3 text-slate-600">{item.dayOfWeek}</td>
+                              <td className="py-2 px-3">
+                                <select
+                                  value={item.period}
+                                  onChange={(e) =>
+                                    updateFlexibleDayPeriod(item.date, e.target.value as LeaveSchedulePeriod)
+                                  }
+                                  className={`rounded border px-2 py-1 text-xs font-medium ${
+                                    item.period === 'FULL'
+                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                                      : item.period === 'AM' || item.period === 'PM'
+                                        ? 'border-teal-300 bg-teal-50 text-teal-900'
+                                        : 'border-slate-200 bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  <option value="FULL">Full Day Leave (1.0)</option>
+                                  <option value="AM">Morning Leave (0.5 AM)</option>
+                                  <option value="PM">Afternoon Leave (0.5 PM)</option>
+                                  <option value="DUTY">Working Day / On Duty (0.0)</option>
+                                </select>
+                              </td>
+                              <td className="py-2 px-3 font-bold">
+                                {item.period === 'DUTY' ? (
+                                  <span className="text-slate-400">0.0 (Duty)</span>
+                                ) : (
+                                  <span className="text-emerald-700">+{item.units.toFixed(1)} day</span>
+                                )}
+                              </td>
+                              <td className="py-2 px-3 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => removeFlexibleDay(item.date)}
+                                  className="text-slate-400 hover:text-red-600 p-1"
+                                  title="Remove date"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="py-6 text-center text-xs text-slate-500 bg-slate-50/50 rounded-lg border border-dashed border-slate-200">
+                      Use the date range generator above or add individual dates to build your alternate leave schedule.
+                    </div>
+                  )}
+
+                  {/* Summary of flexible schedule */}
+                  {flexibleDays.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-emerald-50/60 p-3 rounded-lg border border-emerald-200 text-xs text-emerald-950">
+                      <div>
+                        <span className="text-slate-500 block text-[10px] font-semibold">Total Applied</span>
+                        <span className="font-bold text-sm text-emerald-800">{appliedDays || '0'} day(s)</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block text-[10px] font-semibold">First Leave Date</span>
+                        <span className="font-semibold">{startDate ? formatPretty(startDate) : DASH}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block text-[10px] font-semibold">Last Leave Date</span>
+                        <span className="font-semibold">{endDate ? formatPretty(endDate) : DASH}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block text-[10px] font-semibold">Return to Duty</span>
+                        <span className="font-semibold">{returnDate ? formatPretty(returnDate) : DASH}</span>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                /* Consecutive Standard Mode */
+                <>
+                  <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
+                    {!isHourly ? (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="appliedDays">Applied Days</Label>
+                        <Input
+                          id="appliedDays"
+                          type="number"
+                          step="0.5"
+                          min="0.5"
+                          value={appliedDays}
+                          onChange={(e) => setAppliedDays(e.target.value)}
+                          disabled={halfDay !== '0'}
+                        />
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="appliedHours">Applied Hours</Label>
+                        <Input
+                          id="appliedHours"
+                          type="number"
+                          step="0.5"
+                          min="0.5"
+                          max="4"
+                          value={appliedHours}
+                          onChange={(e) => setAppliedHours(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor="halfDay">Select Whether Half Day</Label>
+                      <Select
+                        id="halfDay"
+                        value={halfDay}
+                        onChange={(e) => setHalfDay(e.target.value as HalfDayValue)}
+                        options={halfDayOptions.map((o) => ({ value: o.value, label: o.label }))}
+                      />
+                    </div>
+
+                    {!isMaternityLeave && !isHourly ? (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="startDate">Start Date</Label>
+                        <Input
+                          id="startDate"
+                          type="date"
+                          value={startDate}
+                          onChange={(e) => setStartDate(e.target.value)}
+                          min={requiresMedicalAttachment ? todayIso : undefined}
+                          max={requiresMedicalAttachment ? tomorrowIso : undefined}
+                        />
+                        {requiresMedicalAttachment ? (
+                          <p className="text-xs text-slate-500">
+                            Sick leave may start today or tomorrow only.
+                          </p>
+                        ) : null}
+                      </div>
+                    ) : !isMaternityLeave ? (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="startDateTime">Start Date Time</Label>
+                        <Input
+                          id="startDateTime"
+                          type="datetime-local"
+                          value={startDateTime}
+                          onChange={(e) => setStartDateTime(e.target.value)}
+                          min={requiresMedicalAttachment ? `${todayIso}T00:00` : undefined}
+                          max={requiresMedicalAttachment ? `${tomorrowIso}T23:59` : undefined}
+                        />
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="deliveryDate">
+                          Expected Delivery Date <span className="text-red-500">*</span>
+                        </Label>
+                        <Input
+                          id="deliveryDate"
+                          type="date"
+                          value={deliveryDate}
+                          onChange={(e) => setDeliveryDate(e.target.value)}
+                          required
+                        />
+                        <p className="text-xs text-slate-500">
+                          Business Central calculates maternity start, end, and return dates from this delivery date.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
+                    {!isMaternityLeave ? (
+                      <>
+                        <div className="space-y-1.5">
+                          <Label>Duration</Label>
+                          <p className="flex h-10 items-center text-sm font-semibold text-slate-700">
+                            {appliedDays || appliedHours || DASH}
+                          </p>
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label>End Date</Label>
+                          <p className="flex h-10 items-center text-sm font-semibold text-slate-700">
+                            {datesLoading ? <Skeleton className="h-5 w-32" /> : endDate ? formatPretty(endDate) : DASH}
+                          </p>
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label>Return Date</Label>
+                          <p className="flex h-10 items-center text-sm font-semibold text-slate-700">
+                            {datesLoading ? (
+                              <Skeleton className="h-5 w-32" />
+                            ) : returnDate ? (
+                              `${formatPretty(returnDate)}${returnDate === endDate ? ' (Afternoon)' : ''}`
+                            ) : DASH}
+                          </p>
+                        </div>
+                        {!isHourly &&
+                        halfDay === '0' &&
+                        !datesLoading &&
+                        saturdayCountedAsHalfDay(startDate, endDate, returnDate, Number(appliedDays)) ? (
+                          <p className="rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-900 sm:col-span-3">
+                            Saturday is half a working day at ABH, so each Saturday in this period uses 0.5 leave day
+                            {returnDate === endDate
+                              ? ' — the leave ends at midday on the End Date and you return that afternoon. Add 0.5 day to be off the whole End Date.'
+                              : '.'}
+                          </p>
+                        ) : null}
+                      </>
+                    ) : (
+                      <div className="sm:col-span-3 rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-sm text-sky-900">
+                        Start, end, and return dates are calculated automatically after you save the application.
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+              <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
                 <div className="space-y-1.5">
                   <Label htmlFor="reliever">Reliever</Label>
                   <Select
@@ -1537,6 +1890,13 @@ export function LeaveRequest() {
             ) : (
               <>
                 <RequestProgress status={selectedEffectiveStatus} approvalSteps={selected.approvalSteps} />
+                {selectedSentBack ? (
+                  <SentBackNotice
+                    sentBack={selectedSentBack}
+                    busy={detailAction === 'cancel'}
+                    onReopen={() => void cancelSelectedLeave()}
+                  />
+                ) : null}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="text-xs text-slate-500">Application No.</p>
@@ -1655,15 +2015,76 @@ export function LeaveRequest() {
                       {payloadValue(selectedPayload, ['RelieverName', 'Reliever_Name', 'Reliever'])}
                     </dd>
                   </div>
-                  <div>
+                  <div className="col-span-2">
                     <dt className="text-xs text-slate-500">Reason</dt>
                     <dd className="text-sm font-medium">
-                      {payloadValue(selectedPayload, ['Reason', 'reason'])}
+                      {(() => {
+                        const rawReason = String(
+                          payloadValue(selectedPayload, ['fullReason', 'full_reason', 'Reason', 'reason']) || '',
+                        )
+                        const flexSchedule = (selectedPayload as any)?.flexibleSchedule as
+                          | Array<{ date: string; period: string }>
+                          | undefined
+                        if (flexSchedule && Array.isArray(flexSchedule) && flexSchedule.length > 0) {
+                          const cleanReason = rawReason.replace(/^\[Flexible Schedule: [^\]]+\](?:\s*—\s*)?/s, '')
+                          return (
+                            <div className="mt-1 space-y-2">
+                              {cleanReason ? <p className="text-slate-800">{cleanReason}</p> : null}
+                              <div className="rounded-lg border border-teal-200 bg-teal-50/70 p-3 text-xs">
+                                <div className="flex items-center gap-1.5 font-semibold text-teal-800 mb-1.5">
+                                  <CalendarDays className="h-4 w-4" />
+                                  Flexible Schedule Breakdown:
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {flexSchedule.map((dayItem, idx) => (
+                                    <span
+                                      key={idx}
+                                      className="inline-flex items-center rounded-md bg-white px-2 py-1 font-medium text-teal-700 shadow-sm border border-teal-200"
+                                    >
+                                      {formatPretty(dayItem.date)} ({dayItem.period === 'FULL' ? 'Full Day' : dayItem.period === 'AM' ? 'Morning' : 'Afternoon'})
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        }
+                        const match = rawReason.match(/^\[Flexible Schedule: ([^\]]+)\](?:\s*—\s*(.*))?$/s)
+                        if (match) {
+                          const scheduleText = match[1]
+                          const userText = match[2] || 'Flexible schedule leave application'
+                          const daysList = scheduleText.split(',').map((s) => s.trim()).filter(Boolean)
+                          return (
+                            <div className="mt-1 space-y-2">
+                              <p className="text-slate-800">{userText}</p>
+                              <div className="rounded-lg border border-teal-200 bg-teal-50/70 p-3 text-xs">
+                                <div className="flex items-center gap-1.5 font-semibold text-teal-800 mb-1.5">
+                                  <CalendarDays className="h-4 w-4" />
+                                  Flexible Schedule Breakdown:
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {daysList.map((dayItem, idx) => (
+                                    <span
+                                      key={idx}
+                                      className="inline-flex items-center rounded-md bg-white px-2 py-1 font-medium text-teal-700 shadow-sm border border-teal-200"
+                                    >
+                                      {dayItem}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        }
+                        return rawReason
+                      })()}
                     </dd>
                   </div>
                 </dl>
 
                 {(() => {
+                  if (!selectedCanRequestApproval) return null
+                  const attachmentCount = selected.attachments?.length ?? 0
                   const leaveTypeText = [
                     payloadValue(selectedPayload, [
                       'LeaveType',
@@ -1680,6 +2101,13 @@ export function LeaveRequest() {
                     .filter((value) => value && value !== DASH)
                     .join(' ')
                   if (/sick|medical|illness|hospital/i.test(leaveTypeText)) {
+                    if (attachmentCount > 0) {
+                      return (
+                        <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                          Supporting medical document attached ({attachmentCount} file{attachmentCount === 1 ? '' : 's'}). Click Request Approval below to send for approval.
+                        </p>
+                      )
+                    }
                     return (
                       <p className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs text-orange-900">
                         Sick leave: upload a supporting document here, then click Request Approval. Attachment is checked only when you request approval.
@@ -1687,6 +2115,13 @@ export function LeaveRequest() {
                     )
                   }
                   if (/wedding|marriage/i.test(leaveTypeText)) {
+                    if (attachmentCount > 0) {
+                      return (
+                        <p className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                          Marriage certificate attached ({attachmentCount} file{attachmentCount === 1 ? '' : 's'}). Click Request Approval below to send for approval.
+                        </p>
+                      )
+                    }
                     return (
                       <p className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs text-orange-900">
                         Marriage leave: upload the wedding / marriage certificate here, then click Request Approval. Attachment is checked only when you request approval.
@@ -1699,8 +2134,10 @@ export function LeaveRequest() {
                 <RequestAttachments
                   requestId={selected.id}
                   attachments={selected.attachments}
-                  canUpload={canUploadRequestAttachments(selectedEffectiveStatus)}
-                  canDelete={canDeleteRequestItems(selectedEffectiveStatus)}
+                  attachmentHistory={selected.attachmentHistory}
+                  canUpload={canModifyRequestAttachments({ ...selected, status: selectedEffectiveStatus }, 'leave')}
+                  canDelete={canModifyRequestAttachments({ ...selected, status: selectedEffectiveStatus }, 'leave')}
+                  canReplace={canModifyRequestAttachments({ ...selected, status: selectedEffectiveStatus }, 'leave')}
                   onUpdated={async (request) => {
                     queryClient.setQueryData(['hr', 'leave-detail', selected.id], request)
                     try {

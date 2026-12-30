@@ -1,5 +1,6 @@
 import type { LucideIcon } from 'lucide-react'
 import type { PortalRole } from '@/config/roles'
+import { portalAdminRoles } from '@/config/roleAccess'
 import {
   ArrowRightLeft,
   BadgeCheck,
@@ -21,6 +22,7 @@ import {
   Fuel,
   Gauge,
   Headphones,
+  History,
   Home,
   KeyRound,
   Landmark,
@@ -31,6 +33,7 @@ import {
   ShoppingCart,
   Store,
   Ticket,
+  ToggleRight,
   UserRound,
   UsersRound,
   Wallet,
@@ -84,7 +87,6 @@ export const navigationMenu: NavItem[] = [
       { label: 'Salary Advance Request', path: '/hr/salary-advance', icon: Banknote },
       { label: 'Overtime Request', path: '/hr/overtime-work-request', icon: ClipboardList },
       { label: 'Overtime Payment Request', path: '/hr/overtime-request', icon: ClipboardCopy },
-      { label: 'Travel Request', path: '/hr/travel-request', icon: Plane },
       {
         label: 'Resignation, Exit & Transfer',
         icon: DoorOpen,
@@ -115,6 +117,7 @@ export const navigationMenu: NavItem[] = [
       { label: 'Staff Claims', path: '/finance/staff-claim', icon: BadgeCheck },
       { label: 'Medical Claim', path: '/finance/medical-claim', icon: BadgeCheck },
       { label: 'Payment Vouchers', path: '/finance/payment-voucher', icon: ReceiptText },
+      { label: 'Executive Payment Desk (COO / CEO)', path: '/finance/coo-payment-approvals', icon: ShieldCheck },
       { label: 'Petty Cash Request', path: '/finance/petty-cash', icon: Banknote },
       { label: 'Petty Cash Replenishment', path: '/finance/petty-cash-replenishment', icon: ReceiptText },
     ],
@@ -123,8 +126,8 @@ export const navigationMenu: NavItem[] = [
     label: 'Operation Services',
     icon: Building2,
     children: [
+      { label: 'Service & Facility Request', path: '/facility/service-facility-request', icon: Wrench },
       { label: 'Store Requisition', path: '/facility/store-requisition', icon: Store },
-      { label: 'Transport Requisition', path: '/facility/transport-request', icon: Car },
       { label: 'Fuel Requisition', path: '/facility/fuel-request', icon: Fuel },
       { label: 'Maintenance Request', path: '/facility/maintenance-request', icon: Wrench },
     ],
@@ -138,7 +141,6 @@ export const navigationMenu: NavItem[] = [
         label: 'Foreign Purchase',
         path: '/facility/foreign-purchase-request',
         icon: ShoppingCart,
-        underConstruction: true,
       },
     ],
   },
@@ -202,6 +204,15 @@ export const navigationMenu: NavItem[] = [
     children: [
       { label: 'Department Staff', path: '/hod/team-requests', icon: UsersRound },
       { label: 'Staff on Leave', path: '/hod/staff-on-leave', icon: Plane },
+    ],
+  },
+  {
+    label: 'Administration',
+    icon: ShieldCheck,
+    roles: portalAdminRoles,
+    children: [
+      { label: 'Module Management', path: '/admin/modules', icon: ToggleRight },
+      { label: 'Audit Log', path: '/admin/audit-log', icon: History },
     ],
   },
   {

@@ -43,6 +43,23 @@ export type AdvanceSettlementContext = {
   supportsExpenseEntries?: boolean
   /** BC 1.0.3.669: Option 1 (full with receipt) / Option 2 (with and without receipt) settlement. */
   supportsSettlementOptions?: boolean
+  /** BC 1.0.3.723: the Finance Checker closes a posted settlement; settlement is done only after closing. */
+  supportsSettlementClosing?: boolean
+  settlementDone?: boolean
+  financeReview?: 'waiting' | 'sentBack' | 'closed' | ''
+  financeClosedOn?: string
+  /** BC 1.0.3.728: Settlement V2 workflow stage + linked advance totals & PVs. */
+  flowStage?: string
+  linkedAdvancesTotal?: number
+  linkedPvNos?: string[]
+  /** Returned by Payables / Reviewer before posting so originating requester can correct & resubmit. */
+  returnedForCorrection?: boolean
+  returnComment?: string
+  returnedBy?: string
+  returnedAt?: string
+  /** Receipt-by-receipt details & 3% WHT (>20k Goods / >10k Services). */
+  receipts?: SettlementReceiptEntry[]
+  whtSummary?: SettlementWhtSummary
   awaitingReceipt?: AwaitingReceiptAdvance[]
   surrenderNo: string
   status: string
@@ -78,6 +95,50 @@ export type AdvanceSettlementContext = {
   lines: SettlementLine[]
 }
 
+export type PurchaseTransactionType = 'goods' | 'services' | 'exempt'
+export type SettlementReceiptType = 'Receipt with TIN No' | 'Non-Receipt' | 'Per Diem'
+
+export interface SettlementReceiptEntry {
+  id: string
+  entryNo?: number
+  surrenderNo: string
+  receiptNo: string
+  receiptDate: string
+  vendorName: string
+  vendorTin: string
+  receiptType?: SettlementReceiptType
+  transactionType: PurchaseTransactionType
+  description: string
+  grossAmount: number
+  beforeVatAmount?: number
+  vatPercent?: number
+  vatAmount?: number
+  includingTotal?: number
+  thresholdAmount: number
+  whtEligible: boolean
+  whtRate: number
+  whtAmount: number
+  netAmount: number
+  taxRemark?: string
+  verifiedByFinance: boolean
+  verifiedBy?: string
+  verifiedAt?: string
+  recordedBy?: string
+  updatedAt: string
+}
+
+export interface SettlementWhtSummary {
+  receiptCount: number
+  eligibleCount: number
+  totalBeforeVat?: number
+  totalVat?: number
+  totalIncludingVat?: number
+  totalGross: number
+  totalWhtEligibleBase: number
+  totalWht: number
+  totalNet: number
+}
+
 /** One expense line of a settlement (PortalAdvanceSettlementContext `lines`; `lineNo` is BC's Entry No). */
 export type SettlementLine = {
   lineNo?: number | string
@@ -91,7 +152,26 @@ export type SettlementLine = {
   referenceNo?: string
   /** BC 1.0.3.663: added by the employee in ESSP (not copied from the advance). */
   esspEntry?: boolean
+  /** BC 1.0.3.728: tax & VAT enrichment */
+  receiptType?: SettlementReceiptType
+  beforeVatAmount?: number
+  vatPercent?: number
+  vatAmount?: number
+  includingTotal?: number
+  taxRemark?: string
   [key: string]: unknown
+}
+
+export type SettlementQueueItem = {
+  no: string
+  employeeNo: string
+  employeeName: string
+  imprestIssueDocNo: string
+  status: string
+  flowStage: string
+  date: string
+  totalAmount: number
+  actualSpent: number
 }
 
 export async function fetchAdvanceSettlementContext(surrenderNo = '') {
@@ -166,4 +246,107 @@ export async function confirmAdvanceReceipt(advanceNo: string, remarks = '') {
     `/api/advance-payment/${encodeURIComponent(advanceNo)}/confirm-receipt`,
     { remarks },
   )
+}
+
+export async function returnAdvanceSettlement(surrenderNo: string, comment: string) {
+  requireAuthApiUrl()
+  return authPost<{
+    ok: boolean
+    surrenderNo: string
+    returnedForCorrection: boolean
+    returnComment: string
+    returnedBy: string
+    returnedAt: string
+    context?: AdvanceSettlementContext | null
+  }>('/api/advance-settlement/return', { surrenderNo, comment })
+}
+
+export async function fetchAdvanceSettlementReceipts(surrenderNo: string) {
+  requireAuthApiUrl()
+  return authGet<{
+    surrenderNo: string
+    receipts: SettlementReceiptEntry[]
+    whtSummary: SettlementWhtSummary
+  }>(`/api/advance-settlement/receipts?surrenderNo=${encodeURIComponent(surrenderNo)}`)
+}
+
+export async function saveAdvanceSettlementReceipt(payload: {
+  id?: string
+  entryNo?: number
+  surrenderNo: string
+  receiptNo: string
+  receiptDate: string
+  vendorName: string
+  vendorTin?: string
+  receiptType?: SettlementReceiptType
+  vatPercent?: number
+  transactionType: PurchaseTransactionType
+  description: string
+  grossAmount: number
+  taxRemark?: string
+  verifiedByFinance?: boolean
+}) {
+  requireAuthApiUrl()
+  return authPost<{
+    ok: boolean
+    surrenderNo: string
+    receipts: SettlementReceiptEntry[]
+    whtSummary: SettlementWhtSummary
+  }>('/api/advance-settlement/receipts', payload)
+}
+
+export async function deleteAdvanceSettlementReceipt(surrenderNo: string, receiptId: string) {
+  requireAuthApiUrl()
+  return authDelete<{
+    ok: boolean
+    surrenderNo: string
+    receipts: SettlementReceiptEntry[]
+    whtSummary: SettlementWhtSummary
+  }>(`/api/advance-settlement/receipts/${encodeURIComponent(surrenderNo)}/${encodeURIComponent(receiptId)}`)
+}
+
+/** BC 1.0.3.728 — Reviewer / OD / Finance / Approver / COO queue across employees. */
+export async function fetchSettlementReviewQueue() {
+  requireAuthApiUrl()
+  return authGet<{ items: SettlementQueueItem[] }>('/api/advance-settlement/queue')
+}
+
+export async function submitSettlementToOd(surrenderNo: string) {
+  requireAuthApiUrl()
+  return authPost<{ ok: boolean; surrenderNo: string }>('/api/advance-settlement/submit-to-od', { surrenderNo })
+}
+
+export async function odSendSettlementSummary(surrenderNo: string) {
+  requireAuthApiUrl()
+  return authPost<{ ok: boolean; surrenderNo: string }>('/api/advance-settlement/od-send-summary', { surrenderNo })
+}
+
+export async function confirmSettlementSummary(surrenderNo: string) {
+  requireAuthApiUrl()
+  return authPost<{ ok: boolean; surrenderNo: string }>('/api/advance-settlement/confirm-summary', { surrenderNo })
+}
+
+export async function approveSettlementV2Step(surrenderNo: string) {
+  requireAuthApiUrl()
+  return authPost<{ ok: boolean; surrenderNo: string }>('/api/advance-settlement/approve-step', { surrenderNo })
+}
+
+export async function linkAdvanceToSettlement(surrenderNo: string, advanceNo: string) {
+  requireAuthApiUrl()
+  return authPost<{ ok: boolean; surrenderNo: string; advanceNo: string }>('/api/advance-settlement/link-advance', {
+    surrenderNo,
+    advanceNo,
+  })
+}
+
+export async function generateSettlementPerDiem(payload: {
+  surrenderNo: string
+  fromPlace: string
+  toPlace: string
+  startDateText: string
+  endDateText: string
+  dailyRate: number
+}) {
+  requireAuthApiUrl()
+  return authPost<{ ok: boolean; surrenderNo: string }>('/api/advance-settlement/generate-per-diem', payload)
 }

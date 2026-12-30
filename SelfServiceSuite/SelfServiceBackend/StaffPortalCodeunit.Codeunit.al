@@ -27,6 +27,7 @@ codeunit 50049 "Staff Portal Codeunit"
         CuCustomApprovals: Codeunit "Custom Approvals Codeunit";
         CuLeaveApprovals: Codeunit "Custom Approvals CU";
         CuApprovalsManagement: Codeunit "Approvals Mgmt.";
+        PortalWorkflowApprovalAuth: Codeunit "Portal Workflow Approval Auth";
         TbCommitments: Record Committment;
         CuBudgetaryControl: Codeunit "GLBudget-Open";
         // TbReceiptPaymentType: Record UnknownRecord52202804;
@@ -106,6 +107,9 @@ codeunit 50049 "Staff Portal Codeunit"
         if not FnFindOpenApprovalEntry(entryNo, docNo, PortalApproverID) then
             Error('Record to approve not found for approver %1.', PortalApproverID);
 
+        if (not isApprove) and (StrLen(DelChr(comments, '=', ' ')) < 3) then
+            Error('A rejection reason of at least 3 characters is required.');
+
         if (TbApprovalEntry."Sender ID" = '') or (TbApprovalEntry."Sender ID" = 'ADMIN') then begin
             RequesterUserID := FnStoreReqRequesterUserID(docNo, '');
             if (RequesterUserID <> '') and (RequesterUserID <> 'ADMIN') then begin
@@ -133,6 +137,7 @@ codeunit 50049 "Staff Portal Codeunit"
     procedure LeaveDocumentApproval(entryNo: Integer; docNo: Code[100]; userID: Code[100]; isApprove: Boolean; comments: Text[250]; leaveReliever: Code[30]) return_value: Boolean
     var
         TbLeaveApp: Record "HR Leave Application";
+        PortalLeaveNotification: Codeunit "Portal Leave Notification";
         PortalApproverID: Code[50];
         DocTypeForComment: Integer;
         RecordIdForComment: RecordId;
@@ -146,6 +151,9 @@ codeunit 50049 "Staff Portal Codeunit"
 
         if not FnFindOpenApprovalEntry(entryNo, docNo, PortalApproverID) then
             Error('Record to approve not found for approver %1.', PortalApproverID);
+
+        if (not isApprove) and (StrLen(DelChr(comments, '=', ' ')) < 3) then
+            Error('A rejection reason of at least 3 characters is required.');
 
         DocTypeForComment := TbApprovalEntry."Document Type";
         RecordIdForComment := TbApprovalEntry."Record ID to Approve";
@@ -170,6 +178,20 @@ codeunit 50049 "Staff Portal Codeunit"
         if not FnApprovalDecisionCompleted(entryNo, isApprove) then
             Error('Approval decision for %1 did not complete for approver %2.', docNo, PortalApproverID);
 
+        if isApprove then
+            PostPortalLeaveWhenFullyApproved(docNo);
+
+        // Persist the approval/rejection and its requester-visible comment
+        // before notification is queued. Email delivery is asynchronous and
+        // must not control the business decision transaction.
+        Commit();
+
+        if TbLeaveApp.Get(docNo) then
+            if isApprove then
+                PortalLeaveNotification.NotifyApprovedStep(TbLeaveApp, SequenceNoForComment)
+            else
+                PortalLeaveNotification.NotifyRejected(TbLeaveApp, comments);
+
         return_value := true;
     end;
 
@@ -188,10 +210,89 @@ codeunit 50049 "Staff Portal Codeunit"
             return_value := true;
             exit;
         end;
-        if LeaveApp.Status <> LeaveApp.Status::Approved then
+
+        // The portal shows Approved from the approval entries. The document Status
+        // can still be Pending Approval, and the balance is deducted only when
+        // Status is validated to Approved.
+        EnsureLeaveHeaderApproved(LeaveApp);
+        if (LeaveApp.Status <> LeaveApp.Status::Approved) and (LeaveApp.Status <> LeaveApp.Status::Posted) then
             Error('Leave application %1 must be fully approved before it can be posted.', applicationCode);
-        LeaveApp.fn_PostLeaveApplication(LeaveApp."Application Code");
+        CloseApprovedLeave(LeaveApp);
         return_value := true;
+    end;
+
+    local procedure PostPortalLeaveWhenFullyApproved(ApplicationCode: Code[50])
+    var
+        LeaveApp: Record "HR Leave Application";
+    begin
+        LeaveApp.Reset();
+        LeaveApp.SetRange("Application Code", ApplicationCode);
+        if not LeaveApp.FindFirst() then
+            exit;
+        if LeaveApp.Posted or (LeaveApp.Status = LeaveApp.Status::Posted) then
+            exit;
+        if not LeaveApprovalsAreComplete(LeaveApp."Application Code") then
+            exit;
+
+        EnsureLeaveHeaderApproved(LeaveApp);
+        CloseApprovedLeave(LeaveApp);
+    end;
+
+    local procedure LeaveApprovalsAreComplete(ApplicationCode: Code[50]): Boolean
+    var
+        OpenEntry: Record "Approval Entry";
+        ApprovedEntry: Record "Approval Entry";
+    begin
+        OpenEntry.Reset();
+        OpenEntry.SetRange("Table ID", Database::"HR Leave Application");
+        OpenEntry.SetRange("Document No.", ApplicationCode);
+        OpenEntry.SetFilter(Status, '%1|%2', OpenEntry.Status::Open, OpenEntry.Status::Created);
+        if not OpenEntry.IsEmpty() then
+            exit(false);
+
+        ApprovedEntry.Reset();
+        ApprovedEntry.SetRange("Table ID", Database::"HR Leave Application");
+        ApprovedEntry.SetRange("Document No.", ApplicationCode);
+        ApprovedEntry.SetRange(Status, ApprovedEntry.Status::Approved);
+        exit(not ApprovedEntry.IsEmpty());
+    end;
+
+    local procedure EnsureLeaveHeaderApproved(var LeaveApp: Record "HR Leave Application")
+    begin
+        if LeaveApp.Posted or (LeaveApp.Status = LeaveApp.Status::Posted) or (LeaveApp.Status = LeaveApp.Status::Approved) then
+            exit;
+        if not LeaveApprovalsAreComplete(LeaveApp."Application Code") then
+            Error('Leave application %1 is still waiting for an approver.', LeaveApp."Application Code");
+
+        LeaveApp.Validate(Status, LeaveApp.Status::Approved);
+        LeaveApp."Approval Status" := LeaveApp."Approval Status"::Approved;
+        LeaveApp.Modify(true);
+    end;
+
+    local procedure CloseApprovedLeave(var LeaveApp: Record "HR Leave Application")
+    var
+        LeaveAlloc: Record "HR Leave Allocation";
+    begin
+        if LeaveApp.Posted or (LeaveApp.Status = LeaveApp.Status::Posted) then
+            exit;
+
+        LeaveAlloc.Reset();
+        LeaveAlloc.SetRange("Document No.", LeaveApp."Application Code");
+        LeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
+        LeaveAlloc.SetRange(Posted, true);
+        if LeaveAlloc.IsEmpty() then begin
+            LeaveApp.fn_PostLeaveApplication(LeaveApp."Application Code");
+            exit;
+        end;
+
+        // Status.OnValidate already wrote the negative allocation. Mark the
+        // document posted without writing that day a second time.
+        LeaveApp.Status := LeaveApp.Status::Posted;
+        LeaveApp.Posted := true;
+        LeaveApp."Posted By" := UserId;
+        LeaveApp."Date Posted" := Today;
+        LeaveApp."Time Posted" := Time;
+        LeaveApp.Modify(true);
     end;
 
     local procedure FnFindOpenApprovalEntry(entryNo: Integer; docNo: Code[100]; portalApproverID: Code[50]): Boolean
@@ -230,242 +331,45 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     local procedure FnApproveOrRejectOnBehalfOfPortalUser(var ApprovalEntry: Record "Approval Entry"; PortalApproverID: Code[50]; isApprove: Boolean)
+    begin
+        FnApproveOrRejectNatively(ApprovalEntry, PortalApproverID, isApprove);
+    end;
+
+    local procedure FnApproveOrRejectNatively(ApprovalEntry: Record "Approval Entry"; PortalApproverID: Code[50]; isApprove: Boolean)
     var
+        WorkflowApprovalEntry: Record "Approval Entry";
         EntryNo: Integer;
-        DocNo: Code[20];
-        TableID: Integer;
-        SeqNo: Integer;
     begin
-        // Approvals Mgmt. authorizes the current BC session (ADMIN), not the portal user.
-        // Complete the same workflow outcome while retaining the real approver in the audit.
         EntryNo := ApprovalEntry."Entry No.";
-        DocNo := ApprovalEntry."Document No.";
-        TableID := ApprovalEntry."Table ID";
-        SeqNo := ApprovalEntry."Sequence No.";
+        WorkflowApprovalEntry.Reset();
+        WorkflowApprovalEntry.SetRange("Entry No.", EntryNo);
+        WorkflowApprovalEntry.SetRange("Table ID", ApprovalEntry."Table ID");
+        WorkflowApprovalEntry.SetRange("Document No.", ApprovalEntry."Document No.");
+        WorkflowApprovalEntry.SetRange("Record ID to Approve", ApprovalEntry."Record ID to Approve");
+        WorkflowApprovalEntry.SetRange("Approver ID", PortalApproverID);
+        WorkflowApprovalEntry.SetRange(Status, WorkflowApprovalEntry.Status::Open);
+        if not WorkflowApprovalEntry.FindFirst() then
+            Error('Approval entry %1 was not found for approver %2.', EntryNo, PortalApproverID);
 
+        // The SOAP session is the restricted portal service account, while the
+        // Approval Entry retains the real ABH approver. The single-session context
+        // authorizes only this exact verified entry through the native workflow
+        // check; it never grants the service account a general approval-admin role.
+        PortalWorkflowApprovalAuth.BeginDecision(WorkflowApprovalEntry, PortalApproverID);
         if isApprove then
-            FnPortalCompleteApprove(EntryNo, DocNo, TableID, SeqNo, PortalApproverID)
+            CuApprovalsManagement.ApproveApprovalRequests(WorkflowApprovalEntry)
         else
-            FnPortalCompleteReject(EntryNo, PortalApproverID);
-    end;
+            CuApprovalsManagement.RejectApprovalRequests(WorkflowApprovalEntry);
+        PortalWorkflowApprovalAuth.EndDecision();
 
-    local procedure FnPortalCompleteApprove(EntryNo: Integer; DocNo: Code[20]; TableID: Integer; SeqNo: Integer; PortalApproverID: Code[50])
-    var
-        AppEntry: Record "Approval Entry";
-        StoreReq: Record "Store Requistion Header";
-        PurchaseH: Record "Purchase Header";
-        PaymentHeader: Record "Payments Header";
-        ImprestH: Record "Imprest Header";
-        ClaimH: Record "Staff Claims Header";
-        ImpSurrender: Record "Imprest Surrender Header";
-        LeaveApp: Record "HR Leave Application";
-        StaffAdvanceHeader: Record "Staff Advance Header";
-    begin
-        AppEntry.Reset;
-        AppEntry.SetRange("Document No.", DocNo);
-        AppEntry.SetRange("Table ID", TableID);
-        AppEntry.SetRange("Sequence No.", SeqNo);
-        AppEntry.SetRange(Status, AppEntry.Status::Open);
-        if AppEntry.FindSet() then
-            repeat
-                AppEntry.Status := AppEntry.Status::Approved;
-                AppEntry."Approver ID" := PortalApproverID;
-                AppEntry."Last Modified By User ID" := PortalApproverID;
-                AppEntry.Modify();
-            until AppEntry.Next() = 0
-        else
-            if AppEntry.Get(EntryNo) then begin
-                AppEntry.Status := AppEntry.Status::Approved;
-                AppEntry."Approver ID" := PortalApproverID;
-                AppEntry."Last Modified By User ID" := PortalApproverID;
-                AppEntry.Modify();
-            end;
-
-        AppEntry.Reset;
-        AppEntry.SetRange("Document No.", DocNo);
-        AppEntry.SetRange("Table ID", TableID);
-        AppEntry.SetRange(Status, AppEntry.Status::Open);
-        if AppEntry.FindFirst() then
-            exit;
-
-        // Sequential workflows store later steps as Created. Open only the next sequence.
-        if FnActivateNextCreatedApprovalEntry(DocNo, TableID) then
-            exit;
-
-        if TableID = Database::"Store Requistion Header" then
-            if StoreReq.Get(DocNo) then
-                if StoreReq.Status = StoreReq.Status::"Pending Approval" then begin
-                    StoreReq.Status := StoreReq.Status::Released;
-                    StoreReq.Modify(false);
-                    exit;
-                end;
-
-        if TableID = Database::"Purchase Header" then begin
-            PurchaseH.Reset;
-            PurchaseH.SetRange("No.", DocNo);
-            if PurchaseH.FindFirst() then
-                if PurchaseH.Status = PurchaseH.Status::"Pending Approval" then begin
-                    PurchaseH.Status := PurchaseH.Status::Released;
-                    PurchaseH.Modify();
-                    exit;
-                end;
-        end;
-
-        if TableID = Database::"Payments Header" then
-            if PaymentHeader.Get(DocNo) then
-                if PaymentHeader.Status = PaymentHeader.Status::"Pending Approval" then begin
-                    PaymentHeader.Status := PaymentHeader.Status::Approved;
-                    PaymentHeader.Modify();
-                    exit;
-                end;
-
-        if TableID = Database::"Staff Claims Header" then
-            if ClaimH.Get(DocNo) then
-                if ClaimH.Status = ClaimH.Status::"Pending Approval" then begin
-                    ClaimH.Status := ClaimH.Status::Approved;
-                    ClaimH.Modify();
-                    exit;
-                end;
-
-        if TableID = Database::"Imprest Header" then
-            if ImprestH.Get(DocNo) then
-                if ImprestH.Status = ImprestH.Status::"Pending Approval" then begin
-                    ImprestH.Status := ImprestH.Status::Approved;
-                    ImprestH.Modify();
-                    exit;
-                end;
-
-        if TableID = Database::"Imprest Surrender Header" then
-            if ImpSurrender.Get(DocNo) then
-                if ImpSurrender.Status = ImpSurrender.Status::"Pending Approval" then begin
-                    ImpSurrender.Status := ImpSurrender.Status::Approved;
-                    ImpSurrender.Modify();
-                    exit;
-                end;
-
-        if TableID = Database::"Staff Advance Header" then
-            if StaffAdvanceHeader.Get(DocNo) then
-                if StaffAdvanceHeader.Status = StaffAdvanceHeader.Status::"Pending Approval" then begin
-                    StaffAdvanceHeader.Validate(Status, StaffAdvanceHeader.Status::Approved);
-                    StaffAdvanceHeader.Modify(true);
-                    exit;
-                end;
-
-        if TableID = Database::"HR Leave Application" then begin
-            LeaveApp.Reset;
-            LeaveApp.SetRange("Application Code", DocNo);
-            if LeaveApp.FindFirst() then
-                if LeaveApp.Status = LeaveApp.Status::"Pending Approval" then begin
-                    LeaveApp.Validate(Status, LeaveApp.Status::Approved);
-                    LeaveApp."Approval Status" := LeaveApp."Approval Status"::Approved;
-                    LeaveApp.Modify(true);
-                    // Validating Status to Approved writes the negative allocation.
-                    // Do not call fn_PostLeaveApplication as well.
-                    if not LeaveApp.Posted then begin
-                        LeaveApp.Status := LeaveApp.Status::Posted;
-                        LeaveApp.Posted := true;
-                        LeaveApp."Posted By" := UserId;
-                        LeaveApp."Date Posted" := Today;
-                        LeaveApp."Time Posted" := Time;
-                        LeaveApp.Modify(true);
-                    end;
-                end;
-        end;
-    end;
-
-    local procedure FnActivateNextCreatedApprovalEntry(DocNo: Code[20]; TableID: Integer): Boolean
-    var
-        AppEntry: Record "Approval Entry";
-        NextSequenceNo: Integer;
-    begin
-        AppEntry.Reset;
-        AppEntry.SetRange("Document No.", DocNo);
-        AppEntry.SetRange("Table ID", TableID);
-        AppEntry.SetRange(Status, AppEntry.Status::Created);
-        if AppEntry.FindSet() then
-            repeat
-                if (NextSequenceNo = 0) or (AppEntry."Sequence No." < NextSequenceNo) then
-                    NextSequenceNo := AppEntry."Sequence No.";
-            until AppEntry.Next() = 0;
-
-        if NextSequenceNo = 0 then
-            exit(false);
-
-        AppEntry.Reset;
-        AppEntry.SetRange("Document No.", DocNo);
-        AppEntry.SetRange("Table ID", TableID);
-        AppEntry.SetRange("Sequence No.", NextSequenceNo);
-        AppEntry.SetRange(Status, AppEntry.Status::Created);
-        if AppEntry.FindSet() then
-            repeat
-                AppEntry.Status := AppEntry.Status::Open;
-                AppEntry."Date-Time Sent for Approval" := CurrentDateTime;
-                AppEntry.Modify(false);
-            until AppEntry.Next() = 0;
-        exit(true);
-    end;
-
-    local procedure FnPortalCompleteReject(EntryNo: Integer; PortalApproverID: Code[50])
-    var
-        AppEntry: Record "Approval Entry";
-        PendingEntry: Record "Approval Entry";
-        LeaveApp: Record "HR Leave Application";
-        StaffAdvanceHeader: Record "Staff Advance Header";
-        StoreReqHeader: Record "Store Requistion Header";
-        PurchaseHeader: Record "Purchase Header";
-        DocNo: Code[20];
-        TableID: Integer;
-    begin
-        if AppEntry.Get(EntryNo) then begin
-            DocNo := AppEntry."Document No.";
-            TableID := AppEntry."Table ID";
-            AppEntry.Status := AppEntry.Status::Rejected;
-            AppEntry."Approver ID" := PortalApproverID;
-            AppEntry."Last Modified By User ID" := PortalApproverID;
-            AppEntry.Modify(false);
-
-            PendingEntry.Reset;
-            PendingEntry.SetRange("Document No.", DocNo);
-            PendingEntry.SetRange("Table ID", TableID);
-            PendingEntry.SetFilter(Status, '%1|%2', PendingEntry.Status::Open, PendingEntry.Status::Created);
-            if PendingEntry.FindSet() then
-                repeat
-                    PendingEntry.Status := PendingEntry.Status::Canceled;
-                    PendingEntry.Modify(false);
-                until PendingEntry.Next() = 0;
-
-            if TableID = Database::"HR Leave Application" then begin
-                LeaveApp.Reset;
-                LeaveApp.SetRange("Application Code", DocNo);
-                if LeaveApp.FindFirst() then begin
-                    LeaveApp.Validate(Status, LeaveApp.Status::Rejected);
-                    LeaveApp.Modify(true);
-                end;
-            end;
-
-            if TableID = Database::"Staff Advance Header" then
-                if StaffAdvanceHeader.Get(DocNo) then begin
-                    StaffAdvanceHeader.Validate(Status, StaffAdvanceHeader.Status::Cancelled);
-                    StaffAdvanceHeader.Modify(true);
-                end;
-
-            if TableID = Database::"Store Requistion Header" then
-                if StoreReqHeader.Get(DocNo) then begin
-                    StoreReqHeader.Status := StoreReqHeader.Status::Cancelled;
-                    StoreReqHeader.Modify(false);
-                end;
-
-            if TableID = Database::"Purchase Header" then begin
-                PurchaseHeader.Reset();
-                PurchaseHeader.SetRange("Document Type", PurchaseHeader."Document Type"::Quote);
-                PurchaseHeader.SetRange("No.", DocNo);
-                PurchaseHeader.SetRange(DocApprovalType, PurchaseHeader.DocApprovalType::Requisition);
-                if PurchaseHeader.FindFirst() then
-                    if PurchaseHeader.Status = PurchaseHeader.Status::"Pending Approval" then begin
-                        PurchaseHeader.Validate(Status, PurchaseHeader.Status::Open);
-                        PurchaseHeader.Modify(true);
-                    end;
-            end;
+        // Approvals Mgmt. records the BC service session as modifier. Preserve the
+        // authenticated portal approver in the audit fields after native workflow
+        // processing has completed.
+        WorkflowApprovalEntry.Reset();
+        if WorkflowApprovalEntry.Get(EntryNo) then begin
+            WorkflowApprovalEntry."Approver ID" := PortalApproverID;
+            WorkflowApprovalEntry."Last Modified By User ID" := PortalApproverID;
+            WorkflowApprovalEntry.Modify(false);
         end;
     end;
 
@@ -499,30 +403,66 @@ codeunit 50049 "Staff Portal Codeunit"
         exit(RequesterUserID);
     end;
 
+    /// <summary>
+    /// The approver's comment as Approval Comment lines. A comment longer than one line (80
+    /// characters) is kept as several lines, split between words, with the same user, step and
+    /// time; the portal and the store pages read them as one comment again.
+    /// </summary>
     procedure DocumentApprovalComments(docNo: Code[100]; comments: Text[250]; userID: Code[100]; docType: Integer; recordID: RecordID; sequenceNo: Integer; tableID: Integer) return_value: Boolean
     var
         NextEntryNo: Integer;
+        Remaining: Text;
+        LineText: Text;
+        CutAt: Integer;
+        WrittenAt: DateTime;
     begin
         return_value := false;
+        if DelChr(comments, '=', ' ') = '' then begin
+            return_value := true;
+            exit(return_value);
+        end;
         TbApprovalCommentLine.Reset;
         if TbApprovalCommentLine.FindLast() then
             NextEntryNo := TbApprovalCommentLine."Entry No." + 1
         else
             NextEntryNo := 1;
-        //
-        TbApprovalCommentLine.Reset;
-        TbApprovalCommentLine.Init;
-        TbApprovalCommentLine."Entry No." := NextEntryNo;
-        TbApprovalCommentLine."Table ID" := tableID;
-        TbApprovalCommentLine."Document Type" := docType;
-        TbApprovalCommentLine."Document No." := docNo;
-        TbApprovalCommentLine."User ID" := userID;
-        TbApprovalCommentLine.Comment := comments;
-        TbApprovalCommentLine."Date and Time" := CurrentDatetime;
-        //TbApprovalCommentLine."Seqeunce No.":=sequenceNo;
-        TbApprovalCommentLine."Record ID to Approve" := recordID;
-        TbApprovalCommentLine.Insert;
+        WrittenAt := CurrentDateTime;
+        Remaining := DelChr(comments, '<>', ' ');
+        while Remaining <> '' do begin
+            CutAt := StrLen(Remaining);
+            if CutAt > MaxStrLen(TbApprovalCommentLine.Comment) then begin
+                CutAt := MaxStrLen(TbApprovalCommentLine.Comment);
+                while (CutAt > 40) and (CopyStr(Remaining, CutAt + 1, 1) <> ' ') do
+                    CutAt -= 1;
+                if CutAt <= 40 then
+                    CutAt := MaxStrLen(TbApprovalCommentLine.Comment);
+            end;
+            LineText := DelChr(CopyStr(Remaining, 1, CutAt), '>', ' ');
+            Remaining := DelChr(CopyStr(Remaining, CutAt + 1), '<', ' ');
+            TbApprovalCommentLine.Reset;
+            TbApprovalCommentLine.Init;
+            TbApprovalCommentLine."Entry No." := NextEntryNo;
+            TbApprovalCommentLine."Table ID" := tableID;
+            TbApprovalCommentLine."Document Type" := docType;
+            TbApprovalCommentLine."Document No." := docNo;
+            TbApprovalCommentLine."User ID" := userID;
+            TbApprovalCommentLine.Comment := CopyStr(LineText, 1, MaxStrLen(TbApprovalCommentLine.Comment));
+            TbApprovalCommentLine."Date and Time" := WrittenAt;
+            TbApprovalCommentLine."Sequence No" := sequenceNo;
+            TbApprovalCommentLine."Record ID to Approve" := recordID;
+            TbApprovalCommentLine.Insert;
+            NextEntryNo += 1;
+        end;
         return_value := true;
+    end;
+
+    /// <summary>
+    /// The longest approval comment DocumentApproval keeps (as several Approval Comment lines). The
+    /// portal asks for it before it allows comments longer than one 80-character line.
+    /// </summary>
+    procedure PortalApprovalCommentMaxLength() return_value: Integer
+    begin
+        return_value := 250;
     end;
 
     procedure LeaveApplication(leaveNo: Code[100]; employeeNo: Code[100]; leaveType: Code[30]; reason: Text[250]; daysApplied: Decimal; startDate: DateTime; reliever: Code[30]; isRequestLeaveAllowance: Boolean; "action": Text; myUserID: Code[30]; endDate: DateTime; isHalfDayLeave: Boolean; returnDate: DateTime; familyMember: Text[30]; deliveryDate: DateTime) return_value: Code[30]
@@ -563,6 +503,8 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     procedure CancelLeaveApplication(employeeNo: Code[100]; requisitionNo: Code[100]) return_value: Boolean
+    var
+        PortalLeaveNotification: Codeunit "Portal Leave Notification";
     begin
         return_value := false;
         TbHRLeaveRequisition.Reset;
@@ -577,6 +519,8 @@ codeunit 50049 "Staff Portal Codeunit"
                 TbHRLeaveRequisition.Validate(Status, TbHRLeaveRequisition.Status::Open);
             TbHRLeaveRequisition."Approval Status" := TbHRLeaveRequisition."Approval Status"::Open;
             TbHRLeaveRequisition.Modify(true);
+            Commit();
+            PortalLeaveNotification.NotifyCancelled(TbHRLeaveRequisition);
             return_value := true;
         end else begin
             Error('Leave application cannot be cancelled or was not found');
@@ -607,6 +551,234 @@ codeunit 50049 "Staff Portal Codeunit"
 
         TbHRLeaveRequisition.Delete(true);
         return_value := true;
+    end;
+
+    local procedure AssertNoActivePortalApproval(RecID: RecordId)
+    var
+        ApprovalEntry: Record "Approval Entry";
+    begin
+        ApprovalEntry.Reset();
+        ApprovalEntry.SetRange("Record ID to Approve", RecID);
+        ApprovalEntry.SetFilter(Status, '%1|%2', ApprovalEntry.Status::Open, ApprovalEntry.Status::Created);
+        if ApprovalEntry.FindFirst() then
+            Error('Cancel the pending approval before deleting this draft.');
+    end;
+
+    local procedure DeletePortalDocAttachments(TableID: Integer; DocNo: Code[20])
+    var
+        PortalAttachment: Record "Document Attachment";
+    begin
+        PortalAttachment.Reset();
+        PortalAttachment.SetRange("Table ID", TableID);
+        PortalAttachment.SetRange("No.", DocNo);
+        if not PortalAttachment.IsEmpty then
+            PortalAttachment.DeleteAll(true);
+    end;
+
+    /// <summary>
+    /// Permanently deletes an open/pending portal draft (same rules as DeleteLeaveApplication).
+    /// moduleCode values match portal staff module keys (imprest, store-requisition, â€¦).
+    /// </summary>
+    procedure DeletePortalDraftDocument(employeeNo: Code[100]; requisitionNo: Code[100]; moduleCode: Text) return_value: Boolean
+    var
+        ModuleKey: Text;
+        StaffAdvanceHeader: Record "Staff Advance Header";
+        FuelMaintReq: Record "FLT-Fuel & Maintenance Req.";
+        GatePassRec: Record "Gate Pass";
+        TransferHeader: Record "Transfer Header";
+        TrainingApp: Record "HR Training Applications";
+        GatePassNoInt: Integer;
+    begin
+        return_value := false;
+        ModuleKey := LowerCase(DelChr(moduleCode, '=', ' '));
+        if ModuleKey = '' then
+            Error('Module code is required to delete a portal draft.');
+        if requisitionNo = '' then
+            Error('Document number is required to delete a portal draft.');
+
+        case ModuleKey of
+            'leave':
+                exit(DeleteLeaveApplication(employeeNo, requisitionNo));
+
+            'imprest':
+                begin
+                    TbImprestRequisitionHeader.Reset();
+                    TbImprestRequisitionHeader.SetRange("No.", requisitionNo);
+                    if not TbImprestRequisitionHeader.FindFirst() then
+                        Error('Only a pending or cancelled imprest draft can be deleted.');
+                    // 1.0.3.662: an advance whose approval was cancelled or sent back but that still shows Pending
+                    // Approval (no active approval entry left) is reopened first, then deleted.
+                    if not (TbImprestRequisitionHeader.Status in [TbImprestRequisitionHeader.Status::Pending, TbImprestRequisitionHeader.Status::Cancelled]) then begin
+                        if HasActiveImprestApproval(requisitionNo) or not ImprestCanBeReopened(TbImprestRequisitionHeader) then
+                            Error('Only a pending or cancelled imprest draft can be deleted.');
+                        ReopenImprestAfterCancel(TbImprestRequisitionHeader);
+                    end;
+                    AssertNoActivePortalApproval(TbImprestRequisitionHeader.RecordId);
+                    DeletePortalDocAttachments(Database::"Imprest Header", requisitionNo);
+                    TbImprestRequisitionHeader.Delete(true);
+                    return_value := true;
+                end;
+
+            'imprest-surrender':
+                begin
+                    TbImprestSurrenderHeader.Reset();
+                    TbImprestSurrenderHeader.SetRange(No, requisitionNo);
+                    TbImprestSurrenderHeader.SetFilter(Status, '%1|%2', TbImprestSurrenderHeader.Status::Pending, TbImprestSurrenderHeader.Status::Cancelled);
+                    if not TbImprestSurrenderHeader.FindFirst() then
+                        Error('Only a pending or cancelled imprest surrender draft can be deleted.');
+                    AssertNoActivePortalApproval(TbImprestSurrenderHeader.RecordId);
+                    DeletePortalDocAttachments(Database::"Imprest Surrender Header", requisitionNo);
+                    TbImprestSurrenderHeader.Delete(true);
+                    return_value := true;
+                end;
+
+            'claim', 'staff-claim':
+                begin
+                    TbStaffClaimHeader.Reset();
+                    TbStaffClaimHeader.SetRange("No.", requisitionNo);
+                    TbStaffClaimHeader.SetFilter(Status, '%1|%2', TbStaffClaimHeader.Status::Pending, TbStaffClaimHeader.Status::Cancelled);
+                    if not TbStaffClaimHeader.FindFirst() then
+                        Error('Only a pending or cancelled staff claim draft can be deleted.');
+                    AssertNoActivePortalApproval(TbStaffClaimHeader.RecordId);
+                    DeletePortalDocAttachments(Database::"Staff Claims Header", requisitionNo);
+                    TbStaffClaimHeader.Delete(true);
+                    return_value := true;
+                end;
+
+            'petty-cash', 'inter-bank-transfer':
+                begin
+                    PettyCashHeaderTbl.Reset();
+                    PettyCashHeaderTbl.SetRange("No.", requisitionNo);
+                    PettyCashHeaderTbl.SetFilter(Status, '%1|%2', PettyCashHeaderTbl.Status::Pending, PettyCashHeaderTbl.Status::Cancelled);
+                    if not PettyCashHeaderTbl.FindFirst() then
+                        Error('Only a pending or cancelled payment/petty cash document can be deleted.');
+                    AssertNoActivePortalApproval(PettyCashHeaderTbl.RecordId);
+                    DeletePortalDocAttachments(Database::"Payments Header", requisitionNo);
+                    PettyCashHeaderTbl.Delete(true);
+                    return_value := true;
+                end;
+
+            'store-requisition':
+                begin
+                    if employeeNo = '' then
+                        Error('Employee No. is required to delete a store requisition draft.');
+                    TbStoreRequisition.Reset();
+                    TbStoreRequisition.SetRange("No.", requisitionNo);
+                    TbStoreRequisition.SetRange("Employee No", employeeNo);
+                    TbStoreRequisition.SetRange(Status, TbStoreRequisition.Status::Open);
+                    if not TbStoreRequisition.FindFirst() then
+                        Error('Only your own open store requisition draft can be deleted. Cancel a pending approval first.');
+                    AssertNoActivePortalApproval(TbStoreRequisition.RecordId);
+                    DeletePortalDocAttachments(Database::"Store Requistion Header", requisitionNo);
+                    TbStoreRequisition.Delete(true);
+                    return_value := true;
+                end;
+
+            'purchase-requisition':
+                begin
+                    TbPurchaseHeader.Reset();
+                    TbPurchaseHeader.SetRange("Document Type", TbPurchaseHeader."Document Type"::Quote);
+                    TbPurchaseHeader.SetRange("No.", requisitionNo);
+                    TbPurchaseHeader.SetRange(Status, TbPurchaseHeader.Status::Open);
+                    if not TbPurchaseHeader.FindFirst() then
+                        Error('Only an open purchase requisition draft can be deleted.');
+                    // 1.0.3.698: LPRs linked to an approved Store Requisition cannot be deleted — return to Store instead.
+                    if TbPurchaseHeader."ABH Store Requisition No." <> '' then
+                        Error('Purchase requisition %1 is linked to Store Requisition %2 and cannot be deleted. Return it to the Store Manager instead.', requisitionNo, TbPurchaseHeader."ABH Store Requisition No.");
+                    if TbPurchaseHeader."ABH Created RFQ No." <> '' then
+                        Error('Purchase requisition %1 already created RFQ %2 and cannot be deleted.', requisitionNo, TbPurchaseHeader."ABH Created RFQ No.");
+                    if (TbPurchaseHeader.DocApprovalType = TbPurchaseHeader.DocApprovalType::Requisition) and
+                       not (TbPurchaseHeader."ABH LPR Status" in [
+                           TbPurchaseHeader."ABH LPR Status"::Draft,
+                           TbPurchaseHeader."ABH LPR Status"::Cancelled,
+                           TbPurchaseHeader."ABH LPR Status"::Rejected])
+                    then
+                        Error('Purchase requisition %1 cannot be deleted at stage %2.', requisitionNo, TbPurchaseHeader."ABH LPR Status");
+                    AssertNoActivePortalApproval(TbPurchaseHeader.RecordId);
+                    DeletePortalDocAttachments(Database::"Purchase Header", requisitionNo);
+                    TbPurchaseHeader.Delete(true);
+                    return_value := true;
+                end;
+
+            'transport':
+                begin
+                    TbTransportRequisition.Reset();
+                    TbTransportRequisition.SetRange("Transport Requisition No", requisitionNo);
+                    TbTransportRequisition.SetRange(Status, TbTransportRequisition.Status::Open);
+                    if not TbTransportRequisition.FindFirst() then
+                        Error('Only an open transport draft can be deleted.');
+                    AssertNoActivePortalApproval(TbTransportRequisition.RecordId);
+                    DeletePortalDocAttachments(Database::"FLT-Transport Requisition", requisitionNo);
+                    TbTransportRequisition.Delete(true);
+                    return_value := true;
+                end;
+
+            'fuel', 'maintenance':
+                begin
+                    FuelMaintReq.Reset();
+                    FuelMaintReq.SetRange("Requisition No", requisitionNo);
+                    FuelMaintReq.SetFilter(Status, '%1|%2', FuelMaintReq.Status::Open, FuelMaintReq.Status::Cancelled);
+                    if not FuelMaintReq.FindFirst() then
+                        Error('Only an open or cancelled fuel/maintenance draft can be deleted.');
+                    AssertNoActivePortalApproval(FuelMaintReq.RecordId);
+                    DeletePortalDocAttachments(Database::"FLT-Fuel & Maintenance Req.", requisitionNo);
+                    FuelMaintReq.Delete(true);
+                    return_value := true;
+                end;
+
+            'transfer-order':
+                begin
+                    if not TransferHeader.Get(requisitionNo) then
+                        Error('Transfer order %1 was not found.', requisitionNo);
+                    if TransferHeader.Status <> TransferHeader.Status::Open then
+                        Error('Only an open transfer order draft can be deleted.');
+                    AssertNoActivePortalApproval(TransferHeader.RecordId);
+                    DeletePortalDocAttachments(Database::"Transfer Header", requisitionNo);
+                    TransferHeader.Delete(true);
+                    return_value := true;
+                end;
+
+            'salary-advance':
+                begin
+                    StaffAdvanceHeader.Reset();
+                    StaffAdvanceHeader.SetRange("No.", requisitionNo);
+                    StaffAdvanceHeader.SetFilter(Status, '%1|%2', StaffAdvanceHeader.Status::Pending, StaffAdvanceHeader.Status::Cancelled);
+                    if not StaffAdvanceHeader.FindFirst() then
+                        Error('Only a pending or cancelled salary advance draft can be deleted.');
+                    AssertNoActivePortalApproval(StaffAdvanceHeader.RecordId);
+                    DeletePortalDocAttachments(Database::"Staff Advance Header", requisitionNo);
+                    StaffAdvanceHeader.Delete(true);
+                    return_value := true;
+                end;
+
+            'training':
+                begin
+                    TrainingApp.Reset();
+                    TrainingApp.SetRange("Application No", requisitionNo);
+                    TrainingApp.SetRange(Status, TrainingApp.Status::New);
+                    if not TrainingApp.FindFirst() then
+                        Error('Only a new training draft can be deleted.');
+                    AssertNoActivePortalApproval(TrainingApp.RecordId);
+                    DeletePortalDocAttachments(Database::"HR Training Applications", requisitionNo);
+                    TrainingApp.Delete(true);
+                    return_value := true;
+                end;
+
+            'gate-pass':
+                begin
+                    if not Evaluate(GatePassNoInt, requisitionNo) then
+                        Error('Gate pass number %1 is invalid.', requisitionNo);
+                    if not GatePassRec.Get(GatePassNoInt) then
+                        Error('Gate pass %1 was not found.', requisitionNo);
+                    if GatePassRec.Status <> GatePassRec.Status::Open then
+                        Error('Only an open gate pass draft can be deleted.');
+                    AssertNoActivePortalApproval(GatePassRec.RecordId);
+                    GatePassRec.Delete(true);
+                    return_value := true;
+                end;
+            else
+                Error('Delete is not supported for module %1.', moduleCode);
+        end;
     end;
 
     local procedure CancelActiveLeaveApprovalEntries(var LeaveApp: Record "HR Leave Application")
@@ -670,17 +842,15 @@ codeunit 50049 "Staff Portal Codeunit"
         LeaveApp.Reset;
         LeaveApp.SetRange("Application Code", requisitionNo);
         LeaveApp.SetRange(Status, LeaveApp.Status::Open);
-        if employeeNo <> '' then begin
+        // Keep Employee No. bound — never fall back to any open leave with the same code.
+        if employeeNo <> '' then
             LeaveApp.SetRange("Employee No.", employeeNo);
-            if LeaveApp.FindFirst() then
-                exit(true);
-            LeaveApp.SetRange("Employee No.");
-        end;
         exit(LeaveApp.FindFirst());
     end;
 
     local procedure SendPortalLeaveApproval(var LeaveApp: Record "HR Leave Application")
     var
+        PortalWorkflow: Codeunit "ABH Portal Workflow Approval";
         WorkflowManagement: Codeunit "Workflow Management";
         LeaveVariant: Variant;
         LeaveCuEvent: Code[128];
@@ -701,8 +871,9 @@ codeunit 50049 "Staff Portal Codeunit"
             exit;
         end;
         Error(
-            'Leave application %1 has no enabled approval workflow. Enable a Leave Application workflow whose first event is either "Approval of a LEAVE_APPLICATION is requested" or "An Approval Request for Leave application has been Requested", then assign an approver in Approval User Setup.',
-            LeaveApp."Application Code");
+            StrSubstNo(
+                'Leave application %1 has no enabled approval workflow. Enable a Leave Application workflow whose first event is either "Approval of a LEAVE_APPLICATION is requested" or "An Approval Request for Leave application has been Requested", then assign an approver in Approval User Setup.',
+                LeaveApp."Application Code") + PortalWorkflow.RequesterText(LeaveApp."Employee No."));
     end;
 
     local procedure CancelPortalLeaveApproval(var LeaveApp: Record "HR Leave Application")
@@ -730,6 +901,7 @@ codeunit 50049 "Staff Portal Codeunit"
     procedure RequestLeaveApproval(employeeNo: Code[100]; requisitionNo: Code[100]; tableID: Integer) return_value: Boolean
     var
         LeaveAfterApproval: Record "HR Leave Application";
+        PortalLeaveNotification: Codeunit "Portal Leave Notification";
         LeaveRecRef: RecordRef;
         RecordIdToApprove: RecordId;
         HasApprovalEntry: Boolean;
@@ -743,9 +915,8 @@ codeunit 50049 "Staff Portal Codeunit"
         if TbHRLeaveRequisition."Return Date" = 0D then
             Error('Return Date must be populated before sending leave for approval.');
 
-        if (TbHRLeaveRequisition."Earned Leave Days" > 0) and
-           (TbHRLeaveRequisition."Days Applied" > TbHRLeaveRequisition."Earned Leave Days") then
-            Error('Days applied cannot exceed earned leave days');
+        if TbHRLeaveRequisition."Days Applied" > TbHRLeaveRequisition."Current Leave Balance" then
+            Error('Days applied cannot exceed Available Leave Balance');
 
         if LeaveRequiresMedicalAttachment(TbHRLeaveRequisition) and
            not HasPortalDocumentAttachment(Database::"HR Leave Application", requisitionNo)
@@ -791,6 +962,8 @@ codeunit 50049 "Staff Portal Codeunit"
             Error(
                 'Business Central did not create approval entries for leave application %1. Enable the Leave workflow and confirm Approval User Setup has an approver for the requester.',
                 requisitionNo);
+
+        PortalLeaveNotification.NotifySubmitted(LeaveAfterApproval);
     end;
 
     local procedure HasPortalDocumentAttachment(TableId: Integer; DocumentNo: Code[100]): Boolean
@@ -836,43 +1009,30 @@ codeunit 50049 "Staff Portal Codeunit"
 
     procedure GeneratePayslip(employeeNo: Code[100]; year: Integer; month: Integer; filenameFromApp: Text[200]) return_value: Text
     var
-        Period: Date;
+        LocalPayslip: Report "Individual Payslips mst";
         MyRecordRef: RecordRef;
         MyOutstream: OutStream;
+        MyInstream: InStream;
         TbTempBlob: Codeunit "Temp Blob";
-        FileName2: Text;
-        Convert: dotnet Convert;
-        IOFile: dotnet File;
-        base64txt: Text;
+        Base64Convert: Codeunit "Base64 Convert";
         PeriodDate: Date;
     begin
         return_value := '';
-        TbGeneralSetup.Get;
-        TbGeneralSetup.TestField("Portal Reports File Path");
-        FILESPATH := TbGeneralSetup."Portal Reports File Path";
-        filename := FILESPATH + filenameFromApp;
-        FileName2 := FILESPATH + '-Encr-' + filenameFromApp;
-        // 'C:\Users\erp\Documents\PortalReports\E0083_ps.pdf
-        if Exists(filename) then
-            Erase(filename);
-
         PeriodDate := Dmy2date(1, month, year);
 
         PRSalaryCard.Reset;
         PRSalaryCard.SetFilter("Employee Code", '=%1', employeeNo);
         PRSalaryCard.SetFilter("Portal Period Filter", '=%1', PeriodDate);
         if PRSalaryCard.FindFirst() then begin
-            IndividualPayslip.SetTableview(PRSalaryCard);
-            IndividualPayslip.SaveAsPdf(filename);
-
-            // MyRecordRef.GetTable(PRSalaryCard);
-            // TbTempBlob.CreateOutstream(MyOutstream);
-            // IndividualPayslip.SaveAs(filename, Reportformat::Pdf, MyOutstream, MyRecordRef);
-
-            return_value := Convert.ToBase64String(IOFile.ReadAllBytes(filename));
-
-            if Exists(filename) then
-                Erase(filename);
+            Clear(LocalPayslip);
+            LocalPayslip.SetTableview(PRSalaryCard);
+            MyRecordRef.GetTable(PRSalaryCard);
+            TbTempBlob.CreateOutStream(MyOutstream);
+            LocalPayslip.SaveAs('', ReportFormat::Pdf, MyOutstream, MyRecordRef);
+            if not TbTempBlob.HasValue() then
+                Error('Failed to generate payslip PDF for employee %1.', employeeNo);
+            TbTempBlob.CreateInStream(MyInstream);
+            return_value := Base64Convert.ToBase64(MyInstream);
         end else begin
             Error('No data found in Employee D');
         end;
@@ -880,60 +1040,35 @@ codeunit 50049 "Staff Portal Codeunit"
 
     procedure GeneratePNine(employeeNo: Code[100]; year: Integer; filenameFromApp: Text[200]) return_value: Text
     var
+        LocalPnine: Report "P9 Report (Final)";
         MyRecordRef: RecordRef;
         MyOutstream: OutStream;
+        MyInstream: InStream;
         TbTempBlob: Codeunit "Temp Blob";
-        FileName2: Text;
-        Convert: dotnet Convert;
-        IOFile: dotnet File;
-        base64txt: Text;
+        Base64Convert: Codeunit "Base64 Convert";
     begin
         return_value := '';
-        TbGeneralSetup.Get;
-        FILESPATH := TbGeneralSetup."Portal Reports File Path";
-        filename := FILESPATH + filenameFromApp;
-        FileName2 := FILESPATH + '-Encr-' + filenameFromApp;
-        if Exists(filename) then
-            Erase(filename);
-        // RpPnine.FnInitiateYear(year);
         TbEmployee.Reset;
         TbEmployee.SetFilter(TbEmployee."No.", '=%1', employeeNo);
         TbEmployee.SetFilter(TbEmployee."Period Year Filter", '=%1', year);
-        if TbEmployee.FindFirst() then begin
-            RpPnine.SetTableview(TbEmployee);
-        end else begin
+        if not TbEmployee.FindFirst() then
             Error('No data found in Employee');
-        end;
+
+        Clear(LocalPnine);
+        LocalPnine.SetTableview(TbEmployee);
         TbEmp99Info.Reset;
         TbEmp99Info.SetFilter("Employee Code", '=%1', employeeNo);
         TbEmp99Info.SetFilter("Payroll Period", '%1..%2', Dmy2date(1, 1, year), Dmy2date(31, 12, year));
-        if TbEmp99Info.FindSet then begin
-            RpPnine.SetTableview(TbEmp99Info);
-        end;
+        if TbEmp99Info.FindSet then
+            LocalPnine.SetTableview(TbEmp99Info);
 
         MyRecordRef.GetTable(TbEmployee);
-        TbTempBlob.CreateOutstream(MyOutstream);
-        RpPnine.SaveAs(filename, Reportformat::Pdf, MyOutstream, MyRecordRef);
-        return_value := Convert.ToBase64String(IOFile.ReadAllBytes(filename));
-        /*PDFEncriptor:= PDFEncriptorCode.PDFProtect();
-        RpPnine.SAVEASPDF(filename);
-        IF(PDFEncriptor.PdfProtect(filename,FileName2,TbEmployee."ID Number")='Success') THEN BEGIN
-          base64txt := Convert.ToBase64String(IOFile.ReadAllBytes(FileName2));
-          return_value := base64txt;
-        END;
-        */
-        if Exists(filename) then
-            Erase(filename);
-        if Exists(FileName2) then
-            Erase(FileName2);
-        /*RpPnine.FnInitiateDates(startDate,endDate);
-        MyRecordRef.GETTABLE(TbEmployee);
-      TbTempBlob.Blob.CREATEOUTSTREAM(MyOutstream);
-      RpPnine.SAVEAS(filename, REPORTFORMAT::Pdf, MyOutstream, MyRecordRef);
-      return_value := TbTempBlob.ToBase64String();
-        IF EXISTS(filename) THEN
-          ERASE(filename);*/
-
+        TbTempBlob.CreateOutStream(MyOutstream);
+        LocalPnine.SaveAs('', ReportFormat::Pdf, MyOutstream, MyRecordRef);
+        if not TbTempBlob.HasValue() then
+            Error('Failed to generate P9 PDF for employee %1.', employeeNo);
+        TbTempBlob.CreateInStream(MyInstream);
+        return_value := Base64Convert.ToBase64(MyInstream);
     end;
 
     local procedure ResolvePortalImprestHolder(ImprestHeader: Record "Imprest Header"; EmployeeNo: Code[20]): Code[20]
@@ -991,7 +1126,13 @@ codeunit 50049 "Staff Portal Codeunit"
             TbImprestRequisitionHeader.Date := Today;
             TbImprestRequisitionHeader."Requested By" := myUserId;
             TbImprestRequisitionHeader.Cashier := myUserId;
-            TbImprestRequisitionHeader.Purpose := purpose;
+            TbImprestRequisitionHeader.Purpose := CopyStr(purpose, 1, MaxStrLen(TbImprestRequisitionHeader.Purpose));
+            TbImprestRequisitionHeader."Request Justification" := CopyStr(purpose, 1, MaxStrLen(TbImprestRequisitionHeader."Request Justification"));
+            TbImprestRequisitionHeader."Activity Location" := travelDestination;
+            if travelDate <> 0D then
+                TbImprestRequisitionHeader."Activity Start Date" := travelDate;
+            if returnDate <> 0D then
+                TbImprestRequisitionHeader."Activity End Date" := returnDate;
             TbImprestRequisitionHeader."Employee No." := EmployeeNo;
             if TbEmployee.Get(EmployeeNo) then begin
                 TbImprestRequisitionHeader."Global Dimension 1 Code" := TbEmployee."Global Dimension 1 Code";
@@ -1000,8 +1141,7 @@ codeunit 50049 "Staff Portal Codeunit"
             TbImprestRequisitionHeader."Expected Return Date" := returnDate;
             if dateRequired <> 0D then
                 TbImprestRequisitionHeader."Date Required" := dateRequired;
-            if travelDate <> 0D then
-                TbImprestRequisitionHeader.Date := travelDate;
+            TbImprestRequisitionHeader.Date := Today;
 
             TbImprestRequisitionHeader.Insert(true);
             // OnInsert may stamp a blank/service account; force the portal employee's customer.
@@ -1012,13 +1152,17 @@ codeunit 50049 "Staff Portal Codeunit"
             TbImprestRequisitionHeader.SetRange("No.", DocNo);
             TbImprestRequisitionHeader.SetRange(Status, TbImprestRequisitionHeader.Status::Pending);
             if TbImprestRequisitionHeader.FindFirst() then begin
-                TbImprestRequisitionHeader.Purpose := purpose;
+                TbImprestRequisitionHeader.Purpose := CopyStr(purpose, 1, MaxStrLen(TbImprestRequisitionHeader.Purpose));
+                TbImprestRequisitionHeader."Request Justification" := CopyStr(purpose, 1, MaxStrLen(TbImprestRequisitionHeader."Request Justification"));
+                TbImprestRequisitionHeader."Activity Location" := travelDestination;
+                if travelDate <> 0D then
+                    TbImprestRequisitionHeader."Activity Start Date" := travelDate;
+                if returnDate <> 0D then
+                    TbImprestRequisitionHeader."Activity End Date" := returnDate;
                 TbImprestRequisitionHeader."Employee No." := EmployeeNo;
                 TbImprestRequisitionHeader."Expected Return Date" := returnDate;
                 if dateRequired <> 0D then
                     TbImprestRequisitionHeader."Date Required" := dateRequired;
-                if travelDate <> 0D then
-                    TbImprestRequisitionHeader.Date := travelDate;
                 TbImprestRequisitionHeader.Cashier := myUserId;
                 SetPortalImprestAccount(TbImprestRequisitionHeader, EmployeeNo);
                 TbImprestRequisitionHeader.Modify();
@@ -1029,13 +1173,149 @@ codeunit 50049 "Staff Portal Codeunit"
         end;
     end;
 
+    /// <summary>ESSP Advance Payment: purpose dropdown filtered by employee division (DOCX §3.2).</summary>
+    procedure PortalAdvancePaymentContext(employeeNo: Code[20]) return_value: Text
+    var
+        AdvancePurposeMgt: Codeunit "ABH Advance Purpose Mgt";
+    begin
+        exit(AdvancePurposeMgt.ContextJson(employeeNo));
+    end;
+
+    /// <summary>ESSP Advance Payment: set Request Purpose / Other details / Justification / activity fields.</summary>
+    procedure PortalAdvancePaymentDetails(employeeNo: Code[20]; docNo: Code[20]; purposeCode: Code[20]; otherPurposeDetails: Text[250]; requestJustification: Text[1000]; activityLocation: Text[250]; activityStartDate: Date; activityEndDate: Date; dateRequired: Date) return_value: Boolean
+    var
+        AdvancePurposeMgt: Codeunit "ABH Advance Purpose Mgt";
+    begin
+        return_value := false;
+        TbImprestRequisitionHeader.Reset();
+        TbImprestRequisitionHeader.SetRange("No.", docNo);
+        TbImprestRequisitionHeader.SetRange("Employee No.", employeeNo);
+        TbImprestRequisitionHeader.SetRange(Status, TbImprestRequisitionHeader.Status::Pending);
+        if not TbImprestRequisitionHeader.FindFirst() then
+            Error('Advance payment %1 is no longer editable or was not found for employee %2.', docNo, employeeNo);
+
+        AdvancePurposeMgt.ApplyDetails(
+            TbImprestRequisitionHeader, purposeCode, otherPurposeDetails, requestJustification,
+            activityLocation, activityStartDate, activityEndDate, dateRequired);
+        TbImprestRequisitionHeader.Modify(true);
+        return_value := true;
+    end;
+
+    /// <summary>ESSP Advance Request (1.0.3.653): the requester confirms receipt of the paid advance (then it can be settled).</summary>
+    procedure PortalAdvanceConfirmReceipt(employeeNo: Code[20]; docNo: Code[20]; remarks: Text[250]) return_value: Text
+    var
+        SettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        exit(SettlementMgt.ConfirmReceipt(employeeNo, docNo, remarks));
+    end;
+
+    /// <summary>ESSP Advance Request (1.0.3.653): what the advance is for when the Advance Type is Other (Specify).</summary>
+    procedure PortalAdvanceTypeDetails(employeeNo: Code[20]; docNo: Code[20]; details: Text[100]) return_value: Boolean
+    var
+        PurposeMgt: Codeunit "ABH Advance Purpose Mgt";
+    begin
+        PurposeMgt.SetAdvanceTypeDetails(employeeNo, docNo, details);
+        exit(true);
+    end;
+
+    /// <summary>ESSP Advance Request (1.0.3.651): optional Project / Assignment on a draft advance.</summary>
+    procedure PortalAdvanceProjectAssignment(employeeNo: Code[20]; docNo: Code[20]; projectAssignment: Text[100]) return_value: Boolean
+    begin
+        return_value := false;
+        TbImprestRequisitionHeader.Reset();
+        TbImprestRequisitionHeader.SetRange("No.", docNo);
+        TbImprestRequisitionHeader.SetRange("Employee No.", employeeNo);
+        TbImprestRequisitionHeader.SetRange(Status, TbImprestRequisitionHeader.Status::Pending);
+        if not TbImprestRequisitionHeader.FindFirst() then
+            Error('Advance payment %1 is no longer editable or was not found for employee %2.', docNo, employeeNo);
+        TbImprestRequisitionHeader."Project / Assignment" := projectAssignment;
+        TbImprestRequisitionHeader.Modify(true);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// ESSP Advance Request (1.0.3.668): project-related Yes/No. When Yes, Project No. must be an active Job and
+    /// Project Justification is required. When No, both are cleared.
+    /// </summary>
+    procedure PortalAdvanceProjectRelated(employeeNo: Code[20]; docNo: Code[20]; projectRelated: Boolean; projectNo: Code[20]; projectJustification: Text[250]) return_value: Boolean
+    var
+        Job: Record Job;
+    begin
+        return_value := false;
+        TbImprestRequisitionHeader.Reset();
+        TbImprestRequisitionHeader.SetRange("No.", docNo);
+        TbImprestRequisitionHeader.SetRange("Employee No.", employeeNo);
+        TbImprestRequisitionHeader.SetRange(Status, TbImprestRequisitionHeader.Status::Pending);
+        if not TbImprestRequisitionHeader.FindFirst() then
+            Error('Advance payment %1 is no longer editable or was not found for employee %2.', docNo, employeeNo);
+
+        if projectRelated then begin
+            if projectNo = '' then
+                Error('Select the project this advance is related to.');
+            Job.Get(projectNo);
+            if Job.Blocked <> Job.Blocked::" " then
+                Error('Project %1 is blocked and cannot be used on an advance.', projectNo);
+            if DelChr(projectJustification, '<>', ' ') = '' then
+                Error('Enter the project justification.');
+            TbImprestRequisitionHeader."Project Related" := true;
+            TbImprestRequisitionHeader.Validate("Project No.", projectNo);
+            TbImprestRequisitionHeader."Project Justification" := CopyStr(projectJustification, 1, MaxStrLen(TbImprestRequisitionHeader."Project Justification"));
+        end else begin
+            TbImprestRequisitionHeader."Project Related" := false;
+            TbImprestRequisitionHeader."Project No." := '';
+            TbImprestRequisitionHeader."Project Justification" := '';
+            TbImprestRequisitionHeader."Project / Assignment" := '';
+        end;
+        TbImprestRequisitionHeader.Modify(true);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// ESSP Advance Request (1.0.3.673): payment method "Bank transfer" / "Cheque" -> Pay Mode (EFT / Cheque).
+    /// </summary>
+    procedure PortalAdvancePaymentMethod(employeeNo: Code[20]; docNo: Code[20]; paymentMethod: Text[50]; bankName: Text[100]; bankAccountNo: Text[50]) return_value: Boolean
+    begin
+        return_value := false;
+        TbImprestRequisitionHeader.Reset();
+        TbImprestRequisitionHeader.SetRange("No.", docNo);
+        TbImprestRequisitionHeader.SetRange("Employee No.", employeeNo);
+        TbImprestRequisitionHeader.SetRange(Status, TbImprestRequisitionHeader.Status::Pending);
+        if not TbImprestRequisitionHeader.FindFirst() then
+            Error('Advance payment %1 is no longer editable or was not found for employee %2.', docNo, employeeNo);
+
+        case UpperCase(DelChr(paymentMethod, '=', ' -_')) of
+            'BANKTRANSFER', 'EFT', 'BANK':
+                begin
+                    TbImprestRequisitionHeader."Pay Mode" := TbImprestRequisitionHeader."Pay Mode"::EFT;
+                    if bankName <> '' then
+                        TbImprestRequisitionHeader."Bank Name" := CopyStr(bankName, 1, MaxStrLen(TbImprestRequisitionHeader."Bank Name"));
+                    TbImprestRequisitionHeader."Payment Method" := 'Bank transfer';
+                    if bankAccountNo <> '' then
+                        TbImprestRequisitionHeader."Employee Bank Account" := CopyStr(bankAccountNo, 1, MaxStrLen(TbImprestRequisitionHeader."Employee Bank Account"));
+                end;
+            'CHEQUE', 'CHECK':
+                begin
+                    TbImprestRequisitionHeader."Pay Mode" := TbImprestRequisitionHeader."Pay Mode"::Cheque;
+                    TbImprestRequisitionHeader."Payment Method" := 'Cheque';
+                    TbImprestRequisitionHeader."Employee Bank Account" := '';
+                end;
+            'CASH':
+                begin
+                    TbImprestRequisitionHeader."Pay Mode" := TbImprestRequisitionHeader."Pay Mode"::Cash;
+                    TbImprestRequisitionHeader."Payment Method" := 'Cash';
+                end;
+        end;
+        TbImprestRequisitionHeader.Modify(true);
+        return_value := true;
+    end;
+
     procedure FetchImprestLineAmount(headerNo: Code[20]; noOfDays: Integer; advanceType: Code[20]; destinationCode: Code[20]) returnValue: Decimal
     var
         ImprestHdr: Record "Imprest Header";
     begin
         // UAT 25/07/2026: the portal "requested amount" never picked up the ERP daily rate.
         // Cause: this validated Destination, whose OnValidate no longer calculates anything
-        // (CalculateTravelRates is commented out), and the Imprest Holder was never set — so
+        // (CalculateTravelRates is commented out), and the Imprest Holder was never set â€” so
         // CalculateTravelAmounts() never ran and Amount stayed 0.
         // Fix: set the Imprest Holder from the header (needed to resolve the employee Job Group
         // -> Job Grade Advance Rates), then Validate "No of Days", which runs
@@ -1127,59 +1407,194 @@ codeunit 50049 "Staff Portal Codeunit"
         end;
     end;
 
+    /// <summary>
+    /// Cancel Approval / Reopen to Correct of an Advance Request. 1.0.3.662: the advance always ends Open (Pending)
+    /// with no active approval entry, like Store Requisition. Some companies' cancel event lacks the "Cancel all
+    /// approval requests" / "Open document" responses (the entries were cancelled but the advance stayed Pending
+    /// Approval), and after a send back the workflow is already finished, so nothing reopened it.
+    /// </summary>
     procedure CancelImprestRequisition(employeeNo: Code[100]; requisitionNo: Code[100]; tableID: Integer) return_value: Boolean
-    var
-        blnparam: Boolean;
     begin
         return_value := false;
         TbImprestRequisitionHeader.Reset;
         TbImprestRequisitionHeader.SetRange("No.", requisitionNo);
         TbImprestRequisitionHeader.SetRange("Employee No.", employeeNo);
-        if TbImprestRequisitionHeader.FindFirst() then begin
+        if not TbImprestRequisitionHeader.FindFirst() then
+            Error('Requisition cannot be cancelled or was not found');
+        if not ImprestCanBeReopened(TbImprestRequisitionHeader) then
+            Error('Advance payment %1 is %2 and its approval can no longer be cancelled.', requisitionNo, Format(TbImprestRequisitionHeader.Status));
+
+        if HasActiveImprestApproval(TbImprestRequisitionHeader."No.") then begin
             VarVariant := TbImprestRequisitionHeader;
             CuCustomApprovals.OnCancelDocApprovalRequest(VarVariant);
-            return_value := true;
-        end else begin
-            Error('Requisition cannot be cancelled or was not found');
         end;
+        if not TbImprestRequisitionHeader.Get(requisitionNo) then
+            Error('Advance payment %1 was not found after cancelling its approval.', requisitionNo);
+        ReopenImprestAfterCancel(TbImprestRequisitionHeader);
+
+        if HasActiveImprestApproval(requisitionNo) then
+            Error('Business Central still has active approval entries for advance payment %1.', requisitionNo);
+        return_value := true;
+    end;
+
+    /// <summary>1.0.3.662: still in approval, or sent back / rejected — never once fully approved, paid or received.</summary>
+    local procedure ImprestCanBeReopened(var ImprestHeader: Record "Imprest Header"): Boolean
+    var
+        SettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        if ImprestHeader.Posted or ImprestHeader."Fully Paid" or ImprestHeader."Receipt Confirmed" then
+            exit(false);
+        case ImprestHeader.Status of
+            ImprestHeader.Status::Posted:
+                exit(false);
+            ImprestHeader.Status::Approved:
+                // Approved only by the old Status rule after a send back / rejection (before 1.0.3.662).
+                exit(SettlementMgt.LatestDecisionRejected(ImprestHeader."No."));
+        end;
+        exit(true);
+    end;
+
+    local procedure HasActiveImprestApproval(DocNo: Code[20]): Boolean
+    var
+        ApprovalEntry: Record "Approval Entry";
+    begin
+        exit(FindActiveImprestApprovalEntry(DocNo, ApprovalEntry));
+    end;
+
+    local procedure FindActiveImprestApprovalEntry(DocNo: Code[20]; var ApprovalEntry: Record "Approval Entry"): Boolean
+    begin
+        ApprovalEntry.Reset();
+        ApprovalEntry.SetRange("Table ID", Database::"Imprest Header");
+        ApprovalEntry.SetRange("Document No.", DocNo);
+        ApprovalEntry.SetFilter(Status, '%1|%2', ApprovalEntry.Status::Open, ApprovalEntry.Status::Created);
+        exit(ApprovalEntry.FindFirst());
+    end;
+
+    /// <summary>1.0.3.662: close what is still active (kept as Canceled for the audit trail) and open the advance.</summary>
+    local procedure ReopenImprestAfterCancel(var ImprestHeader: Record "Imprest Header")
+    var
+        ApprovalEntry: Record "Approval Entry";
+        WorkflowStepInstance: Record "Workflow Step Instance";
+        ApprovalsMgmt: Codeunit "Approvals Mgmt.";
+        WorkflowManagement: Codeunit "Workflow Management";
+        RecordRestrictionMgt: Codeunit "Record Restriction Mgt.";
+        ImprestRecRef: RecordRef;
+        ActiveEntryNo: Integer;
+        WorkflowInstanceId: Guid;
+    begin
+        ImprestRecRef.GetTable(ImprestHeader);
+        while FindActiveImprestApprovalEntry(ImprestHeader."No.", ApprovalEntry) do begin
+            ActiveEntryNo := ApprovalEntry."Entry No.";
+            WorkflowInstanceId := ApprovalEntry."Workflow Step Instance ID";
+            if not IsNullGuid(WorkflowInstanceId) then begin
+                WorkflowStepInstance.Reset();
+                WorkflowStepInstance.SetRange(ID, WorkflowInstanceId);
+                if WorkflowStepInstance.FindFirst() then begin
+                    ApprovalsMgmt.CancelApprovalRequestsForRecord(ImprestRecRef, WorkflowStepInstance);
+                    WorkflowManagement.ArchiveWorkflowInstance(WorkflowStepInstance);
+                end;
+            end;
+            if ApprovalEntry.Get(ActiveEntryNo) and
+               (ApprovalEntry.Status in [ApprovalEntry.Status::Open, ApprovalEntry.Status::Created])
+            then begin
+                ApprovalEntry.Validate(Status, ApprovalEntry.Status::Canceled);
+                ApprovalEntry.Modify(true);
+            end;
+        end;
+        RecordRestrictionMgt.AllowRecordUsage(ImprestHeader);
+
+        if not ImprestHeader.Get(ImprestHeader."No.") then
+            exit;
+        if ImprestHeader.Status <> ImprestHeader.Status::Pending then begin
+            // Assigned, not validated: the old Status rule would turn it Approved when an earlier step had approved.
+            ImprestHeader.Status := ImprestHeader.Status::Pending;
+            ImprestHeader.Modify(true);
+        end;
+        // The commitments of the cancelled approval, as Status Pending does.
+        TbCommitments.Reset();
+        TbCommitments.SetRange("Document Type", TbCommitments."Document Type"::Imprest);
+        TbCommitments.SetRange("Document No.", ImprestHeader."No.");
+        if not TbCommitments.IsEmpty() then
+            TbCommitments.DeleteAll();
     end;
 
     procedure RequestImprestApproval(employeeNo: Code[100]; reqNo: Code[50]; tableID: Integer) return_value: Boolean
     var
         ImprestAfterApproval: Record "Imprest Header";
+        PortalWorkflow: Codeunit "ABH Portal Workflow Approval";
+        AdvancePurposeMgt: Codeunit "ABH Advance Purpose Mgt";
         ImprestRecRef: RecordRef;
         RecordIdToApprove: RecordId;
         HasApprovalEntry: Boolean;
+        FromEntryNo: Integer;
+        AmountApprover: Code[50];
+        AmountRole: Text[50];
+        FinalApprover: Code[50];
+        FinalRole: Text[50];
+        SenderId: Code[50];
     begin
+        // Advance Payment: first approver = Workflow User Group (Superior), like Store.
+        // Code only appends FAD / COO / CEO by Total Net Amount after that.
         return_value := false;
         if not IsImprestLinesExists(reqNo) then
-            Error('You must add imprest lines before Sending an imprest for approval.');
+            Error('You must add advance payment lines before sending for approval.');
         TbImprestRequisitionHeader.Reset;
         TbImprestRequisitionHeader.SetRange("No.", reqNo);
         TbImprestRequisitionHeader.SetRange("Employee No.", employeeNo);
         if TbImprestRequisitionHeader.FindFirst() then begin
-            //First Check whether other lines are already committed.
+            AdvancePurposeMgt.ValidateForSubmit(TbImprestRequisitionHeader);
+
+            // Stamp requester as the employee's mapped BC user (same as Store).
+            TbUserSetup.Reset();
+            TbUserSetup.SetRange("Employee No.", employeeNo);
+            if TbUserSetup.FindFirst() then begin
+                SenderId := TbUserSetup."User ID";
+                if SenderId <> '' then begin
+                    if TbImprestRequisitionHeader.Cashier <> SenderId then
+                        TbImprestRequisitionHeader.Cashier := CopyStr(SenderId, 1, MaxStrLen(TbImprestRequisitionHeader.Cashier));
+                    if TbImprestRequisitionHeader."Requested By" <> SenderId then
+                        TbImprestRequisitionHeader."Requested By" := CopyStr(SenderId, 1, MaxStrLen(TbImprestRequisitionHeader."Requested By"));
+                    TbImprestRequisitionHeader.Modify(false);
+                end;
+            end;
+
             TbCommitments.Reset;
             TbCommitments.SetRange(TbCommitments."Document Type", TbCommitments."document type"::Imprest);
             TbCommitments.SetRange(TbCommitments."Document No.", reqNo);
             TbCommitments.DeleteAll;
 
+            ResolveAdvancePaymentAmountApprover(TbImprestRequisitionHeader, AmountApprover, AmountRole, FinalApprover, FinalRole);
+
             VarVariant := TbImprestRequisitionHeader;
             if not CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
-                Error('Business Central approval workflow is not configured for imprest %1.', reqNo);
+                Error('Business Central approval workflow is not configured for advance payment %1.', reqNo);
 
+            FromEntryNo := PortalWorkflow.NextEntryNo();
             CuCustomApprovals.OnSendDocForApproval(VarVariant);
             Commit();
 
             if not ImprestAfterApproval.Get(reqNo) then
-                Error('Imprest %1 was not found after requesting approval.', reqNo);
+                Error('Advance payment %1 was not found after requesting approval.', reqNo);
 
             ImprestRecRef.GetTable(ImprestAfterApproval);
             RecordIdToApprove := ImprestRecRef.RecordId;
-            if ImprestAfterApproval.Cashier <> '' then begin
-                FnUpdateApprovalEntries(reqNo, ImprestAfterApproval.Cashier, RecordIdToApprove);
+            if SenderId = '' then
+                SenderId := ImprestAfterApproval.Cashier;
+            if SenderId = '' then
+                SenderId := CopyStr(UserId(), 1, MaxStrLen(SenderId));
+            if SenderId <> '' then begin
+                FnUpdateApprovalEntries(reqNo, SenderId, RecordIdToApprove);
                 Commit();
             end;
+
+            // Keep Workflow User Group as first step (Superior); then FAD. 1.0.3.669 (client Pending issues, 20 Nov 2026):
+            // from the FAD limit, COO (up to the COO limit) or CEO (above) approves after FAD.
+            // 1.0.3.714 (ABH approval table, 16 Dec 2026): the workflow's own approvers stay (before, every step after the
+            // first was replaced by FAD). FAD, and COO / CEO by amount, are only added when the workflow does not have them.
+            SetAdvanceApprovers(employeeNo, reqNo, FromEntryNo, AmountApprover, FinalApprover, FinalRole);
+            if SenderId <> '' then
+                PortalWorkflow.FixSender(Database::"Imprest Header", reqNo, FromEntryNo, SenderId);
+            Commit();
 
             TbApprovalEntry.Reset;
             TbApprovalEntry.SetRange("Record ID to Approve", RecordIdToApprove);
@@ -1198,12 +1613,80 @@ codeunit 50049 "Staff Portal Codeunit"
 
             if not return_value then
                 Error(
-                    'Business Central did not create approval entries for imprest %1. Enable the Imprest workflow and confirm Approval User Setup has an approver for %2.',
-                    reqNo, ImprestAfterApproval.Cashier);
+                    'Business Central did not create approval entries for advance payment %1. Enable the Advance Payment (Imprest) workflow, set Approver Type = Workflow User Group (Superior), and set Advance Payment Setup FAD/COO/CEO for amount steps. Requester: %2.',
+                    reqNo, SenderId);
 
         end else begin
             Error('Requisition is no longer editable or it does not exist.');
         end;
+    end;
+
+    local procedure SetAdvanceApprovers(EmployeeNo: Code[20]; ReqNo: Code[20]; FromEntryNo: Integer; FadUserId: Code[50]; FinalApprover: Code[50]; FinalRole: Text[50])
+    var
+        Employee: Record "HR-Employee";
+        Setup: Record "ABH Advance Payment Setup";
+        PortalWorkflow: Codeunit "ABH Portal Workflow Approval";
+        NeedsFad: Boolean;
+        CeoApproves: Boolean;
+    begin
+        Setup.GetSetup();
+        if Employee.Get(EmployeeNo) then;
+        // The requests of FAD, BD and the COO go to the CEO only.
+        NeedsFad := not (Employee."Approval Level" in
+            [Employee."Approval Level"::FAD, Employee."Approval Level"::BD, Employee."Approval Level"::COO, Employee."Approval Level"::CEO]);
+
+        PortalWorkflow.LabelLaterSteps(Database::"Imprest Header", ReqNo, FromEntryNo, 'Division Head');
+        if Employee."Approval Level" = Employee."Approval Level"::Staff then
+            PortalWorkflow.LabelFirstOpenApprover(Database::"Imprest Header", ReqNo, FromEntryNo, 'Superior')
+        else
+            PortalWorkflow.LabelFirstOpenApprover(Database::"Imprest Header", ReqNo, FromEntryNo, 'Division Head');
+
+        if NeedsFad and not PortalWorkflow.HasApprover(Database::"Imprest Header", ReqNo, FromEntryNo, FadUserId) then
+            PortalWorkflow.AppendApproverRole(Database::"Imprest Header", ReqNo, FromEntryNo, FadUserId, 'FAD');
+        CeoApproves := PortalWorkflow.HasApprover(Database::"Imprest Header", ReqNo, FromEntryNo, Setup."CEO User ID");
+        if (not NeedsFad) and (not CeoApproves) and (Employee."Approval Level" <> Employee."Approval Level"::CEO) then
+            CeoApproves := PortalWorkflow.AppendApproverRole(Database::"Imprest Header", ReqNo, FromEntryNo, Setup."CEO User ID", 'CEO');
+        if (FinalApprover <> '') and (not CeoApproves) then
+            if not PortalWorkflow.HasApprover(Database::"Imprest Header", ReqNo, FromEntryNo, FinalApprover) then
+                PortalWorkflow.AppendApproverRole(Database::"Imprest Header", ReqNo, FromEntryNo, FinalApprover, FinalRole);
+
+        PortalWorkflow.LabelApprover(Database::"Imprest Header", ReqNo, FromEntryNo, Setup."FAD User ID", 'FAD');
+        PortalWorkflow.LabelApprover(Database::"Imprest Header", ReqNo, FromEntryNo, Setup."COO User ID", 'COO');
+        PortalWorkflow.LabelApprover(Database::"Imprest Header", ReqNo, FromEntryNo, Setup."CEO User ID", 'CEO');
+    end;
+
+    /// <summary>
+    /// Amount steps after the Superior (Workflow User Group). 1.0.3.669 (client Pending issues, 20 Nov 2026): FAD
+    /// approves every advance and is final below the FAD limit (ETB 50,000); up to the COO limit (ETB 100,000) COO
+    /// approves after FAD, above it CEO approves after FAD.
+    /// </summary>
+    local procedure ResolveAdvancePaymentAmountApprover(ImprestHeader: Record "Imprest Header"; var AmountApprover: Code[50]; var AmountRole: Text[50]; var FinalApprover: Code[50]; var FinalRole: Text[50])
+    var
+        Setup: Record "ABH Advance Payment Setup";
+        Amount: Decimal;
+        MissingAmountApproverErr: Label 'Advance Payment Setup is missing the %1 user. Tell Me → Advance Payment Setup and set the FAD, COO and CEO User IDs (FAD approves every advance; from ETB %2 COO approves after FAD, above ETB %3 CEO approves after FAD).', Comment = '%1 = FAD/COO/CEO, %2 = FAD limit, %3 = COO limit';
+    begin
+        Setup.GetSetup();
+        AmountApprover := Setup."FAD User ID";
+        AmountRole := 'FAD';
+        FinalApprover := '';
+        FinalRole := '';
+
+        Amount := ImprestHeader."Total Net Amount";
+        if Amount <= 0 then
+            Amount := ImprestHeader."Total Net Amount LCY";
+        if Amount >= Setup."FAD Amount Limit (ETB)" then
+            if Amount <= Setup."COO Amount Limit (ETB)" then begin
+                FinalApprover := Setup."COO User ID";
+                FinalRole := 'COO';
+            end else begin
+                FinalApprover := Setup."CEO User ID";
+                FinalRole := 'CEO';
+            end;
+        if AmountApprover = '' then
+            Error(MissingAmountApproverErr, AmountRole, Setup."FAD Amount Limit (ETB)", Setup."COO Amount Limit (ETB)");
+        if (FinalRole <> '') and (FinalApprover = '') then
+            Error(MissingAmountApproverErr, FinalRole, Setup."FAD Amount Limit (ETB)", Setup."COO Amount Limit (ETB)");
     end;
 
     procedure IsImprestLinesExists(reqNo: Code[100]) hasLines: Boolean
@@ -1217,6 +1700,8 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     procedure ImprestSurrenderHeader(myUserID: Code[30]; employeeNo: Code[30]; imprestNo: Code[30]; myAction: Text[100]; docNo: Code[30]; imprestIssueDocNo: Code[30]; receivedFrom: Code[50]; PVNo: Code[30]) return_value: Code[50]
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
     begin
         return_value := '';
         if myAction = 'create' then begin
@@ -1227,6 +1712,8 @@ codeunit 50049 "Staff Portal Codeunit"
                 Error('Select the imprest to surrender.');
             if not TbImprestRequisitionHeader.Get(imprestIssueDocNo) then
                 Error('Imprest %1 was not found.', imprestIssueDocNo);
+            // ESSP: only approved + paid Advance Payment; no duplicate open settlement.
+            AdvanceSettlementMgt.EnsureCanSettle(imprestIssueDocNo, '');
             TbImprestSurrenderHeader.No := NextNo;
             TbImprestSurrenderHeader."Surrender Date" := Today;
             TbImprestSurrenderHeader."User ID" := myUserID;
@@ -1281,6 +1768,8 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     procedure ImprestSurrenderLine(docNo: Code[50]; lineNo: Integer; actualSpent: Decimal; cashReceiptNo: Code[30]; cashReceiptAmount: Decimal; accountNo: Code[30]) return_value: Boolean
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
     begin
         return_value := false;
         TbImprestSurrenderLines.Reset;
@@ -1303,6 +1792,10 @@ codeunit 50049 "Staff Portal Codeunit"
         TbImprestSurrenderLines."Cash Receipt Amount" := cashReceiptAmount;
         TbImprestSurrenderLines.Validate("Actual Spent");
         TbImprestSurrenderLines.Modify;
+        if TbImprestSurrenderHeader.Get(docNo) then begin
+            AdvanceSettlementMgt.RecalcSettlement(TbImprestSurrenderHeader);
+            TbImprestSurrenderHeader.Modify(true);
+        end;
         return_value := true;
     end;
 
@@ -1324,6 +1817,10 @@ codeunit 50049 "Staff Portal Codeunit"
     procedure RequestImprestSurrenderApproval(docNo: Code[100]) return_value: Boolean
     var
         ApprovalEntry: Record "Approval Entry";
+        AdvanceSetup: Record "ABH Advance Payment Setup";
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+        PortalWorkflow: Codeunit "ABH Portal Workflow Approval";
+        FromEntryNo: Integer;
         WorkflowOk: Boolean;
     begin
         return_value := false;
@@ -1332,15 +1829,34 @@ codeunit 50049 "Staff Portal Codeunit"
         if not TbImprestSurrenderHeader.FindFirst() then
             Error('Imprest Surrender %1 was not found.', docNo);
 
+        // ESSP Advance Settlement: balance / refund / additional claim / declaration before workflow.
+        AdvanceSettlementMgt.ValidateForSubmit(TbImprestSurrenderHeader);
+        TbImprestSurrenderHeader.Get(docNo);
+
+        // 1.0.3.669 (client Pending issues, 20 Nov 2026): Option 1 (everything with a receipt) goes directly to
+        // Finance; Option 2 (part without a receipt) is approved by the Line Manager, then FAD.
+        if AdvanceSettlementMgt.GoesDirectlyToFinance(TbImprestSurrenderHeader) then begin
+            AdvanceSettlementMgt.SendToFinance(TbImprestSurrenderHeader);
+            exit(true);
+        end;
+        AdvanceSetup.GetSetup();
+        if AdvanceSetup."FAD User ID" = '' then
+            Error('Advance Payment Setup has no FAD User ID. An Option 2 settlement (part without a receipt) is approved by the Line Manager, then FAD: Tell Me → Advance Payment Setup.');
+
         VarVariant := TbImprestSurrenderHeader;
         if not CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
             Error(
                 'Imprest Surrender approval workflow is not enabled for %1.\\' +
-                'Baby steps in Business Central: (1) Tell Me → Workflows. (2) Create/enable a workflow for Imprest Surrender ' +
-                '(event: Approval of a Imprest Surrender is requested). (3) User Setup → set Approver ID for the requester. (4) Try Request Approval again.',
+                'Baby steps in Business Central: (1) Tell Me â†’ Workflows. (2) Create/enable a workflow for Imprest Surrender ' +
+                '(event: Approval of a Imprest Surrender is requested). (3) User Setup â†’ set Approver ID for the requester. (4) Try Request Approval again.',
                 docNo);
 
+        FromEntryNo := PortalWorkflow.NextEntryNo();
         CuCustomApprovals.OnSendDocForApproval(VarVariant);
+        Commit();
+        // The workflow's first step is the Line Manager; FAD approves after it (no other steps).
+        PortalWorkflow.LabelFirstOpenApprover(Database::"Imprest Surrender Header", CopyStr(docNo, 1, 20), FromEntryNo, 'Line Manager');
+        PortalWorkflow.SetNextApproverRole(Database::"Imprest Surrender Header", CopyStr(docNo, 1, 20), FromEntryNo, AdvanceSetup."FAD User ID", 'FAD');
         Commit();
 
         if TbImprestSurrenderHeader.Get(docNo) then
@@ -1377,6 +1893,193 @@ codeunit 50049 "Staff Portal Codeunit"
         end else begin
             Error('Imprest Surrender cannot be cancelled or was not found');
         end;
+    end;
+
+    // ------------------------------------------------------------------------------------------
+    // ESSP Advance Settlement (Advance Surrender) — 1.0.3.636
+    // ------------------------------------------------------------------------------------------
+
+    procedure PortalAdvanceSettlementContext(employeeNo: Code[20]; surrenderNo: Code[20]) return_value: Text
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        exit(AdvanceSettlementMgt.ContextJson(employeeNo, surrenderNo));
+    end;
+
+    /// <summary>
+    /// ESSP Advance Settlement (1.0.3.669): the settlement option. settlementOption 0 = Option 1 Full Settlement with
+    /// Receipt, 1 = Option 2 Partial Settlement (With and Without Receipt). Returns the settlement context.
+    /// </summary>
+    procedure PortalAdvanceSettlementSaveOption(surrenderNo: Code[20]; settlementOption: Integer; receiptedAmount: Decimal; nonReceiptedAmount: Decimal; receiptNo: Text[50]) return_value: Text
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        AdvanceSettlementMgt.SaveSettlementOption(surrenderNo, settlementOption, receiptedAmount, nonReceiptedAmount, receiptNo);
+        if not TbImprestSurrenderHeader.Get(surrenderNo) then
+            Error('Advance Settlement %1 was not found.', surrenderNo);
+        exit(AdvanceSettlementMgt.ContextJson(TbImprestSurrenderHeader."Employee No", surrenderNo));
+    end;
+
+    procedure PortalAdvanceSettlementSave(surrenderNo: Code[20]; refundDateText: Text[30]; refundPaymentReference: Text[100]; additionalClaimJustification: Text[250]; declarationConfirmed: Boolean; settlementRemarks: Text[250]) return_value: Text
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+        RefundDate: Date;
+    begin
+        if not TbImprestSurrenderHeader.Get(surrenderNo) then
+            Error('Advance Settlement %1 was not found.', surrenderNo);
+        RefundDate := 0D;
+        if refundDateText <> '' then
+            if not Evaluate(RefundDate, refundDateText, 9) then
+                if not Evaluate(RefundDate, refundDateText) then
+                    Error('Enter the refund date as yyyy-MM-dd.');
+        AdvanceSettlementMgt.ApplySettlementDetails(
+            TbImprestSurrenderHeader, RefundDate, refundPaymentReference,
+            additionalClaimJustification, declarationConfirmed, settlementRemarks);
+        exit(AdvanceSettlementMgt.ContextJson(TbImprestSurrenderHeader."Employee No", surrenderNo));
+    end;
+
+    procedure PortalAdvanceSettlementAddExpense(surrenderNo: Code[20]; expenseCategory: Code[20]; expenseDescription: Text[250]; expenseAmount: Decimal) return_value: Integer
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        exit(AdvanceSettlementMgt.AddExpenseLine(surrenderNo, expenseCategory, expenseDescription, expenseAmount));
+    end;
+
+    /// <summary>ESSP Advance Settlement (1.0.3.663): create (entryNo 0) or change an expense entry, with its receipt / reference no.</summary>
+    procedure PortalAdvanceSettlementSaveExpense(surrenderNo: Code[20]; entryNo: Integer; expenseCategory: Code[20]; expenseDescription: Text[250]; expenseAmount: Decimal; referenceNo: Text[50]) return_value: Integer
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        exit(AdvanceSettlementMgt.SaveExpenseLine(surrenderNo, entryNo, expenseCategory, expenseDescription, expenseAmount, referenceNo));
+    end;
+
+    /// <summary>ESSP Advance Settlement (1.0.3.663): remove an expense entry the employee added.</summary>
+    procedure PortalAdvanceSettlementDeleteExpense(surrenderNo: Code[20]; entryNo: Integer) return_value: Boolean
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        AdvanceSettlementMgt.DeleteExpenseLine(surrenderNo, entryNo);
+        exit(true);
+    end;
+
+    /// <summary>1.0.3.725: Reviewer returns an unposted settlement to its originating requester with a mandatory comment.</summary>
+    procedure PortalAdvanceSettlementReturn(surrenderNo: Code[20]; commentText: Text[250]; actorUserID: Code[50]) return_value: Text
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        AdvanceSettlementMgt.ReturnToOriginator(surrenderNo, commentText, actorUserID);
+        if not TbImprestSurrenderHeader.Get(surrenderNo) then
+            Error('Advance Settlement %1 was not found.', surrenderNo);
+        exit(AdvanceSettlementMgt.ContextJson(TbImprestSurrenderHeader."Employee No", surrenderNo));
+    end;
+
+    /// <summary>1.0.3.725: Record or update an individual receipt with 3% WHT (>20k Goods / >10k Services).</summary>
+    procedure PortalAdvanceSettlementSaveReceipt(surrenderNo: Code[20]; entryNo: Integer; receiptNo: Text[50]; receiptDateText: Text[30]; vendorName: Text[100]; vendorTin: Code[20]; purchaseCategory: Integer; expenseDescription: Text[250]; grossAmount: Decimal) return_value: Integer
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+        ParsedDate: Date;
+    begin
+        ParsedDate := 0D;
+        if receiptDateText <> '' then
+            if not Evaluate(ParsedDate, receiptDateText, 9) then
+                Evaluate(ParsedDate, receiptDateText);
+        exit(AdvanceSettlementMgt.SaveReceiptLine(surrenderNo, entryNo, receiptNo, ParsedDate, vendorName, vendorTin, purchaseCategory, expenseDescription, grossAmount));
+    end;
+
+    procedure PortalAdvanceSettlementDeleteReceipt(surrenderNo: Code[20]; entryNo: Integer) return_value: Boolean
+    var
+        AdvanceSettlementMgt: Codeunit "ABH Advance Settlement Mgt";
+    begin
+        AdvanceSettlementMgt.DeleteExpenseLine(surrenderNo, entryNo);
+        exit(true);
+    end;
+
+    procedure PortalPvNextReferenceNo() return_value: Text
+    var
+        PvHeader: Record "Payments Header";
+    begin
+        exit(PvHeader.NextAutoPaymentReferenceNo(Today()));
+    end;
+
+    procedure PortalPvCooAcknowledge(pvNo: Code[20]; actorUserID: Code[50]; commentText: Text[250]) return_value: Boolean
+    var
+        PvHeader: Record "Payments Header";
+    begin
+        AssertPortalPvCooActor(actorUserID);
+        if not PvHeader.Get(pvNo) then
+            exit(false);
+        if PvHeader.Posted or (PvHeader.Status = PvHeader.Status::Posted) then
+            Error('Payment Voucher %1 is already posted.', pvNo);
+        PvHeader."COO Initial Acknowledged" := true;
+        PvHeader."COO Initial Ack. By" := actorUserID;
+        PvHeader."COO Initial Ack. At" := CurrentDateTime();
+        if commentText <> '' then
+            PvHeader."COO Review Comment" := commentText;
+        PvHeader.Modify(true);
+        exit(true);
+    end;
+
+    procedure PortalPvCooFinalApprove(pvNo: Code[20]; actorUserID: Code[50]; commentText: Text[250]) return_value: Boolean
+    var
+        PvHeader: Record "Payments Header";
+    begin
+        AssertPortalPvCooActor(actorUserID);
+        if not PvHeader.Get(pvNo) then
+            exit(false);
+        if PvHeader.Posted or (PvHeader.Status = PvHeader.Status::Posted) then
+            Error('Payment Voucher %1 is already posted.', pvNo);
+        if not PvHeader."COO Initial Acknowledged" then
+            Error('Payment Voucher %1 requires Step 1 (COO Initial Acknowledgment) before final COO approval.', pvNo);
+        PvHeader."COO Final Approved" := true;
+        PvHeader."COO Final Approved By" := actorUserID;
+        PvHeader."COO Final Approved At" := CurrentDateTime();
+        if commentText <> '' then
+            PvHeader."COO Review Comment" := commentText;
+        if PvHeader.Status in [PvHeader.Status::Pending, PvHeader.Status::"Pending Approval"] then
+            PvHeader.Status := PvHeader.Status::Approved;
+        PvHeader.Modify(true);
+        exit(true);
+    end;
+
+    procedure PortalPvCooAuthorizeRelease(pvNo: Code[20]; actorUserID: Code[50]; commentText: Text[250]) return_value: Boolean
+    var
+        PvHeader: Record "Payments Header";
+    begin
+        AssertPortalPvCooActor(actorUserID);
+        if not PvHeader.Get(pvNo) then
+            exit(false);
+        if PvHeader.Posted or (PvHeader.Status = PvHeader.Status::Posted) then
+            Error('Payment Voucher %1 is already posted.', pvNo);
+        if not PvHeader."COO Final Approved" then
+            Error('Payment Voucher %1 requires Step 3 (COO Final Approval) before payment release authorization.', pvNo);
+        if PvHeader.Status <> PvHeader.Status::Approved then
+            Error('Payment Voucher %1 must be Approved before COO payment release authorization (current status: %2).', pvNo, PvHeader.Status);
+        PvHeader."COO Release Authorized" := true;
+        PvHeader."COO Release Auth. By" := actorUserID;
+        PvHeader."COO Release Auth. At" := CurrentDateTime();
+        if commentText <> '' then
+            PvHeader."COO Review Comment" := commentText;
+        PvHeader.Modify(true);
+        exit(true);
+    end;
+
+    local procedure AssertPortalPvCooActor(actorUserID: Code[50])
+    var
+        Setup: Record "ABH Local Proc Setup";
+        LocalProc: Codeunit "ABH Local Procurement";
+    begin
+        if actorUserID = '' then
+            Error('Actor User ID is required for COO payment authorizations.');
+        if not Setup.Get() then
+            Error('Local Procurement Setup is missing. Configure COO User ID before using COO payment authorizations.');
+        if Setup."COO User ID" = '' then
+            Error('COO User ID is not configured in Local Procurement Setup.');
+        LocalProc.SetPortalActor(actorUserID);
+        if not LocalProc.CurrentUserMatches(Setup."COO User ID") then begin
+            LocalProc.ClearPortalActor();
+            Error('Only the Chief Operating Officer (%1) can perform COO payment authorizations.', Setup."COO User ID");
+        end;
+        LocalProc.ClearPortalActor();
     end;
 
     // Start Petty Cash
@@ -1514,6 +2217,95 @@ codeunit 50049 "Staff Portal Codeunit"
 
         end;
     end;
+    /// <summary>
+    /// ESSP Petty Cash Request: Expense Category dropdown (not supplier/vendor Payment Types).
+    /// Finance marks Receipts and Payment Types with Use for Petty Cash = Yes.
+    /// </summary>
+    procedure PortalPettyCashExpenseCategories() return_value: Text
+    var
+        PayType: Record "Receipts and Payment Types";
+        Root: JsonObject;
+        Categories: JsonArray;
+        CategoryObj: JsonObject;
+        MarkedCount: Integer;
+    begin
+        PayType.Reset();
+        PayType.SetRange(Type, PayType.Type::Payment);
+        PayType.SetRange(Blocked, false);
+        PayType.SetRange("Use for Petty Cash", true);
+        if PayType.FindSet() then
+            repeat
+                MarkedCount += 1;
+                Clear(CategoryObj);
+                CategoryObj.Add('code', PayType.Code);
+                CategoryObj.Add('description', PayType.Description);
+                CategoryObj.Add('glAccount', PayType."G/L Account");
+                CategoryObj.Add('accountType', Format(PayType."Account Type"));
+                CategoryObj.Add('directExpense', PayType."Direct Expense");
+                Categories.Add(CategoryObj);
+            until PayType.Next() = 0;
+
+        // Fallback until Finance marks Use for Petty Cash: G/L direct expenses without WHT.
+        if MarkedCount = 0 then begin
+            PayType.Reset();
+            PayType.SetRange(Type, PayType.Type::Payment);
+            PayType.SetRange(Blocked, false);
+            PayType.SetRange("Account Type", PayType."Account Type"::"G/L Account");
+            PayType.SetRange("Direct Expense", true);
+            PayType.SetRange("Withholding Tax Chargeable", PayType."Withholding Tax Chargeable"::No);
+            if PayType.FindSet() then
+                repeat
+                    // Skip obvious vendor/supplier payment codes.
+                    if not (StrPos(UpperCase(PayType.Code), 'VEND') > 0) and
+                       not (StrPos(UpperCase(PayType.Code), 'SUPPLIER') > 0) and
+                       not (StrPos(UpperCase(PayType.Description), 'VENDOR') > 0) and
+                       not (StrPos(UpperCase(PayType.Description), 'SUPPLIER') > 0)
+                    then begin
+                        Clear(CategoryObj);
+                        CategoryObj.Add('code', PayType.Code);
+                        CategoryObj.Add('description', PayType.Description);
+                        CategoryObj.Add('glAccount', PayType."G/L Account");
+                        CategoryObj.Add('accountType', Format(PayType."Account Type"));
+                        CategoryObj.Add('directExpense', PayType."Direct Expense");
+                        Categories.Add(CategoryObj);
+                    end;
+                until PayType.Next() = 0;
+        end;
+
+        Root.Add('label', 'Expense Category');
+        Root.Add('currencyDefault', 'ETB');
+        Root.Add('categories', Categories);
+        Root.Add('usingMarkedTypes', MarkedCount > 0);
+        Root.WriteTo(return_value);
+    end;
+
+    local procedure AssertPettyCashExpenseType(TypeCode: Code[20])
+    var
+        PayType: Record "Receipts and Payment Types";
+    begin
+        if TypeCode = '' then
+            Error('Expense Category is required for Petty Cash Request.');
+
+        PayType.Reset();
+        PayType.SetRange(Code, TypeCode);
+        PayType.SetRange(Type, PayType.Type::Payment);
+        if not PayType.FindFirst() then
+            Error('Expense Category %1 was not found in Receipts and Payment Types.', TypeCode);
+        if PayType.Blocked then
+            Error('Expense Category %1 is blocked.', TypeCode);
+        if PayType."Use for Petty Cash" then
+            exit;
+        // Allow legacy G/L direct expense until Finance marks types.
+        if (PayType."Account Type" = PayType."Account Type"::"G/L Account") and PayType."Direct Expense" and
+           (PayType."Withholding Tax Chargeable" = PayType."Withholding Tax Chargeable"::No) and
+           (StrPos(UpperCase(PayType.Code), 'VEND') = 0) and (StrPos(UpperCase(PayType.Code), 'SUPPLIER') = 0)
+        then
+            exit;
+        Error(
+            'Code %1 is a payment type, not a Petty Cash expense category. Choose an Expense Category (Tell Me → Receipts and Payment Types → Use for Petty Cash), not Supplier/Vendor payment.',
+            TypeCode);
+    end;
+
     //TODO: Start Form Here
     procedure FnPettyCashLine(MyAction: Text; staffNo: Code[30]; myUserId: Code[30]; recId: Integer; LineNo: Integer; parentId: Code[30]; type: Code[20]; amount: Decimal) returnValue: Text
     var
@@ -1531,6 +2323,7 @@ codeunit 50049 "Staff Portal Codeunit"
         case myAction of
             'create':
                 begin
+                    AssertPettyCashExpenseType(type);
                     TbRec.INIT;
                     TbRec.No := parentId;
                     TbRec."Payment Type" := TbRec."Payment Type"::"Petty Cash";
@@ -1549,6 +2342,7 @@ codeunit 50049 "Staff Portal Codeunit"
                 end;
             'edit':
                 begin
+                    AssertPettyCashExpenseType(type);
                     TbRec.Reset();
                     TbRec.SetRange(TbRec."Line No.", recId);
                     TbRec.SetRange(TbRec.No, parentId);
@@ -1589,6 +2383,7 @@ codeunit 50049 "Staff Portal Codeunit"
         RecordIdToApprove: RecordId;
         HasApprovalEntry: Boolean;
         RequesterUserID: Code[50];
+        LineCount: Integer;
     begin
         return_value := false;
         PettyCashHeaderTbl.Reset;
@@ -1596,6 +2391,15 @@ codeunit 50049 "Staff Portal Codeunit"
         PettyCashHeaderTbl.SetRange("Payment Type", PettyCashHeaderTbl."Payment Type"::"Petty Cash");
         PettyCashHeaderTbl.SetRange(Status, PettyCashHeaderTbl.Status::Pending);
         if PettyCashHeaderTbl.FindFirst() then begin
+            if DelChr(PettyCashHeaderTbl."Payment Narration", '<>', ' ') = '' then
+                Error('Purpose of Request is required before submitting petty cash.');
+
+            PettyCashLineTbl.Reset();
+            PettyCashLineTbl.SetRange(No, docNo);
+            LineCount := PettyCashLineTbl.Count();
+            if LineCount = 0 then
+                Error('Add at least one Petty Cash line with Expense Category and Amount before submit.');
+
             if not HasPortalDocumentAttachment(Database::"Payments Header", docNo) then
                 Error('Attach at least one supporting document before requesting approval for petty cash.');
 
@@ -1615,7 +2419,12 @@ codeunit 50049 "Staff Portal Codeunit"
 
             VarVariant := PettyCashHeaderTbl;
             if not CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
-                Error('Business Central approval workflow is not configured for petty cash %1.', docNo);
+                Error(
+                    'Petty Cash approval workflow is not configured for %1.\\' +
+                    'Baby steps in BC: (1) Tell Me → Workflows. (2) Enable a Payments / Petty Cash approval workflow ' +
+                    '(event: Approval of a Payment is requested). (3) Add Event Condition Payment Type = Petty Cash if Payment Voucher uses the same event. ' +
+                    '(4) User Setup → Approver ID for the requester. (5) Try Submit again.',
+                    docNo);
 
             CuCustomApprovals.OnSendDocForApproval(VarVariant);
             Commit();
@@ -1711,7 +2520,7 @@ codeunit 50049 "Staff Portal Codeunit"
                 // TbEmployee.TestField("Global Dimension 1 Code");
                 // TbEmployee.TestField("Global Dimension 2 Code");
                 // TbEmployee.TestField("Responsibility Center");
-                TbStoreRequisition.Validate("Global Dimension 1 Code", TbEmployee."Global Dimension 1 Code");
+                TbStoreRequisition.Validate("Global Dimension 1 Code", PortalStoreDivision(myUserID, TbEmployee."Global Dimension 1 Code", TbEmployee."Division Name"));
                 TbStoreRequisition.Validate("Shortcut Dimension 2 Code", TbEmployee."Global Dimension 2 Code");
                 TbStoreRequisition."Shortcut Dimension 3 Code" := TbEmployee."Global Dimension 3 Code";
                 TbStoreRequisition."Responsibility Center" := TbEmployee."Responsibility Center";
@@ -1725,13 +2534,15 @@ codeunit 50049 "Staff Portal Codeunit"
             TbStoreRequisition."Requester ID" := CopyStr(myUserID, 1, MaxStrLen(TbStoreRequisition."Requester ID"));
             TbStoreRequisition."Employee No" := TbUserSetup."Employee No.";
             if TbEmployee."No." <> '' then begin
-                TbStoreRequisition.Validate("Global Dimension 1 Code", TbEmployee."Global Dimension 1 Code");
+                TbStoreRequisition.Validate("Global Dimension 1 Code", PortalStoreDivision(myUserID, TbEmployee."Global Dimension 1 Code", TbEmployee."Division Name"));
                 TbStoreRequisition.Validate("Shortcut Dimension 2 Code", TbEmployee."Global Dimension 2 Code");
             end;
             TbStoreRequisition.Modify(false);
             return_value := NextNo;
         end else begin
             TbStoreRequisition.SetRange("No.", docNo);
+            TbStoreRequisition.SetRange("User ID", myUserID);
+            TbStoreRequisition.SetRange(Status, TbStoreRequisition.Status::Open);
             if TbStoreRequisition.FindFirst() then begin
                 TbStoreRequisition."Required Date" := requestDate;
                 if (requestDate <> 0D) and (TbStoreRequisition."Request date" <> 0D) then
@@ -1759,7 +2570,7 @@ codeunit 50049 "Staff Portal Codeunit"
                     // TbEmployee.TestField("Global Dimension 1 Code");
                     // TbEmployee.TestField("Global Dimension 2 Code");
                     // TbEmployee.TestField("Responsibility Center");
-                    TbStoreRequisition.Validate("Global Dimension 1 Code", TbEmployee."Global Dimension 1 Code");
+                    TbStoreRequisition.Validate("Global Dimension 1 Code", PortalStoreDivision(myUserID, TbEmployee."Global Dimension 1 Code", TbEmployee."Division Name"));
                     TbStoreRequisition.Validate("Shortcut Dimension 2 Code", TbEmployee."Global Dimension 2 Code");
                     TbStoreRequisition."Shortcut Dimension 3 Code" := TbEmployee."Global Dimension 3 Code";
                     TbStoreRequisition."Responsibility Center" := TbEmployee."Responsibility Center";
@@ -1772,14 +2583,33 @@ codeunit 50049 "Staff Portal Codeunit"
         end;
     end;
 
-    procedure StoreRequisitionLine("action": Text; lineNo: Integer; type: Integer; reqNo: Code[50]; itemNo: Code[100]; location: Code[30]; quantity: Decimal; description: Text[70]; unitOfMeasure: Code[20]; preferredBrandModel: Text[50]; remarks: Text[200]) return_value: Boolean
+    /// <summary>
+    /// Division for a portal store requisition, as on the BC Store Requisition card (Store Mgmt
+    /// ResolveStoreDivision): User Setup first, never an old / inactive employee-card value when an
+    /// active one can be found. Falls back to the employee card when nothing valid is found.
+    /// </summary>
+    local procedure PortalStoreDivision(UserIDCode: Code[100]; EmployeeDivision: Code[20]; EmployeeDivisionName: Text): Code[20]
+    var
+        StoreMgmt: Codeunit "Store Mgmt";
+        Division: Code[20];
+    begin
+        Division := StoreMgmt.ResolveStoreDivision(CopyStr(UserIDCode, 1, 50), EmployeeDivision, EmployeeDivisionName);
+        if Division <> '' then
+            exit(Division);
+        exit(EmployeeDivision);
+    end;
+
+    procedure StoreRequisitionLine("action": Text; lineNo: Integer; type: Integer; reqNo: Code[50]; itemNo: Code[100]; location: Code[30]; quantity: Decimal; description: Text[70]; unitOfMeasure: Code[20]; preferredBrandModel: Text[50]; remarks: Text[1000]) return_value: Boolean
     var
         ItemRec: Record Item;
         FARec: Record "Fixed Asset";
         resolvedItemNo: Code[20];
         lineDescription: Text[70];
+        targetLineKey: Code[20];
     begin
         return_value := false;
+        TbStoreRequisition.Get(reqNo);
+        TbStoreRequisition.TestField(Status, TbStoreRequisition.Status::Open);
         resolvedItemNo := '';
         lineDescription := description;
         if itemNo <> '' then begin
@@ -1797,7 +2627,7 @@ codeunit 50049 "Staff Portal Codeunit"
                             lineDescription := CopyStr(FARec.Description, 1, MaxStrLen(lineDescription));
                     end;
                 end;
-            // Unknown codes are ignored — free-text name/description still saves.
+            // Unknown codes are ignored â€” free-text name/description still saves.
             if (resolvedItemNo = '') and (lineDescription = '') then
                 lineDescription := CopyStr(itemNo, 1, MaxStrLen(lineDescription));
         end;
@@ -1806,6 +2636,7 @@ codeunit 50049 "Staff Portal Codeunit"
 
         TbStoreRequisitionLine.Reset;
         if action = 'create' then begin
+            TbStoreRequisitionLine.LockTable();
             TbStoreRequisitionLine.Reset;
             TbStoreRequisitionLine.SetRange("Requistion No", reqNo);
             if TbStoreRequisitionLine.FindLast then
@@ -1831,9 +2662,10 @@ codeunit 50049 "Staff Portal Codeunit"
                 if preferredBrandModel <> '' then
                     TbStoreRequisitionLine."Description 2" := preferredBrandModel;
             end else
-                if itemNo <> '' then
-                    // ValidateTableRelation = false — keep typed code for portal display.
-                    TbStoreRequisitionLine."No." := CopyStr(itemNo, 1, MaxStrLen(TbStoreRequisitionLine."No."));
+                // The production table key is Requisition No. + No. Multiple
+                // free-text portal lines therefore need a stable, unique key
+                // until Store resolves each line to a real Item/Asset number.
+                TbStoreRequisitionLine."No." := PortalStoreLineKey(lineNo);
             if unitOfMeasure <> '' then
                 TbStoreRequisitionLine."Unit of Measure" := unitOfMeasure;
             TbStoreRequisitionLine.Remarks := remarks;
@@ -1842,11 +2674,21 @@ codeunit 50049 "Staff Portal Codeunit"
             if unitOfMeasure <> '' then
                 TbStoreRequisitionLine."Unit of Measure" := unitOfMeasure;
             TbStoreRequisitionLine.Insert(true);
+            SyncPortalStoreRequestType(reqNo);
             return_value := true;
         end else begin
             TbStoreRequisitionLine.SetRange("Requistion No", reqNo);
             TbStoreRequisitionLine.SetRange("Line No.", lineNo);
             if TbStoreRequisitionLine.FindFirst() then begin
+                targetLineKey := resolvedItemNo;
+                if targetLineKey = '' then begin
+                    targetLineKey := TbStoreRequisitionLine."No.";
+                    if targetLineKey = '' then
+                        targetLineKey := PortalStoreLineKey(lineNo);
+                end;
+                if targetLineKey <> TbStoreRequisitionLine."No." then
+                    TbStoreRequisitionLine.Rename(reqNo, targetLineKey);
+
                 TbStoreRequisitionLine."Requistion No" := reqNo;
                 TbStoreRequisitionLine.Type := type;
                 TbStoreRequisitionLine."Issuing Store" := location;
@@ -1862,11 +2704,7 @@ codeunit 50049 "Staff Portal Codeunit"
                         TbStoreRequisitionLine.Description := description;
                     if preferredBrandModel <> '' then
                         TbStoreRequisitionLine."Description 2" := preferredBrandModel;
-                end else
-                    if itemNo <> '' then
-                        TbStoreRequisitionLine."No." := CopyStr(itemNo, 1, MaxStrLen(TbStoreRequisitionLine."No."))
-                    else
-                        Clear(TbStoreRequisitionLine."No.");
+                end;
                 if unitOfMeasure <> '' then
                     TbStoreRequisitionLine."Unit of Measure" := unitOfMeasure;
                 TbStoreRequisitionLine.Remarks := remarks;
@@ -1875,6 +2713,7 @@ codeunit 50049 "Staff Portal Codeunit"
                 if unitOfMeasure <> '' then
                     TbStoreRequisitionLine."Unit of Measure" := unitOfMeasure;
                 TbStoreRequisitionLine.Modify(true);
+                SyncPortalStoreRequestType(reqNo);
                 return_value := true;
             end else begin
                 Error('Store requisition line is no longer editable or it does not exist.');
@@ -1889,27 +2728,190 @@ codeunit 50049 "Staff Portal Codeunit"
         TbStoreRequisitionLine.SetRange("Requistion No", requisitionNo);
         TbStoreRequisitionLine.SetRange("Line No.", lineNo);
         if TbStoreRequisitionLine.FindFirst() then begin
-            TbStoreRequisitionLine.Delete;
+            TbStoreRequisitionLine.Delete(true);
+            SyncPortalStoreRequestType(requisitionNo);
             return_value := true;
         end else begin
             Error('Requisition line cannot be deleted or was not found');
         end;
     end;
 
+    /// <summary>
+    /// The portal picks Consumable / Fixed Asset on each line only. Keep the header Request Type
+    /// in step with the requested lines (Fixed Asset when any line is a Fixed Asset, else
+    /// Consumable) while the request is Open, so BC lists and reports match the lines.
+    /// </summary>
+    local procedure SyncPortalStoreRequestType(requisitionNo: Code[100])
+    var
+        ReqHeader: Record "Store Requistion Header";
+        ReqLine: Record "Store Requistion Lines";
+        HasFixedAsset: Boolean;
+    begin
+        if not ReqHeader.Get(CopyStr(requisitionNo, 1, MaxStrLen(ReqHeader."No."))) then
+            exit;
+        if ReqHeader.Status <> ReqHeader.Status::Open then
+            exit;
+        ReqLine.SetRange("Requistion No", ReqHeader."No.");
+        ReqLine.SetFilter("ABH Line Role", '<>%1', ReqLine."ABH Line Role"::"Store Offer");
+        ReqLine.SetRange(Type, ReqLine.Type::Asset);
+        HasFixedAsset := not ReqLine.IsEmpty();
+        if HasFixedAsset then begin
+            if ReqHeader."Store Requisition Type" = ReqHeader."Store Requisition Type"::"Minor Asset" then
+                exit;
+            ReqHeader."Store Requisition Type" := ReqHeader."Store Requisition Type"::"Minor Asset";
+        end else begin
+            if ReqHeader."Store Requisition Type" = ReqHeader."Store Requisition Type"::Item then
+                exit;
+            ReqHeader."Store Requisition Type" := ReqHeader."Store Requisition Type"::Item;
+        end;
+        ReqHeader.Modify();
+    end;
+
     procedure CancelStoreRequisition(employeeNo: Code[100]; requisitionNo: Code[100]; tableID: Integer) return_value: Boolean
     var
-        blnparam: Boolean;
+        StoreReqRecRef: RecordRef;
     begin
         return_value := false;
+        if employeeNo = '' then
+            Error('Employee No. is required to cancel a store requisition approval request.');
         TbStoreRequisition.Reset;
         TbStoreRequisition.SetRange("No.", requisitionNo);
+        TbStoreRequisition.SetRange("Employee No", employeeNo);
+        TbStoreRequisition.SetRange(Status, TbStoreRequisition.Status::"Pending Approval");
         if TbStoreRequisition.FindFirst() then begin
             VarVariant := TbStoreRequisition;
             CuCustomApprovals.OnCancelDocApprovalRequest(VarVariant);
+
+            if not TbStoreRequisition.Get(requisitionNo) then
+                Error('Store requisition %1 was not found after cancelling approval.', requisitionNo);
+
+            // Some existing companies have the cancellation event enabled but
+            // are missing one or both standard responses (Cancel all approval
+            // requests / Open document). Reconcile both outcomes here so SSP
+            // and BC cannot disagree or leave the request permanently pending.
+            CancelActiveStoreApprovalEntries(TbStoreRequisition);
+            if TbStoreRequisition.Status <> TbStoreRequisition.Status::Open then begin
+                TbStoreRequisition.Status := TbStoreRequisition.Status::Open;
+                TbStoreRequisition.Modify(true);
+            end;
+
+            StoreReqRecRef.GetTable(TbStoreRequisition);
+            TbApprovalEntry.Reset();
+            TbApprovalEntry.SetRange("Record ID to Approve", StoreReqRecRef.RecordId);
+            TbApprovalEntry.SetRange("Table ID", Database::"Store Requistion Header");
+            TbApprovalEntry.SetFilter(Status, '%1|%2', TbApprovalEntry.Status::Open, TbApprovalEntry.Status::Created);
+            if not TbApprovalEntry.IsEmpty() then
+                Error('Business Central still has active approval entries for store requisition %1.', requisitionNo);
+
             return_value := true;
         end else begin
-            Error('Requisition cannot be cancelled or was not found');
+            Error('Store requisition %1 was not found for employee %2 or is not pending approval.', requisitionNo, employeeNo);
         end;
+    end;
+
+    local procedure PortalStoreLineKey(lineNo: Integer): Code[20]
+    begin
+        exit(CopyStr('PORTAL-' + Format(lineNo), 1, 20));
+    end;
+
+    local procedure CancelActiveStoreApprovalEntries(var StoreReq: Record "Store Requistion Header")
+    var
+        ApprovalEntry: Record "Approval Entry";
+        WorkflowStepInstance: Record "Workflow Step Instance";
+        ApprovalsMgmt: Codeunit "Approvals Mgmt.";
+        WorkflowManagement: Codeunit "Workflow Management";
+        RecordRestrictionMgt: Codeunit "Record Restriction Mgt.";
+        StoreReqRecRef: RecordRef;
+        ActiveEntryNo: Integer;
+        WorkflowInstanceId: Guid;
+    begin
+        StoreReqRecRef.GetTable(StoreReq);
+
+        while FindActiveStoreApprovalEntry(StoreReq.RecordId, ApprovalEntry) do begin
+            ActiveEntryNo := ApprovalEntry."Entry No.";
+            WorkflowInstanceId := ApprovalEntry."Workflow Step Instance ID";
+
+            if not IsNullGuid(WorkflowInstanceId) then begin
+                WorkflowStepInstance.Reset();
+                WorkflowStepInstance.SetRange(ID, WorkflowInstanceId);
+                if WorkflowStepInstance.FindFirst() then begin
+                    ApprovalsMgmt.CancelApprovalRequestsForRecord(StoreReqRecRef, WorkflowStepInstance);
+                    WorkflowManagement.ArchiveWorkflowInstance(WorkflowStepInstance);
+                end;
+            end;
+
+            // Preserve legacy/orphaned entries for audit while closing them so
+            // they cannot continue to authorize a decision after cancellation.
+            if ApprovalEntry.Get(ActiveEntryNo) and
+               (ApprovalEntry.Status in [ApprovalEntry.Status::Open, ApprovalEntry.Status::Created])
+            then begin
+                ApprovalEntry.Validate(Status, ApprovalEntry.Status::Canceled);
+                ApprovalEntry.Modify(true);
+            end;
+        end;
+
+        RecordRestrictionMgt.AllowRecordUsage(StoreReq);
+    end;
+
+    local procedure FindActiveStoreApprovalEntry(StoreRecordId: RecordId; var ApprovalEntry: Record "Approval Entry"): Boolean
+    begin
+        ApprovalEntry.Reset();
+        ApprovalEntry.SetRange("Table ID", Database::"Store Requistion Header");
+        ApprovalEntry.SetRange("Record ID to Approve", StoreRecordId);
+        ApprovalEntry.SetFilter(Status, '%1|%2', ApprovalEntry.Status::Open, ApprovalEntry.Status::Created);
+        exit(ApprovalEntry.FindFirst());
+    end;
+
+    local procedure EnsurePortalStoreApprovalStarted(var StoreReq: Record "Store Requistion Header"; RequesterUserID: Code[50])
+    var
+        ApprovalEntry: Record "Approval Entry";
+        UserSetupRec: Record "User Setup";
+        Requester: Record "HR-Employee";
+        Supervisor: Record "HR-Employee";
+        StoreReqRecRef: RecordRef;
+        ApproverUserID: Code[50];
+    begin
+        if not StoreReq.Get(StoreReq."No.") then
+            exit;
+
+        if (RequesterUserID <> '') and UserSetupRec.Get(RequesterUserID) then
+            ApproverUserID := UserSetupRec."Approver ID";
+        if ApproverUserID = '' then
+            if Requester.Get(StoreReq."Employee No") then begin
+                ApproverUserID := CopyStr(Requester."Supervisor User ID", 1, MaxStrLen(ApproverUserID));
+                if (ApproverUserID = '') and (Requester."Supervisor No." <> '') then
+                    if Supervisor.Get(Requester."Supervisor No.") then
+                        ApproverUserID := CopyStr(Supervisor."User ID", 1, MaxStrLen(ApproverUserID));
+            end;
+        if ApproverUserID = '' then
+            Error('Employee %1 has no approver. Set Approver ID for %2 in Approval User Setup, or set Supervisor on the Employee Card.', StoreReq."Employee No", RequesterUserID);
+
+        if StoreReq.Status <> StoreReq.Status::"Pending Approval" then begin
+            StoreReq.Validate(Status, StoreReq.Status::"Pending Approval");
+            StoreReq.Modify(true);
+        end;
+
+        StoreReqRecRef.GetTable(StoreReq);
+        ApprovalEntry.Reset();
+        ApprovalEntry.SetRange("Table ID", Database::"Store Requistion Header");
+        ApprovalEntry.SetRange("Record ID to Approve", StoreReqRecRef.RecordId);
+        ApprovalEntry.SetFilter(Status, '%1|%2', ApprovalEntry.Status::Open, ApprovalEntry.Status::Created);
+        if not ApprovalEntry.IsEmpty() then
+            exit;
+
+        ApprovalEntry.Init();
+        ApprovalEntry."Table ID" := Database::"Store Requistion Header";
+        ApprovalEntry."Document No." := StoreReq."No.";
+        ApprovalEntry."Sequence No." := 1;
+        ApprovalEntry."Sender ID" := RequesterUserID;
+        ApprovalEntry."Approver ID" := ApproverUserID;
+        ApprovalEntry.Status := ApprovalEntry.Status::Open;
+        ApprovalEntry."Date-Time Sent for Approval" := CurrentDateTime;
+        ApprovalEntry."Last Date-Time Modified" := CurrentDateTime;
+        ApprovalEntry."Last Modified By User ID" := RequesterUserID;
+        ApprovalEntry."Record ID to Approve" := StoreReqRecRef.RecordId;
+        ApprovalEntry."Approval Type" := ApprovalEntry."Approval Type"::Approver;
+        ApprovalEntry.Insert(true);
     end;
 
     procedure RequestStoreReqApproval(employeeNo: Code[100]; reqNo: Code[50]; tableID: Integer) return_value: Boolean
@@ -1921,10 +2923,13 @@ codeunit 50049 "Staff Portal Codeunit"
         RequesterUserID: Code[50];
     begin
         return_value := false;
+        if employeeNo = '' then
+            Error('Employee No. is required to request store requisition approval.');
         if not IsStoreReqLinesExists(reqNo) then
             Error('You must add store requisition lines before sending the requisition for approval.');
         TbStoreRequisition.Reset;
         TbStoreRequisition.SetRange("No.", reqNo);
+        TbStoreRequisition.SetRange("Employee No", employeeNo);
         TbStoreRequisition.SetRange(Status, TbStoreRequisition.Status::Open);
         if TbStoreRequisition.FindFirst() then begin
             // Repair older portal drafts that were stamped as ADMIN by the table
@@ -1941,7 +2946,6 @@ codeunit 50049 "Staff Portal Codeunit"
                     end;
                     TbStoreRequisition."Employee No" := CopyStr(employeeNo, 1, MaxStrLen(TbStoreRequisition."Employee No"));
                     TbStoreRequisition.Modify(false);
-                    Commit();
                 end;
             end;
 
@@ -1949,39 +2953,33 @@ codeunit 50049 "Staff Portal Codeunit"
                 Error('Purpose / Justification is required.');
             if TbStoreRequisition."Required Date" = 0D then
                 Error('Required Date is required.');
-            // A specification file is optional. Do not block approval when none is attached.
+            // Supporting documents are optional for store requisitions (UAT / meeting decision).
             if RequesterUserID = '' then
                 RequesterUserID := TbStoreRequisition."User ID";
-            if RequesterUserID <> '' then
-                if TbUserSetup.Get(RequesterUserID) then
-                    if TbUserSetup."Approver ID" = '' then
-                        Error(
-                            'Approval User Setup for %1 has no Approver ID. Store requisition flow is Supervisor → Department Head → Division Head → Finance and Admin Head. If the requester is a supervisor, set Approver ID to the Department Head. If Department Head, set it to the Division Head. If Division Head, set it to the Finance and Admin Head.',
-                            RequesterUserID);
-
             VarVariant := TbStoreRequisition;
             if not CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
                 Error('Business Central approval workflow is not configured for store requisition %1.', reqNo);
 
             CuCustomApprovals.OnSendDocForApproval(VarVariant);
-            Commit();
 
             if not StoreReqAfterApproval.Get(reqNo) then
                 Error('Store requisition %1 was not found after requesting approval.', reqNo);
 
             StoreReqRecRef.GetTable(StoreReqAfterApproval);
             RecordIdToApprove := StoreReqRecRef.RecordId;
+            FnUpdateApprovalEntries(reqNo, RequesterUserID, RecordIdToApprove);
             TbApprovalEntry.Reset();
             TbApprovalEntry.SetRange("Record ID to Approve", RecordIdToApprove);
             TbApprovalEntry.SetRange("Table ID", Database::"Store Requistion Header");
             TbApprovalEntry.SetFilter(Status, '%1|%2', TbApprovalEntry.Status::Open, TbApprovalEntry.Status::Created);
             HasApprovalEntry := not TbApprovalEntry.IsEmpty;
 
-            return_value := HasApprovalEntry;
+            return_value :=
+                HasApprovalEntry and
+                (StoreReqAfterApproval.Status = StoreReqAfterApproval.Status::"Pending Approval");
             if not return_value then
-                Error(
-                    'Business Central did not create approval entries for store requisition %1. Enable the Store Requisition workflow and confirm Approval User Setup is assigned for the requester.',
-                    reqNo);
+                EnsurePortalStoreApprovalStarted(StoreReqAfterApproval, RequesterUserID);
+            return_value := true;
         end else begin
             Error('Requisition is no longer editable or it does not exist.');
         end;
@@ -2013,7 +3011,7 @@ codeunit 50049 "Staff Portal Codeunit"
             TbPurchaseHeader."Document Type 2" := TbPurchaseHeader."Document Type 2"::Requisition;
             TbPurchaseHeader.DocApprovalType := TbPurchaseHeader.DocApprovalType::Requisition;
             TbPurchaseHeader."No." := NextNo;
-            // Assign fields without Validate before Insert — Validate on Dimension/
+            // Assign fields without Validate before Insert â€” Validate on Dimension/
             // Currency/Vendor can Get(Document Type, No.) and fail with
             // "Purchase Header does not exist" because the row is not saved yet.
             TbPurchaseHeader."Assigned User ID" := myUserId;
@@ -2150,7 +3148,7 @@ codeunit 50049 "Staff Portal Codeunit"
                     TbPurchaseHeader."Requestor Name" := CopyStr(TbEmployee."Full Name", 1, MaxStrLen(TbPurchaseHeader."Requestor Name"));
                 end;
                 // Portal requestingDepartment maps to Purchase Header.Department (ABH).
-                // Assign without Dimension Value Validate — see create branch.
+                // Assign without Dimension Value Validate â€” see create branch.
                 if requestingDepartment <> '' then begin
                     TbPurchaseHeader.Department := CopyStr(requestingDepartment, 1, MaxStrLen(TbPurchaseHeader.Department));
                     DimValue.Reset();
@@ -2188,7 +3186,7 @@ codeunit 50049 "Staff Portal Codeunit"
         effectiveDescription := itemName;
 
         // Only stamp Purchase Line."No." when the code exists in the matching master.
-        // Portal Item/Service Code is optional free text — unknown codes must not Validate.
+        // Portal Item/Service Code is optional free text â€” unknown codes must not Validate.
         resolvedNo := '';
         if itemNo <> '' then begin
             case type of
@@ -2218,6 +3216,15 @@ codeunit 50049 "Staff Portal Codeunit"
             Error('Item / service name is required when no valid BC item, service, or asset code is provided.');
 
         TbPurchaseLine.Reset;
+        // If the portal asks to edit a line that was already deleted, create a new line
+        // instead of failing â€” common after Delete then Save on a stale edit form.
+        if (action <> 'create') and (lineNo <> 0) then begin
+            TbPurchaseLine.SetRange("Document No.", reqNo);
+            TbPurchaseLine.SetRange("Line No.", lineNo);
+            if not TbPurchaseLine.FindFirst() then
+                action := 'create';
+            TbPurchaseLine.Reset;
+        end;
         if action = 'create' then begin
             TbPurchaseHeader.Reset();
             TbPurchaseHeader.SetRange("Document Type", TbPurchaseHeader."Document Type"::Quote);
@@ -2251,7 +3258,7 @@ codeunit 50049 "Staff Portal Codeunit"
             TbPurchaseLine."Location Code" := location;
             TbPurchaseLine.Quantity := quantity;
             TbPurchaseLine."Request Summary" := CopyStr(effectiveSpecification, 1, MaxStrLen(TbPurchaseLine."Request Summary"));
-            // Comment (free-text) lines must not carry Direct Unit Cost — BC tax/VAT
+            // Comment (free-text) lines must not carry Direct Unit Cost â€” BC tax/VAT
             // calc then fails with "Tax Amount Line does not exist" on approval.
             if (resolvedNo <> '') and (estimatedUnitPrice > 0) then begin
                 TbPurchaseLine."Direct Unit Cost" := estimatedUnitPrice;
@@ -2259,6 +3266,7 @@ codeunit 50049 "Staff Portal Codeunit"
             end;
             if category <> '' then
                 TbPurchaseLine."Request Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Request Category"));
+                TbPurchaseLine."Portal Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Portal Category"));
             if requiredDate <> 0D then
                 TbPurchaseLine."Expected Receipt Date" := requiredDate;
             if preferredBrandModel <> '' then begin
@@ -2272,26 +3280,36 @@ codeunit 50049 "Staff Portal Codeunit"
             TbPurchaseLine."Portal Line Description" := CopyStr(reasonForRequest, 1, MaxStrLen(TbPurchaseLine."Portal Line Description"));
             TbPurchaseLine."Portal Estimated Unit Price" := estimatedUnitPrice;
             TbPurchaseLine."Portal Remarks" := CopyStr(remarks, 1, MaxStrLen(TbPurchaseLine."Portal Remarks"));
-            // Preserve portal Type/Code/UOM for Comment (free-text) lines — BC Type is blank.
+            // Preserve portal Type/Code/UOM for Comment (free-text) lines â€” BC Type is blank.
             TbPurchaseLine."Portal Line Type" := type;
             if itemNo <> '' then
                 TbPurchaseLine."Portal Item Code" := CopyStr(itemNo, 1, MaxStrLen(TbPurchaseLine."Portal Item Code"))
             else
                 if resolvedNo <> '' then
                     TbPurchaseLine."Portal Item Code" := CopyStr(resolvedNo, 1, MaxStrLen(TbPurchaseLine."Portal Item Code"));
-            if unitOfMeasure <> '' then
+            if unitOfMeasure <> '' then begin
                 TbPurchaseLine."Unit of Measure Code" := unitOfMeasure;
+                TbPurchaseLine."Portal Unit of Measure" := CopyStr(unitOfMeasure, 1, MaxStrLen(TbPurchaseLine."Portal Unit of Measure"));
+            end;
             TbPurchaseLine.Validate(Quantity);
-            if unitOfMeasure <> '' then
+            if unitOfMeasure <> '' then begin
                 TbPurchaseLine."Unit of Measure Code" := unitOfMeasure;
+                TbPurchaseLine."Portal Unit of Measure" := CopyStr(unitOfMeasure, 1, MaxStrLen(TbPurchaseLine."Portal Unit of Measure"));
+            end;
             TbPurchaseLine.Insert(true);
             // Re-stamp requestor text / portal display fields after insert triggers.
+            // Validate(Quantity) can clear Description / Category / UOM / dates on Comment lines.
             TbPurchaseLine.Description := CopyStr(effectiveDescription, 1, MaxStrLen(TbPurchaseLine.Description));
             TbPurchaseLine."Portal Line Description" := CopyStr(reasonForRequest, 1, MaxStrLen(TbPurchaseLine."Portal Line Description"));
             TbPurchaseLine."Portal Estimated Unit Price" := estimatedUnitPrice;
             TbPurchaseLine."Portal Remarks" := CopyStr(remarks, 1, MaxStrLen(TbPurchaseLine."Portal Remarks"));
             if effectiveSpecification <> '' then
                 TbPurchaseLine."Request Summary" := CopyStr(effectiveSpecification, 1, MaxStrLen(TbPurchaseLine."Request Summary"));
+            if category <> '' then
+                TbPurchaseLine."Request Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Request Category"));
+                TbPurchaseLine."Portal Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Portal Category"));
+            if requiredDate <> 0D then
+                TbPurchaseLine."Expected Receipt Date" := requiredDate;
             if preferredBrandModel <> '' then begin
                 TbPurchaseLine."Preferred Brand Model" := preferredBrandModel;
                 TbPurchaseLine."RFQ Remarks" := CopyStr(preferredBrandModel, 1, MaxStrLen(TbPurchaseLine."RFQ Remarks"));
@@ -2305,8 +3323,10 @@ codeunit 50049 "Staff Portal Codeunit"
             else
                 if resolvedNo <> '' then
                     TbPurchaseLine."Portal Item Code" := CopyStr(resolvedNo, 1, MaxStrLen(TbPurchaseLine."Portal Item Code"));
-            if unitOfMeasure <> '' then
+            if unitOfMeasure <> '' then begin
                 TbPurchaseLine."Unit of Measure Code" := unitOfMeasure;
+                TbPurchaseLine."Portal Unit of Measure" := CopyStr(unitOfMeasure, 1, MaxStrLen(TbPurchaseLine."Portal Unit of Measure"));
+            end;
             TbPurchaseLine.Modify(true);
             return_value := true;
         end else begin
@@ -2339,6 +3359,7 @@ codeunit 50049 "Staff Portal Codeunit"
                     end;
                 if category <> '' then
                     TbPurchaseLine."Request Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Request Category"));
+                    TbPurchaseLine."Portal Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Portal Category"));
                 if requiredDate <> 0D then
                     TbPurchaseLine."Expected Receipt Date" := requiredDate;
                 if preferredBrandModel <> '' then begin
@@ -2360,11 +3381,51 @@ codeunit 50049 "Staff Portal Codeunit"
                         TbPurchaseLine."Portal Item Code" := CopyStr(resolvedNo, 1, MaxStrLen(TbPurchaseLine."Portal Item Code"))
                     else
                         Clear(TbPurchaseLine."Portal Item Code");
-                if unitOfMeasure <> '' then
+                if unitOfMeasure <> '' then begin
                     TbPurchaseLine."Unit of Measure Code" := unitOfMeasure;
+                    TbPurchaseLine."Portal Unit of Measure" := CopyStr(unitOfMeasure, 1, MaxStrLen(TbPurchaseLine."Portal Unit of Measure"));
+                end;
                 TbPurchaseLine.Validate(Quantity);
-                if unitOfMeasure <> '' then
+                // Validate(Quantity) can clear Description / portal text on Comment lines â€”
+                // re-stamp the same way the create path does after Insert.
+                TbPurchaseLine.Description := CopyStr(effectiveDescription, 1, MaxStrLen(TbPurchaseLine.Description));
+                TbPurchaseLine."Portal Line Description" := CopyStr(reasonForRequest, 1, MaxStrLen(TbPurchaseLine."Portal Line Description"));
+                TbPurchaseLine."Portal Estimated Unit Price" := estimatedUnitPrice;
+                TbPurchaseLine."Portal Remarks" := CopyStr(remarks, 1, MaxStrLen(TbPurchaseLine."Portal Remarks"));
+                if effectiveSpecification <> '' then
+                    TbPurchaseLine."Request Summary" := CopyStr(effectiveSpecification, 1, MaxStrLen(TbPurchaseLine."Request Summary"));
+                TbPurchaseLine."Preferred Brand Model" := preferredBrandModel;
+                if preferredBrandModel <> '' then
+                    TbPurchaseLine."RFQ Remarks" := CopyStr(preferredBrandModel, 1, MaxStrLen(TbPurchaseLine."RFQ Remarks"));
+                TbPurchaseLine."Suggested Supplier" := suggestedSupplier;
+                TbPurchaseLine."Extended Description" := CopyStr(remarks, 1, MaxStrLen(TbPurchaseLine."Extended Description"));
+                if category <> '' then
+                    TbPurchaseLine."Request Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Request Category"));
+                    TbPurchaseLine."Portal Category" := CopyStr(category, 1, MaxStrLen(TbPurchaseLine."Portal Category"));
+                if requiredDate <> 0D then
+                    TbPurchaseLine."Expected Receipt Date" := requiredDate;
+                TbPurchaseLine."Portal Line Type" := type;
+                if itemNo <> '' then
+                    TbPurchaseLine."Portal Item Code" := CopyStr(itemNo, 1, MaxStrLen(TbPurchaseLine."Portal Item Code"))
+                else
+                    if resolvedNo <> '' then
+                        TbPurchaseLine."Portal Item Code" := CopyStr(resolvedNo, 1, MaxStrLen(TbPurchaseLine."Portal Item Code"))
+                    else
+                        Clear(TbPurchaseLine."Portal Item Code");
+                if unitOfMeasure <> '' then begin
                     TbPurchaseLine."Unit of Measure Code" := unitOfMeasure;
+                    TbPurchaseLine."Portal Unit of Measure" := CopyStr(unitOfMeasure, 1, MaxStrLen(TbPurchaseLine."Portal Unit of Measure"));
+                end;
+                if (resolvedNo <> '') and (estimatedUnitPrice > 0) then begin
+                    TbPurchaseLine."Direct Unit Cost" := estimatedUnitPrice;
+                    TbPurchaseLine.Validate("Direct Unit Cost");
+                end else
+                    if resolvedNo = '' then begin
+                        TbPurchaseLine."Direct Unit Cost" := 0;
+                        TbPurchaseLine.Amount := 0;
+                        TbPurchaseLine."Amount Including VAT" := 0;
+                        TbPurchaseLine."Line Amount" := 0;
+                    end;
                 TbPurchaseLine.Modify(true);
                 return_value := true;
             end else begin
@@ -2464,12 +3525,16 @@ codeunit 50049 "Staff Portal Codeunit"
 
             // Repair old portal drafts whose assigned user is blank or the SOAP
             // service account, using the employee's User Setup mapping.
+            // Do not overwrite store-officer ownership on store-originated LPRs:
+            // Employee No. drives the approval chain; Assigned User ID stays the portal actor.
             if employeeNo <> '' then begin
                 TbUserSetup.Reset();
                 TbUserSetup.SetRange("Employee No.", employeeNo);
                 if TbUserSetup.FindFirst() then begin
                     RequesterUserID := TbUserSetup."User ID";
-                    if (RequesterUserID <> '') and (TbPurchaseHeader."Assigned User ID" <> RequesterUserID) then begin
+                    if (RequesterUserID <> '') and
+                       ((TbPurchaseHeader."Assigned User ID" = '') or
+                        (TbPurchaseHeader."Assigned User ID" = 'ADMIN')) then begin
                         TbPurchaseHeader.Validate("Assigned User ID", RequesterUserID);
                         TbPurchaseHeader.Modify(true);
                         Commit();
@@ -2498,15 +3563,6 @@ codeunit 50049 "Staff Portal Codeunit"
                     TbPurchaseHeader."Shortcut Dimension 2 Code");
             if RequesterUserID = '' then
                 RequesterUserID := TbPurchaseHeader."Assigned User ID";
-            // Same as Leave: first approver comes from Employee Card Supervisor → User Setup Approver ID.
-            EnsurePurchaseApproverFromSupervisor(employeeNo, RequesterUserID);
-            if RequesterUserID <> '' then
-                if TbUserSetup.Get(RequesterUserID) then
-                    if TbUserSetup."Approver ID" = '' then
-                        Error(
-                            'Approval User Setup for %1 has no Approver ID. Purchase requisition uses the same chain as Leave: Supervisor (Employee Card Supervisor No.) → Department Head → Division Head → Finance & Administration. Set Approver ID from the supervisor''s Employee User ID, and create department Purchase Approval workflows like Leave Approval-IT / Leave Approval-FINANCE.',
-                            RequesterUserID);
-
             VarVariant := TbPurchaseHeader;
             if not CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
                 Error('Business Central approval workflow is not configured for purchase requisition %1.', reqNo);
@@ -2519,24 +3575,20 @@ codeunit 50049 "Staff Portal Codeunit"
 
             PurchaseRecRef.GetTable(PurchaseAfterApproval);
             RecordIdToApprove := PurchaseRecRef.RecordId;
+            FnUpdateApprovalEntries(reqNo, RequesterUserID, RecordIdToApprove);
+            Commit();
             TbApprovalEntry.Reset();
             TbApprovalEntry.SetRange("Record ID to Approve", RecordIdToApprove);
             TbApprovalEntry.SetRange("Table ID", Database::"Purchase Header");
             TbApprovalEntry.SetFilter(Status, '%1|%2', TbApprovalEntry.Status::Open, TbApprovalEntry.Status::Created);
             HasApprovalEntry := not TbApprovalEntry.IsEmpty;
 
-            if (PurchaseAfterApproval.Status <> PurchaseAfterApproval.Status::"Pending Approval") and HasApprovalEntry then begin
-                PurchaseAfterApproval.Validate(Status, PurchaseAfterApproval.Status::"Pending Approval");
-                PurchaseAfterApproval.Modify(true);
-                Commit();
-            end;
-
             if PurchaseAfterApproval.Get(PurchaseDocumentType, reqNo) then
                 return_value := (PurchaseAfterApproval.Status = PurchaseAfterApproval.Status::"Pending Approval") and HasApprovalEntry;
 
             if not return_value then
                 Error(
-                    'Business Central did not create approval entries for purchase requisition %1. Enable Purchase Requisition workflows the same way as Leave (for example Purchase Approval-IT, Purchase Approval-FINANCE per department), and confirm Approval User Setup Approver ID matches Employee Card Supervisor.',
+                    'Business Central did not fully start the workflow for purchase requisition %1. Configure the Purchase Requisition workflow to set Pending Approval and create the required approval entries/approvers.',
                     reqNo);
         end else begin
             Error('Requisition is no longer editable or it does not exist.');
@@ -2562,50 +3614,13 @@ codeunit 50049 "Staff Portal Codeunit"
                 Error('Description is required on purchase line %1.', PurchaseLine."Line No.");
             if DelChr(PurchaseLine."Request Summary", '=', ' ') = '' then
                 Error('Specification is required on purchase line %1.', PurchaseLine."Line No.");
-            if PurchaseLine."Unit of Measure Code" = '' then
+            if (PurchaseLine."Unit of Measure Code" = '') and (PurchaseLine."Portal Unit of Measure" = '') then
                 Error('Unit of Measure is required on purchase line %1.', PurchaseLine."Line No.");
-            if DelChr(PurchaseLine."Request Category", '=', ' ') = '' then
+            if (DelChr(PurchaseLine."Request Category", '=', ' ') = '') and
+               (DelChr(PurchaseLine."Portal Category", '=', ' ') = '')
+            then
                 Error('Category is required on purchase line %1.', PurchaseLine."Line No.");
         until PurchaseLine.Next() = 0;
-    end;
-
-    local procedure EnsurePurchaseApproverFromSupervisor(employeeNo: Code[100]; requesterUserID: Code[50])
-    var
-        Requester: Record "HR-Employee";
-        Supervisor: Record "HR-Employee";
-        UserSetupRec: Record "User Setup";
-        SupervisorSetup: Record "User Setup";
-        SupervisorUserID: Code[50];
-    begin
-        if requesterUserID = '' then
-            exit;
-        if not UserSetupRec.Get(requesterUserID) then
-            exit;
-        if UserSetupRec."Approver ID" <> '' then
-            exit;
-
-        // Mirror Leave: first approver is Employee Card Supervisor No. → that person's User ID.
-        if employeeNo <> '' then
-            if Requester.Get(employeeNo) then begin
-                SupervisorUserID := CopyStr(Requester."Supervisor User ID", 1, MaxStrLen(SupervisorUserID));
-                if (SupervisorUserID = '') and (Requester."Supervisor No." <> '') then
-                    if Supervisor.Get(Requester."Supervisor No.") then
-                        SupervisorUserID := CopyStr(Supervisor."User ID", 1, MaxStrLen(SupervisorUserID));
-            end;
-
-        if SupervisorUserID = '' then
-            Error(
-                'Employee %1 has no Supervisor set. Purchase requisition uses the same first approver as Leave — set Supervisor No. (and Employee User ID on the supervisor) on the Employee Card, or set Approver ID in User Setup.',
-                employeeNo);
-
-        if not SupervisorSetup.Get(SupervisorUserID) then
-            Error(
-                'Supervisor user %1 is not in User Setup. Add the supervisor to User Setup so Purchase / Leave approval can route like Leave.',
-                SupervisorUserID);
-
-        UserSetupRec."Approver ID" := SupervisorUserID;
-        UserSetupRec.Modify(true);
-        Commit();
     end;
 
     procedure IsPurchaseReqLinesExists(reqNo: Code[100]) hasLines: Boolean
@@ -2772,6 +3787,7 @@ codeunit 50049 "Staff Portal Codeunit"
     local procedure BindPortalAttachmentSource(docNo: Code[100]; tableID: Integer; var FromRecRef: RecordRef): Boolean
     var
         HrPolicyDocument: Record "Hr Document Downloads";
+        ProfileChangeRequest: Record "ABH Profile Change Request";
     begin
         case tableID of
             50885:
@@ -2851,6 +3867,18 @@ codeunit 50049 "Staff Portal Codeunit"
                     FromRecRef.GetTable(HrPolicyDocument);
                     exit(true);
                 end;
+            Database::"ABH Profile Change Request":
+                begin
+                    // Supporting documents of an employee's profile changes (1.0.3.609): drafts only.
+                    if not ProfileChangeRequest.Get(docNo) then
+                        exit(false);
+                    if ProfileChangeRequest.Status <> ProfileChangeRequest.Status::Open then
+                        exit(false);
+                    FromRecRef.GetTable(ProfileChangeRequest);
+                    exit(true);
+                end;
+            Database::"ABH FP Request":
+                exit(BindForeignProcAttachment(docNo, FromRecRef));
         end;
         exit(false);
     end;
@@ -2933,6 +3961,8 @@ codeunit 50049 "Staff Portal Codeunit"
                 HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::PIN;
             'exit form':
                 HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::"Exit Form";
+            'form', 'hr form':
+                HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::"HR Form";
             else
                 HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::"Policy Document";
         end;
@@ -2951,6 +3981,59 @@ codeunit 50049 "Staff Portal Codeunit"
             Error('The HR document attachment could not be stored.');
 
         return_value := HrPolicyDocument."Document No";
+    end;
+
+    /// <summary>
+    /// 1.0.3.689 (ESSP tracker 6 Dec 2026): HR Policies & Forms - add one more file (e.g. the Amharic version, an
+    /// annex or a fillable form) to an existing HR document. Returns the attachment ID (for DeleteDocumentAttachment).
+    /// </summary>
+    procedure AddHrPolicyDocumentFile(docNo: Code[30]; fileName: Text[250]; file: BigText; description: Text[250]) return_value: Integer
+    var
+        HrPolicyDocument: Record "Hr Document Downloads";
+        PolicyAttachment: Record "Document Attachment";
+    begin
+        if not HrPolicyDocument.Get(docNo) then
+            Error('HR document %1 was not found.', docNo);
+        if fileName = '' then
+            Error('Document file name cannot be blank.');
+        if description = '' then
+            description := HrPolicyDocument."Document Description";
+
+        if not UploadDocumentAttachment(docNo, docNo, fileName, file, Database::"Hr Document Downloads", description) then
+            Error('The HR document attachment could not be stored.');
+
+        PolicyAttachment.SetRange("Table ID", Database::"Hr Document Downloads");
+        PolicyAttachment.SetRange("No.", docNo);
+        if PolicyAttachment.FindLast() then
+            return_value := PolicyAttachment.ID;
+    end;
+
+    /// <summary>1.0.3.689: change the title, category or publish flag of an HR document (files unchanged).</summary>
+    procedure UpdateHrPolicyDocument(docNo: Code[30]; description: Text[150]; category: Text[50]; publish: Boolean) return_value: Boolean
+    var
+        HrPolicyDocument: Record "Hr Document Downloads";
+    begin
+        if not HrPolicyDocument.Get(docNo) then
+            Error('HR document %1 was not found.', docNo);
+        if description <> '' then
+            HrPolicyDocument."Document Description" := description;
+        case LowerCase(category) of
+            '':
+                ;
+            'contract':
+                HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::Contract;
+            'pin':
+                HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::PIN;
+            'exit form':
+                HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::"Exit Form";
+            'form', 'hr form':
+                HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::"HR Form";
+            else
+                HrPolicyDocument."Document Category" := HrPolicyDocument."Document Category"::"Policy Document";
+        end;
+        HrPolicyDocument.Publish := publish;
+        HrPolicyDocument.Modify(true);
+        return_value := true;
     end;
 
     procedure DeleteHrPolicyDocument(docNo: Code[30]) return_value: Boolean
@@ -2989,6 +4072,8 @@ codeunit 50049 "Staff Portal Codeunit"
         TbEmployee.SetRange(TbEmployee."No.", staffNo);
         if TbEmployee.FindFirst then begin
             TbEmployee."Portal Password" := password;
+            // Clear the temporary default password once the user sets their own hash so inactive users cannot bypass Status checks.
+            TbEmployee.Password := '';
             TbEmployee."Token Expired?" := true;
             TbEmployee."Changed Password" := true;
             TbEmployee.Modify;
@@ -3009,18 +4094,33 @@ codeunit 50049 "Staff Portal Codeunit"
         end;
     end;
 
-    procedure SendEmail(receiver: Text[250]; subject: Text[50]; message: Text[1000]) returnValue: Boolean
+    procedure SendEmail(receiver: Text[250]; subject: Text[250]; message: Text) returnValue: Boolean
     var
-        CuEmail: Codeunit Email;
+        EmailAccount: Record "Email Account" temporary;
+        EmailScenario: Codeunit "Email Scenario";
         CuEmailMessage: Codeunit "Email Message";
-        BCcRecipients: List of [Text];
-        CcRecipients2: List of [Text];
+        CuEmail: Codeunit Email;
+        HRSetup: Record "HR Setup";
         EmailRecipients: List of [Text];
     begin
-        returnValue := FALSE;
+        returnValue := false;
+        if receiver = '' then
+            exit(false);
+        if not HRSetup.Get() then
+            Error('HR Setup is missing, so the password reset email cannot be sent.');
+        if not HRSetup."Enable Emails" then
+            Error('Email is switched off. In Business Central, open HR Setup and turn on Enable Emails.');
+        if not EmailScenario.GetDefaultEmailAccount(EmailAccount) then
+            Error('No default email account is set up in Business Central. Set one under Email Accounts, then try again.');
+
         EmailRecipients := receiver.Split(';');
         CuEmailMessage.Create(EmailRecipients, subject, message, true);
-        CuEmail.Send(CuEmailMessage, Enum::"Email Scenario"::Default);
+        // Enqueue only inserts an Email Outbox row and returns true. The Email
+        // Dispatcher job on this server is not running, so the portal reported
+        // "email sent" and the message never left Business Central. Send on the
+        // default account so SMTP finishes before this web-service call returns.
+        if not CuEmail.Send(CuEmailMessage, EmailAccount."Account Id", EmailAccount.Connector) then
+            Error('The default email account did not send the message. In Business Central, open Email Outbox and the default email account, then try again.');
         returnValue := true;
     end;
 
@@ -3057,10 +4157,6 @@ codeunit 50049 "Staff Portal Codeunit"
         MyInstream: InStream;
     begin
         return_value := '';
-        TbGeneralSetup.Get;
-        TbGeneralSetup.TestField("Portal Reports File Path");
-        FILESPATH := TbGeneralSetup."Portal Reports File Path";
-        filename := FILESPATH + filenameFromApp;
 
         HRLeaveAllocation.Reset();
         HRLeaveAllocation.SetRange("No.", employeeNo);
@@ -3157,28 +4253,50 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     procedure FetchMedicalClaimAmount(medicalAmount: Decimal; hospitalCategory: Integer) returnValue: Text
+    begin
+        // Legacy portal signature (no employee/budget). Policy default 80% of receipt.
+        exit(FetchMedicalClaimAmountPolicy('', medicalAmount, hospitalCategory, 1, ''));
+    end;
+
+    /// <summary>
+    /// ABH Medical Claim & Reimbursement Policy:
+    /// company pays min(accepted receipt x refund %, remaining Self/Dependant budget).
+    /// patient: 1 = Self, 2 = Dependant (same as ClaimRequisitionLine).
+    /// </summary>
+    procedure FetchMedicalClaimAmountPolicy(employeeNo: Code[20]; medicalAmount: Decimal; hospitalCategory: Integer; patient: Integer; dependant: Code[100]) returnValue: Text
     var
+        MedicalClaimMgt: Codeunit "Medical Claim Management";
         ResponseObj: JsonObject;
+        AvailableBalance: Decimal;
     begin
         TbStaffClaimLines.Init();
+        TbStaffClaimLines.IsMedicalClaim := true;
         TbStaffClaimLines."Medical Amount" := medicalAmount;
         TbStaffClaimLines."Hospital Category" := hospitalCategory;
+        TbStaffClaimLines."Staff No" := employeeNo;
 
-        TbStaffClaimLines.Validate("Hospital Category");
+        if patient = 2 then begin
+            TbStaffClaimLines.Patient := TbStaffClaimLines.Patient::Dependant;
+            TbStaffClaimLines.Dependant := dependant;
+        end else
+            TbStaffClaimLines.Patient := TbStaffClaimLines.Patient::Self;
 
-        if TbStaffClaimLines."Amount to refund" = 0 then
-            case hospitalCategory of
-                0:
-                    TbStaffClaimLines."Amount to refund" := medicalAmount;
-                1:
-                    TbStaffClaimLines."Amount to refund" := Round(medicalAmount * 0.6, 0.01, '=');
-                2:
-                    TbStaffClaimLines."Amount to refund" := Round(medicalAmount * 0.9, 0.01, '=');
-            end;
+        if (employeeNo <> '') and (medicalAmount > 0) then begin
+            MedicalClaimMgt.ValidateMedicalAmount(TbStaffClaimLines);
+            AvailableBalance := TbStaffClaimLines."Medical Allocation";
+        end else begin
+            MedicalClaimMgt.CalculateMedicalRefund(TbStaffClaimLines);
+            AvailableBalance := 0;
+        end;
+
         TbStaffClaimLines.Amount := TbStaffClaimLines."Amount to refund";
 
         ResponseObj.Add('Amount', TbStaffClaimLines.Amount);
         ResponseObj.Add('AmountToRefund', TbStaffClaimLines."Amount to refund");
+        ResponseObj.Add('MedicalAmount', medicalAmount);
+        ResponseObj.Add('AvailableBalance', AvailableBalance);
+        ResponseObj.Add('RemainingBalance', TbStaffClaimLines."Medical Claim Bal");
+        ResponseObj.Add('EmployeeContribution', Round(medicalAmount - TbStaffClaimLines."Amount to refund", 0.01));
 
         returnValue := Format(ResponseObj);
     end;
@@ -3208,11 +4326,14 @@ codeunit 50049 "Staff Portal Codeunit"
             end;
             TbStaffClaimLines."Account No:" := accountNo;
             TbStaffClaimLines.Validate("Account No:");
-            TbStaffClaimLines.Amount := amount;
-            if TbStaffClaimLines."Advance Type" = 'MEDICAL' then
-                TbStaffClaimLines.Validate("Medical Amount", medicalAmount)
-            else
+            if TbStaffClaimLines."Advance Type" = 'MEDICAL' then begin
+                // Policy: Amount to pay = min(receipt x %, remaining budget). Do not trust portal amount.
+                TbStaffClaimLines.Validate("Medical Amount", medicalAmount);
+                TbStaffClaimLines.Amount := TbStaffClaimLines."Amount to refund";
+            end else begin
                 TbStaffClaimLines."Medical Amount" := medicalAmount;
+                TbStaffClaimLines.Amount := amount;
+            end;
             TbStaffClaimLines."Claim Receipt No" := claimReceiptNo;
             TbStaffClaimLines."Expenditure Date" := expenditureDate;
             TbStaffClaimLines.Purpose := expenditureDescription;
@@ -3227,11 +4348,13 @@ codeunit 50049 "Staff Portal Codeunit"
                     ApplyMedicalClaimLineDetails(TbStaffClaimLines, reqNo, hospitalCategory, patient, relationship, dependant);
                     TbStaffClaimLines.Validate("Hospital Category");
                     TbStaffClaimLines.Validate("Medical Amount", medicalAmount);
-                end else
+                    TbStaffClaimLines.Amount := TbStaffClaimLines."Amount to refund";
+                end else begin
                     TbStaffClaimLines."Medical Amount" := medicalAmount;
+                    TbStaffClaimLines.Amount := amount;
+                end;
                 TbStaffClaimLines."Account No:" := accountNo;
                 TbStaffClaimLines.Validate("Account No:");
-                TbStaffClaimLines.Amount := amount;
                 TbStaffClaimLines."Claim Receipt No" := claimReceiptNo;
                 TbStaffClaimLines."Expenditure Date" := expenditureDate;
                 TbStaffClaimLines.Purpose := expenditureDescription;
@@ -3244,15 +4367,18 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     local procedure ApplyMedicalClaimLineDetails(var ClaimLine: Record "Staff Claim Lines"; ReqNo: Code[50]; HospitalCategory: Integer; Patient: Integer; Relationship: Integer; Dependant: Code[100])
+    var
+        MedicalClaimMgt: Codeunit "Medical Claim Management";
     begin
         ClaimLine.IsMedicalClaim := true;
         ClaimLine."Hospital Category" := HospitalCategory;
         TbStaffClaimHeader.Reset();
         TbStaffClaimHeader.SetRange("No.", ReqNo);
         if not TbStaffClaimHeader.FindFirst() then
-            Error('Staff claim %1 was not found.', ReqNo);
+            Error('Medical claim %1 was not found.', ReqNo);
         TbStaffClaimHeader.TestField("Employee No");
         ClaimLine."Staff No" := TbStaffClaimHeader."Employee No";
+        MedicalClaimMgt.MarkAsMedicalClaim(ReqNo);
 
         if Patient = 2 then begin
             ClaimLine.Validate(Patient, ClaimLine.Patient::Dependant);
@@ -3302,16 +4428,25 @@ codeunit 50049 "Staff Portal Codeunit"
     procedure RequestClaimApproval(employeeNo: Code[100]; reqNo: Code[50]) return_value: Boolean
     var
         ClaimAfterApproval: Record "Staff Claims Header";
+        MedicalClaimMgt: Codeunit "Medical Claim Management";
+        PortalWorkflow: Codeunit "ABH Portal Workflow Approval";
         ClaimRecRef: RecordRef;
         RecordIdToApprove: RecordId;
         WorkflowWasEnabled: Boolean;
         HasApprovalEntry: Boolean;
+        FromEntryNo: Integer;
+        IsMedicalClaim: Boolean;
     begin
         return_value := false;
         if not IsClaimLinesExists(reqNo) then
             Error('You must add claim lines before sending a claim for approval.');
         if not HasPortalDocumentAttachment(Database::"Staff Claims Header", reqNo) then
             Error('Attach at least one supporting document before requesting approval for a claim.');
+        // Medical Claim policy: cap each receipt by the Self / Dependants budget left now.
+        MedicalClaimMgt.RevalidateMedicalLines(reqNo);
+        IsMedicalClaim := MedicalClaimMgt.ClaimHasMedicalLines(reqNo);
+        if IsMedicalClaim then
+            MedicalClaimMgt.MarkAsMedicalClaim(reqNo);
         TbStaffClaimHeader.Reset;
         TbStaffClaimHeader.SetRange("No.", reqNo);
         TbStaffClaimHeader.SetRange("Employee No", employeeNo);
@@ -3321,14 +4456,32 @@ codeunit 50049 "Staff Portal Codeunit"
 
             WorkflowWasEnabled := CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant);
             if not WorkflowWasEnabled then
-                Error('Business Central approval workflow is not configured for staff claim %1.', reqNo);
+                if IsMedicalClaim then
+                    Error('Business Central approval workflow is not configured for medical claim %1.', reqNo)
+                else
+                    Error('Business Central approval workflow is not configured for staff claim %1.', reqNo);
+            MedicalClaimMgt.TestClaimApproverSetup();
 
+            FromEntryNo := PortalWorkflow.NextEntryNo();
             CuCustomApprovals.OnSendDocForApproval(VarVariant);
 
             Commit();
 
             if not ClaimAfterApproval.Get(reqNo) then
-                Error('Staff claim %1 was not found after requesting approval.', reqNo);
+                if IsMedicalClaim then
+                    Error('Medical claim %1 was not found after requesting approval.', reqNo)
+                else
+                    Error('Staff claim %1 was not found after requesting approval.', reqNo);
+
+            // Medical Claim (separate from Staff Claim): force HR → Finance.
+            if IsMedicalClaim then begin
+                MedicalClaimMgt.ApplyMedicalClaimApprovers(ClaimAfterApproval, FromEntryNo);
+                Commit();
+            end else begin
+                // 1.0.3.689 (ESSP tracker 6 Dec 2026): Staff Claim also HR then Finance.
+                MedicalClaimMgt.ApplyStaffClaimApprovers(ClaimAfterApproval, FromEntryNo);
+                Commit();
+            end;
 
             ClaimRecRef.GetTable(ClaimAfterApproval);
             RecordIdToApprove := ClaimRecRef.RecordId;
@@ -3354,7 +4507,10 @@ codeunit 50049 "Staff Portal Codeunit"
                 return_value := (ClaimAfterApproval.Status = ClaimAfterApproval.Status::"Pending Approval") and HasApprovalEntry;
 
             if not return_value then
-                Error('Business Central did not create approval entries for staff claim %1. Enable the Staff Claim approval workflow and confirm Approval User Setup has an approver for %2.', reqNo, ClaimAfterApproval.Cashier);
+                if IsMedicalClaim then
+                    Error('Business Central did not create approval entries for medical claim %1. Enable the claim approval workflow and set HR + Finance on PR Medical Setup.', reqNo)
+                else
+                    Error('Business Central did not create approval entries for staff claim %1. Enable the Staff Claim approval workflow and confirm Approval User Setup has an approver for %2.', reqNo, ClaimAfterApproval.Cashier);
         end else begin
             Error('Requisition is no longer editable or it does not exist.');
         end;
@@ -3814,18 +4970,11 @@ codeunit 50049 "Staff Portal Codeunit"
     var
         MyRecordRef: RecordRef;
         MyOutstream: OutStream;
+        MyInstream: InStream;
         TbTempBlob: Codeunit "Temp Blob";
-        FileName2: Text;
-        Convert: dotnet Convert;
-        IOFile: dotnet File;
-        base64txt: Text;
+        Base64Convert: Codeunit "Base64 Convert";
     begin
         return_value := '';
-        TbGeneralSetup.Get;
-        FILESPATH := TbGeneralSetup."Portal Reports File Path";
-        filename := FILESPATH + filenameFromApp;
-        if Exists(filename) then
-            Erase(filename);
         TbPVHeader.Reset;
         TbPVHeader.SetFilter(TbPVHeader."No.", '=%1', docNo);
         if TbPVHeader.FindFirst() then begin
@@ -3834,11 +4983,12 @@ codeunit 50049 "Staff Portal Codeunit"
             Error('Header not found');
         end;
         MyRecordRef.GetTable(TbPVHeader);
-        TbTempBlob.CreateOutstream(MyOutstream);
-        RpPV.SaveAs(filename, Reportformat::Pdf, MyOutstream, MyRecordRef);
-        return_value := Convert.ToBase64String(IOFile.ReadAllBytes(filename));
-        if Exists(filename) then
-            Erase(filename);
+        TbTempBlob.CreateOutStream(MyOutstream);
+        RpPV.SaveAs('', ReportFormat::Pdf, MyOutstream, MyRecordRef);
+        if not TbTempBlob.HasValue() then
+            Error('Failed to generate Payment Voucher PDF for %1.', docNo);
+        TbTempBlob.CreateInStream(MyInstream);
+        return_value := Base64Convert.ToBase64(MyInstream);
     end;
 
     local procedure FnGetCurrentLeavePeriod() return_value: Code[30]
@@ -3851,12 +5001,10 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     procedure FnPayrollMasterRollReport(year: Integer; month: Integer; postingGroup: Code[30]; filenameFromApp: Text) return_value: Text
+    var
+        MyInstream: InStream;
+        Base64Convert: Codeunit "Base64 Convert";
     begin
-        TbGeneralSetup.Get;
-        TbGeneralSetup.TestField("Portal Reports File Path");
-        FILESPATH := TbGeneralSetup."Portal Reports File Path";
-        filename := FILESPATH + filenameFromApp;
-        //
         TbPaPerTrans.Reset;
         TbPaPerTrans.SetRange("Payroll Period", Dmy2date(1, month, year));
         TbPaPerTrans.SetRange("Period Month", month);
@@ -3864,11 +5012,12 @@ codeunit 50049 "Staff Portal Codeunit"
         if TbPaPerTrans.FindSet then begin
             RpMasterRoll.SetTableview(TbPaPerTrans);
             MyRecordRef.GetTable(TbPaPerTrans);
-            TbTempBlob.CreateOutstream(MyOutstream);
-            RpMasterRoll.SaveAs(filename, Reportformat::Pdf, MyOutstream, MyRecordRef);
-            return_value := Convert.ToBase64String(IOFile.ReadAllBytes(filename));
-            if Exists(filename) then
-                Erase(filename);
+            TbTempBlob.CreateOutStream(MyOutstream);
+            RpMasterRoll.SaveAs('', ReportFormat::Pdf, MyOutstream, MyRecordRef);
+            if not TbTempBlob.HasValue() then
+                Error('Failed to generate Payroll Master Roll PDF for %1.', Dmy2date(1, month, year));
+            TbTempBlob.CreateInStream(MyInstream);
+            return_value := Base64Convert.ToBase64(MyInstream);
         end else
             Error('No payaroll data found for period %1', Dmy2date(1, month, year));
     end;
@@ -4019,6 +5168,13 @@ codeunit 50049 "Staff Portal Codeunit"
     /// Returns the employee-card job title and related profile fields so the
     /// self-service portal displays the actual BC designation instead of a
     /// generic role label such as Staff.
+    procedure GetEmployeeProfileDetails(employeeNo: Code[30]) return_value: Text
+    var
+        ProfileReader: Codeunit "Portal Employee Profile";
+    begin
+        exit(ProfileReader.GetDetails(employeeNo));
+    end;
+
     procedure FnGetEmployeeProfile(employeeNo: Code[30]) return_value: Text
     var
         HREmployee: Record "HR-Employee";
@@ -4027,30 +5183,240 @@ codeunit 50049 "Staff Portal Codeunit"
         if not HREmployee.Get(employeeNo) then
             exit;
 
+        // Keep legacy #key=value contract for the portal fallback path.
+        // Prefer caption text for options; blank/0D dates stay empty so the UI can hide them.
         return_value :=
           'JobTitle=' + HREmployee."Job Title" +
           '#JobID=' + HREmployee."Job ID" +
+          '#JobGrade=' + HREmployee."Job Group" +
           '#CustomerNo=' + HREmployee."Customer No" +
           '#FullName=' + HREmployee."Full Name" +
+          '#FirstName=' + HREmployee."First Name" +
+          '#MiddleName=' + HREmployee."Middle Name" +
+          '#LastName=' + HREmployee."Last Name" +
           '#Gender=' + Format(HREmployee.Gender) +
-          '#MaritalStatus=' + Format(HREmployee."Marital Status");
+          '#MaritalStatus=' + Format(HREmployee."Marital Status") +
+          '#Status=' + Format(HREmployee.Status) +
+          '#IsHOD=' + Format(HREmployee."Is HOD") +
+          '#ICTOfficer=' + Format(HREmployee."ICT Officer") +
+          '#IDNumber=' + HREmployee."ID Number" +
+          '#DateOfBirth=' + PortalProfileDate(HREmployee."Date Of Birth") +
+          '#Citizenship=' + HREmployee.Citizenship +
+          '#CountryCode=' + HREmployee."Country Code" +
+          '#CellPhoneNumber=' + HREmployee."Cell Phone Number" +
+          '#CellularPhoneNumber=' + HREmployee."Cellular Phone Number" +
+          '#HomePhoneNumber=' + HREmployee."Home Phone Number" +
+          '#WorkPhoneNumber=' + HREmployee."Work Phone Number" +
+          '#Extension=' + HREmployee."Ext." +
+          '#CompanyEMail=' + HREmployee."Company E-Mail" +
+          '#EMail=' + HREmployee."E-Mail" +
+          '#PostalAddress=' + HREmployee."Postal Address" +
+          '#PostalAddress2=' + HREmployee."Postal Address2" +
+          '#PostalAddress3=' + HREmployee."Postal Address3" +
+          '#ResidentialAddress=' + HREmployee."Residential Address" +
+          '#ResidentialAddress2=' + HREmployee."Residential Address2" +
+          '#ResidentialAddress3=' + HREmployee."Residential Address3" +
+          '#City=' + HREmployee.City +
+          '#PostCode=' + HREmployee."Post Code" +
+          '#DivisionName=' + HREmployee."Division Name" +
+          '#GlobalDimension1Code=' + HREmployee."Global Dimension 1 Code" +
+          '#GlobalDimension1Name=' + HREmployee."Global Dimension 1 Name" +
+          '#GlobalDimension2Code=' + HREmployee."Global Dimension 2 Code" +
+          '#GlobalDimension2Name=' + HREmployee."Global Dimension 2 Name" +
+          '#DepartmentCode=' + HREmployee."Department Code" +
+          '#SectorName=' + HREmployee."Sector Name" +
+          '#DistrictName=' + HREmployee."District Name" +
+          '#BranchDisplayName=' + HREmployee."Branch- Name" +
+          '#ResponsibilityCenter=' + HREmployee."Responsibility Center" +
+          '#WorkStation=' + HREmployee."Work Station" +
+          '#Office=' + HREmployee.Office +
+          '#SupervisorNo=' + HREmployee."Supervisor No." +
+          '#SupervisorName=' + HREmployee."Name Of Manager" +
+          '#AnnualLeaveBalance=' + Format(HREmployee."Annual Leave balance") +
+          '#DateOfJoining=' + PortalProfileDate(HREmployee."Date Of Joining the Company") +
+          '#EndOfProbation=' + PortalProfileDate(HREmployee."End Of Probation Date") +
+          '#ContractEnd=' + PortalProfileDate(HREmployee."Contract End Date") +
+          '#EndOfContract=' + PortalProfileDate(HREmployee."End of Contract Date") +
+          '#DateOfLeaving=' + PortalProfileDate(HREmployee."Date Of Leaving the Company") +
+          '#PensionSchemeJoin=' + PortalProfileDate(HREmployee."Pension Scheme Join Date") +
+          '#MedicalSchemeJoin=' + PortalProfileDate(HREmployee."Medical Scheme Join Date") +
+          '#ContractType=' + HREmployee."Contract Type" +
+          '#EmployeeContractType=' + Format(HREmployee."Employee Contract Type") +
+          '#EmployeeType=' + Format(HREmployee."Employee Type") +
+          '#OnProbation=' + Format(HREmployee."On Probation") +
+          '#ContractDuration=' + Format(HREmployee."Contract Duration") +
+          '#NoticePeriod=' + HREmployee."Notice Period" +
+          '#ActingJob=' + HREmployee."Acting job" +
+          '#ActingJobStartDate=' + PortalProfileDate(HREmployee."Acting job Start Date") +
+          '#ActingJobExpiryDate=' + PortalProfileDate(HREmployee."Acting job Expiry Date") +
+          '#TemporaryJob=' + HREmployee."Temporary Job" +
+          '#TemporaryJobExpiryDate=' + PortalProfileDate(HREmployee."Temporary job Expiry Date");
+    end;
+
+    local procedure PortalProfileDate(Value: Date): Text
+    begin
+        if Value = 0D then
+            exit('');
+        exit(Format(Value, 0, 9));
     end;
 
     procedure GetLeaveDates(empNo: Code[30]; leaveType: code[30]; startDate: Date; noOfDays: Decimal) return_value: text
+    begin
+        exit(CalculatePortalLeaveDates(empNo, leaveType, startDate, noOfDays, 0));
+    end;
+
+    procedure GetPortalLeaveDates(empNo: Code[30]; leaveType: Code[30]; startDate: Date; noOfDays: Decimal; whetherIsHalfDay: Integer) return_value: Text
+    begin
+        if not (whetherIsHalfDay in [0, 1, 2]) then
+            Error('Half-day selection must be Normal, Morning, or Evening.');
+
+        exit(CalculatePortalLeaveDates(empNo, leaveType, startDate, noOfDays, whetherIsHalfDay));
+    end;
+
+    local procedure CalculatePortalLeaveDates(empNo: Code[30]; leaveType: Code[30]; startDate: Date; noOfDays: Decimal; whetherIsHalfDay: Integer) return_value: Text
     var
+        LeaveTypeSetup: Record "Leave Types";
         returnDate: Date;
         endDate2: Date;
-        calendarDays: Integer;
+        cursorDate: Date;
+        remainingDays: Decimal;
+        dayCapacity: Decimal;
+        endsAtMidday: Boolean;
+        returnPeriod: Text[20];
+        guard: Integer;
     begin
         return_value := '';
         if startDate = 0D then
             Error('Start Date is required.');
-        calendarDays := Round(noOfDays, 1, '>');
-        if calendarDays < 1 then
-            calendarDays := 1;
-        endDate2 := startDate + calendarDays - 1;
-        returnDate := endDate2 + 1;
-        return_value := 'EndDate=' + format(endDate2) + '#ReturnDate=' + format(returnDate);
+        if noOfDays <= 0 then
+            Error('Applied Days must be greater than zero.');
+        if not LeaveTypeSetup.Get(leaveType) then
+            Error('Leave Type %1 was not found.', leaveType);
+        if PortalLeaveDateWeight(startDate, LeaveTypeSetup) = 0 then
+            Error('The Start Date must be a working day.');
+
+        remainingDays := noOfDays;
+        cursorDate := startDate;
+        repeat
+            guard += 1;
+            if guard > 3660 then
+                Error('Could not calculate leave dates. Check the active leave calendar.');
+
+            dayCapacity := PortalLeaveDateWeight(cursorDate, LeaveTypeSetup);
+            if dayCapacity > 0 then begin
+                endDate2 := cursorDate;
+                if remainingDays < dayCapacity then begin
+                    remainingDays := 0;
+                    endsAtMidday := true;
+                end else begin
+                    remainingDays -= dayCapacity;
+                    endsAtMidday := false;
+                end;
+            end;
+            if remainingDays > 0 then
+                cursorDate += 1;
+        until remainingDays <= 0;
+
+        // Leave that finishes mid-weekday (remaining < day capacity) returns the same afternoon:
+        // fractional days, a Morning half-day, or whole days that cross a half-day Saturday.
+        // Evening half-day and leave that uses its whole last day return on the next working day.
+        // Examples: Fri + 2 days = Fri (1) + Sat (0.5) + Mon morning (0.5): End Monday, Return
+        // Monday afternoon. Mon + 5.5 days: End Saturday, Return Monday. Fri + 1 day: Return Saturday.
+        if endsAtMidday and (whetherIsHalfDay <> 2) then begin
+            returnDate := endDate2;
+            returnPeriod := 'Afternoon';
+        end else begin
+            returnDate := PortalNextWorkingDate(endDate2);
+            returnPeriod := 'Morning';
+        end;
+
+        return_value :=
+          'EndDate=' + Format(endDate2) +
+          '#ReturnDate=' + Format(returnDate) +
+          '#ReturnPeriod=' + returnPeriod;
+    end;
+
+    local procedure PortalLeaveDateWeight(leaveDate: Date; var LeaveTypeSetup: Record "Leave Types"): Decimal
+    var
+        dayOfWeek: Integer;
+    begin
+        if LeaveTypeSetup."Inclusive of Non Working Days" then
+            exit(1);
+
+        if PortalLeaveCalendarNonWorking(leaveDate) then begin
+            if LeaveTypeSetup."Inclusive of Holidays" then
+                exit(1);
+            exit(0);
+        end;
+
+        dayOfWeek := Date2DWY(leaveDate, 1);
+        // ABH: Saturday is half a working day (Operations feedback, Nov 2026 - 1.0.3.647),
+        // so a leave period that covers a Saturday uses 0.5 leave day for it - the same rule
+        // as HR Leave Application.DetermineLeaveReturnDate and EXT Leave Mgt.DayValue.
+        // A leave type that is Inclusive of Saturday counts it as a full day.
+        if dayOfWeek = 6 then begin
+            if LeaveTypeSetup."Inclusive of Saturday" then
+                exit(1);
+            exit(0.5);
+        end;
+        if dayOfWeek = 7 then begin
+            if LeaveTypeSetup."Inclusive of Sunday" then
+                exit(1);
+            exit(0);
+        end;
+
+        exit(1);
+    end;
+
+    local procedure PortalLeaveCalendarNonWorking(leaveDate: Date): Boolean
+    var
+        LeaveCalendar: Record "HR Leave Calendar.";
+        LeaveCalendarLine: Record "HR Leave Calendar Lines";
+    begin
+        LeaveCalendar.Reset();
+        LeaveCalendar.SetRange(Current, true);
+        if not LeaveCalendar.FindFirst() then
+            exit(false);
+
+        LeaveCalendarLine.Reset();
+        LeaveCalendarLine.SetRange(Code, LeaveCalendar.Code);
+        LeaveCalendarLine.SetRange(Date, leaveDate);
+        if LeaveCalendarLine.FindFirst() then
+            exit(LeaveCalendarLine."Non Working");
+
+        exit(false);
+    end;
+
+    local procedure PortalNextWorkingDate(fromDate: Date): Date
+    var
+        nextDate: Date;
+        guard: Integer;
+    begin
+        nextDate := fromDate + 1;
+        while PortalWorkingDayCapacity(nextDate) = 0 do begin
+            nextDate += 1;
+            guard += 1;
+            if guard > 366 then
+                Error('Could not find the next working day. Check the active leave calendar.');
+        end;
+        exit(nextDate);
+    end;
+
+    local procedure PortalWorkingDayCapacity(workingDate: Date): Decimal
+    var
+        dayOfWeek: Integer;
+    begin
+        if PortalLeaveCalendarNonWorking(workingDate) then
+            exit(0);
+
+        dayOfWeek := Date2DWY(workingDate, 1);
+        if dayOfWeek = 7 then
+            exit(0);
+        // ABH: Saturday is half a working day, so the employee can return on a Saturday morning.
+        if dayOfWeek = 6 then
+            exit(0.5);
+
+        exit(1);
     end;
 
     // TODO: Staff Portal: Appraisal and performance type?
@@ -4331,28 +5697,56 @@ codeunit 50049 "Staff Portal Codeunit"
     var
         StaffAdvanceHeader: Record "Staff Advance Header";
         StaffAdvanceLines: Record "Staff Advance Lines";
+        Emp: Record "HR-Employee";
+        AdvanceHolder: Code[20];
     begin
         return_value := '';
         case myAction of
             'create':
                 begin
+                    AdvanceHolder := ResolveSalaryAdvanceHolder(staffNo);
                     StaffAdvanceHeader.Init();
-                    StaffAdvanceHeader."Staff ID" := staffNo;
-                    StaffAdvanceHeader.Validate("Staff ID");
+                    StaffAdvanceHeader."Staff ID" := CopyStr(staffNo, 1, MaxStrLen(StaffAdvanceHeader."Staff ID"));
+                    StaffAdvanceHeader."Account Type" := StaffAdvanceHeader."Account Type"::Customer;
+                    StaffAdvanceHeader."Customer No" := AdvanceHolder;
+                    StaffAdvanceHeader.Validate("Account No.", AdvanceHolder);
+                    StaffAdvanceHeader.Date := WorkDate();
                     StaffAdvanceHeader.Purpose := purpose;
-                    // StaffAdvanceHeader.Status := StaffAdvanceHeader.Status::Approved;
-                    if StaffAdvanceHeader.Insert(true) then begin
-                        StaffAdvanceLines.Init();
-                        StaffAdvanceLines.No := StaffAdvanceHeader."No.";
-                        StaffAdvanceLines."Advance Type" := 'SALARY';
-                        StaffAdvanceLines.Validate("Advance Type");
-                        StaffAdvanceLines."Account No:" := StaffAdvanceHeader."Customer No";
-                        StaffAdvanceLines."Percentage of Salary" := percentageSalary;
-                        StaffAdvanceLines.Validate("Percentage of Salary");
-                        StaffAdvanceLines.Purpose := purpose;
-                        StaffAdvanceLines.Insert(true);
-                        return_value := StaffAdvanceHeader."No.";
+                    // Imprest pattern: set account before Insert, force again after OnInsert.
+                    if not StaffAdvanceHeader.Insert(true) then
+                        Error('SALADV: could not insert salary advance for employee %1 (holder %2).', staffNo, AdvanceHolder);
+
+                    StaffAdvanceHeader."Staff ID" := CopyStr(staffNo, 1, MaxStrLen(StaffAdvanceHeader."Staff ID"));
+                    StaffAdvanceHeader."Account Type" := StaffAdvanceHeader."Account Type"::Customer;
+                    StaffAdvanceHeader."Customer No" := AdvanceHolder;
+                    StaffAdvanceHeader.Validate("Account No.", AdvanceHolder);
+                    if Emp.Get(CopyStr(staffNo, 1, MaxStrLen(Emp."No."))) then begin
+                        if (StaffAdvanceHeader."Global Dimension 1 Code" = '') and (Emp."Global Dimension 1 Code" <> '') then
+                            StaffAdvanceHeader.Validate("Global Dimension 1 Code", Emp."Global Dimension 1 Code");
+                        if (StaffAdvanceHeader."Shortcut Dimension 2 Code" = '') and (Emp."Global Dimension 2 Code" <> '') then
+                            StaffAdvanceHeader.Validate("Shortcut Dimension 2 Code", Emp."Global Dimension 2 Code");
                     end;
+                    if StaffAdvanceHeader.Date = 0D then
+                        StaffAdvanceHeader.Date := WorkDate();
+                    StaffAdvanceHeader.Purpose := purpose;
+                    StaffAdvanceHeader.Modify(true);
+
+                    if StaffAdvanceHeader."Account No." = '' then
+                        Error('SALADV: Account No. is still blank after insert for employee %1. Holder should be %2.', staffNo, AdvanceHolder);
+
+                    StaffAdvanceLines.Init();
+                    StaffAdvanceLines.No := StaffAdvanceHeader."No.";
+                    StaffAdvanceLines."Advance Holder" := AdvanceHolder;
+                    StaffAdvanceLines."Advance Type" := 'SALARY';
+                    // Sets G/L from Receipts/Payment Types when Finance configured it; otherwise
+                    // leaves Account No blank so the portal draft still creates.
+                    StaffAdvanceLines.Validate("Advance Type");
+                    StaffAdvanceLines."Date Taken" := StaffAdvanceHeader.Date;
+                    StaffAdvanceLines."Percentage of Salary" := percentageSalary;
+                    StaffAdvanceLines.Validate("Percentage of Salary");
+                    StaffAdvanceLines.Purpose := purpose;
+                    StaffAdvanceLines.Insert(true);
+                    return_value := StaffAdvanceHeader."No.";
                 end;
             'edit':
                 begin
@@ -4360,6 +5754,12 @@ codeunit 50049 "Staff Portal Codeunit"
                     StaffAdvanceHeader.SetRange(SystemId, recId);
                     if StaffAdvanceHeader.FindFirst() then begin
                         StaffAdvanceHeader.Purpose := Purpose;
+                        if Emp.Get(StaffAdvanceHeader."Staff ID") then begin
+                            if (StaffAdvanceHeader."Global Dimension 1 Code" = '') and (Emp."Global Dimension 1 Code" <> '') then
+                                StaffAdvanceHeader.Validate("Global Dimension 1 Code", Emp."Global Dimension 1 Code");
+                            if (StaffAdvanceHeader."Shortcut Dimension 2 Code" = '') and (Emp."Global Dimension 2 Code" <> '') then
+                                StaffAdvanceHeader.Validate("Shortcut Dimension 2 Code", Emp."Global Dimension 2 Code");
+                        end;
 
                         StaffAdvanceLines.Reset();
                         StaffAdvanceLines.SetRange("Advance Type", 'SALARY');
@@ -4377,23 +5777,89 @@ codeunit 50049 "Staff Portal Codeunit"
         end;
     end;
 
+    /// <summary>
+    /// The customer that holds a staff member's salary advance: the employee's Customer No.,
+    /// else a customer linked by Staff No., else the User Setup Imprest Account (as for imprest).
+    /// Each problem gets its own message naming the employee and the customer.
+    /// </summary>
+    local procedure ResolveSalaryAdvanceHolder(staffNo: Code[30]): Code[20]
+    var
+        AdvEmployee: Record "HR-Employee";
+        AdvCustomer: Record Customer;
+        AdvUserSetup: Record "User Setup";
+        HolderNo: Code[30];
+    begin
+        if staffNo = '' then
+            Error('The portal did not send a staff number for the salary advance. Sign out of the portal, sign in again and retry.');
+        if not AdvEmployee.Get(staffNo) then
+            Error('Employee %1 was not found in Business Central. Contact HR.', staffNo);
+        if AdvEmployee.Status <> AdvEmployee.Status::Active then
+            Error('Employee %1 is %2 on the HR employee card. Only active employees can request a salary advance. Contact HR.', staffNo, AdvEmployee.Status);
+
+        HolderNo := AdvEmployee."Customer No";
+        if HolderNo = '' then begin
+            AdvCustomer.SetRange("Staff No.", staffNo);
+            if AdvCustomer.FindFirst() then
+                HolderNo := AdvCustomer."No.";
+        end;
+        if HolderNo = '' then begin
+            AdvUserSetup.SetRange("Employee No.", staffNo);
+            if AdvUserSetup.FindFirst() then
+                HolderNo := AdvUserSetup."Imprest Account";
+        end;
+        if HolderNo = '' then
+            Error('Employee %1 has no Customer No. on the HR employee card, and no customer has Staff No. %1. HR must set the Customer No. before a salary advance can be created.', staffNo);
+        if StrLen(HolderNo) > 20 then
+            Error('Customer No. %1 on employee %2 is longer than 20 characters. HR must correct it on the employee card.', HolderNo, staffNo);
+
+        AdvCustomer.Reset();
+        if not AdvCustomer.Get(HolderNo) then
+            Error('Employee %1 has Customer No. %2, but customer %2 does not exist in Business Central. Finance must create customer %2 (or HR must correct the Customer No.).', staffNo, HolderNo);
+        if AdvCustomer.Blocked <> AdvCustomer.Blocked::" " then
+            Error('Customer %1 (employee %2) is blocked (%3). Finance must unblock it before a salary advance can be created.', HolderNo, staffNo, AdvCustomer.Blocked);
+        if AdvCustomer."Customer Posting Group" = '' then
+            Error('Customer %1 (employee %2) has no Customer Posting Group. Finance must set it on the customer card before a salary advance can be created.', HolderNo, staffNo);
+        exit(CopyStr(HolderNo, 1, 20));
+    end;
+
+    /// <summary>ESSP Staff Salary Advance (1.0.3.652): employee facts and policy limits for the form.</summary>
+    procedure PortalSalaryAdvanceContext(employeeNo: Code[20]; docNo: Code[20]) return_value: Text
+    var
+        SalaryAdvanceMgt: Codeunit "ABH Salary Advance Mgt";
+    begin
+        exit(SalaryAdvanceMgt.ContextJson(employeeNo, docNo));
+    end;
+
+    /// <summary>ESSP Staff Salary Advance (1.0.3.652): save the form on the employee's draft salary advance.</summary>
+    procedure PortalSalaryAdvanceDetails(employeeNo: Code[20]; docNo: Code[20]; detailsJson: Text) return_value: Text
+    var
+        SalaryAdvanceMgt: Codeunit "ABH Salary Advance Mgt";
+    begin
+        exit(SalaryAdvanceMgt.SaveDetails(employeeNo, docNo, detailsJson));
+    end;
+
     procedure FnSalaryAdvanceApprovalAction(docNo: Code[30]; action: Text) return_value: Boolean
     var
         StaffAdvanceHeader: Record "Staff Advance Header";
+        SalaryAdvanceMgt: Codeunit "ABH Salary Advance Mgt";
     begin
         return_value := false;
 
         StaffAdvanceHeader.Reset;
         StaffAdvanceHeader.SetRange(StaffAdvanceHeader."No.", docNo);
         if StaffAdvanceHeader.FindFirst() then begin
-            VarVariant := StaffAdvanceHeader;
-            if CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then begin
-                if action = 'request' then
-                    CuCustomApprovals.OnSendDocForApproval(VarVariant);
+            // 1.0.3.689 (ESSP tracker 6 Dec 2026): Line Manager → HR Manager → CFO, and a clear error
+            // (not a silent false) when the Staff Advance workflow is not enabled.
+            if action = 'request' then begin
+                SalaryAdvanceMgt.SendForApproval(StaffAdvanceHeader);
+                return_value := true;
+            end;
 
-                if action = 'cancel' then
-                    CuCustomApprovals.OnCancelDocApprovalRequest(VarVariant);
-
+            if action = 'cancel' then begin
+                VarVariant := StaffAdvanceHeader;
+                if not CuCustomApprovals.CheckApprovalsWorkflowEnabled(VarVariant) then
+                    Error('Salary advance %1 cannot be cancelled: no Business Central approval workflow is Enabled for Staff Advance.', docNo);
+                CuCustomApprovals.OnCancelDocApprovalRequest(VarVariant);
                 return_value := true;
             end;
         end else begin
@@ -4447,10 +5913,18 @@ codeunit 50049 "Staff Portal Codeunit"
     procedure FnGetEmployeeMedicalBalances(employeeNo: Code[30]) return_value: Text
     var
         HREmployee: Record "HR-Employee";
+        MedicalClaimMgt: Codeunit "Medical Claim Management";
         Result: JsonObject;
     begin
         if not HREmployee.Get(employeeNo) then
             Error('Employee %1 was not found.', employeeNo);
+
+        // 1.0.3.638: available = allocation - posted claims - submitted claims (policy section 4),
+        // plus the allocation / used breakdown. 'self' and 'dependant' keep their meaning.
+        if MedicalClaimMgt.MedicalBudgetJson(HREmployee."No.", Result) then begin
+            Result.WriteTo(return_value);
+            exit(return_value);
+        end;
 
         HREmployee.CalcFields("medical Claim balance-Self", "Medical Claim Balance-Dependant");
         Result.Add('self', HREmployee."medical Claim balance-Self");
@@ -4459,12 +5933,33 @@ codeunit 50049 "Staff Portal Codeunit"
         exit(return_value);
     end;
 
+    /// <summary>
+    /// Portal medical claim: list registered dependants for the employee with eligibility flags
+    /// (Spouse / Father / Mother / Child under 18 with birth certificate).
+    /// </summary>
+    procedure FnGetMedicalClaimDependants(employeeNo: Code[30]) return_value: Text
+    var
+        HREmployee: Record "HR-Employee";
+        MedicalClaimMgt: Codeunit "Medical Claim Management";
+        Dependants: JsonArray;
+        Wrapper: JsonObject;
+    begin
+        if not HREmployee.Get(employeeNo) then
+            Error('Employee %1 was not found.', employeeNo);
+
+        MedicalClaimMgt.EligibleMedicalDependantsJson(HREmployee."No.", Dependants);
+        Wrapper.Add('employeeNo', HREmployee."No.");
+        Wrapper.Add('dependants', Dependants);
+        Wrapper.WriteTo(return_value);
+    end;
+
     procedure GetLeaveBalance(employeeNo: Code[20]; leaveType: Code[30]) return_value: Text
     var
         Employee: Record "HR-Employee";
         LeaveTypeSetup: Record "Leave Types";
         HRLeaveCal: Record "HR Leave Calendar.";
         HRLeaveAlloc: Record "HR Leave Allocation";
+        ExtLeaveMgt: Codeunit "EXT Leave Mgt";
         Result: JsonObject;
         ResultText: Text;
         AllocatedDays: Decimal;
@@ -4481,6 +5976,7 @@ codeunit 50049 "Staff Portal Codeunit"
         AnnualAccruedDays: Decimal;
         AnnualCarryForwardBalance: Decimal;
         IsAnnual: Boolean;
+        IsExtHandled: Boolean;
     begin
         Employee.Get(employeeNo);
         CalculatePortalAnnualLeaveMetrics(
@@ -4505,46 +6001,59 @@ codeunit 50049 "Staff Portal Codeunit"
             if HRLeaveCal.Count > 1 then
                 Error('There are currently %1 Active Leave Calendars. Please ensure one calendar is Active.', HRLeaveCal.Count);
 
-            HRLeaveAlloc.SetRange("No.", employeeNo);
-            HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
-            HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Negative Adjustment");
-            HRLeaveAlloc.SetRange("Leave Type", leaveType);
-            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
-            if HRLeaveAlloc.FindSet() then begin
-                HRLeaveAlloc.CalcSums("No. Of days");
-                CurrentTotalLeaveTaken := HRLeaveAlloc."No. Of days" * -1;
-            end;
+            if not IsAnnual then
+                IsExtHandled := ExtLeaveMgt.GetLeaveTypeSummary(
+                    employeeNo,
+                    leaveType,
+                    HRLeaveCal.Code,
+                    AllocatedDays,
+                    CarryForwardBalance,
+                    CurrentTotalLeaveTaken,
+                    ReimbursedDays,
+                    CurrentLeaveBalance);
 
-            HRLeaveAlloc.Reset();
-            HRLeaveAlloc.SetRange("No.", employeeNo);
-            HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
-            HRLeaveAlloc.SetRange("Leave Type", leaveType);
-            HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
-            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Reimbursement);
-            if HRLeaveAlloc.FindSet() then begin
-                HRLeaveAlloc.CalcSums("No. Of days");
-                ReimbursedDays := HRLeaveAlloc."No. Of days";
-            end;
+            if not IsExtHandled then begin
+                HRLeaveAlloc.SetRange("No.", employeeNo);
+                HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
+                HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Negative Adjustment");
+                HRLeaveAlloc.SetRange("Leave Type", leaveType);
+                HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
+                if HRLeaveAlloc.FindSet() then begin
+                    HRLeaveAlloc.CalcSums("No. Of days");
+                    CurrentTotalLeaveTaken := HRLeaveAlloc."No. Of days" * -1;
+                end;
 
-            HRLeaveAlloc.Reset();
-            HRLeaveAlloc.SetRange("No.", employeeNo);
-            HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
-            HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
-            HRLeaveAlloc.SetRange("Leave Type", leaveType);
-            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
-            if HRLeaveAlloc.FindSet() then begin
-                HRLeaveAlloc.CalcSums("No. Of days");
-                AllocatedDays := HRLeaveAlloc."No. Of days";
-            end;
+                HRLeaveAlloc.Reset();
+                HRLeaveAlloc.SetRange("No.", employeeNo);
+                HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
+                HRLeaveAlloc.SetRange("Leave Type", leaveType);
+                HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
+                HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Reimbursement);
+                if HRLeaveAlloc.FindSet() then begin
+                    HRLeaveAlloc.CalcSums("No. Of days");
+                    ReimbursedDays := HRLeaveAlloc."No. Of days";
+                end;
 
-            HRLeaveAlloc.Reset();
-            HRLeaveAlloc.SetRange("No.", employeeNo);
-            HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
-            HRLeaveAlloc.SetRange("Leave Type", leaveType);
-            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::"Carry Forward");
-            if HRLeaveAlloc.FindSet() then begin
-                HRLeaveAlloc.CalcSums("No. Of days");
-                CarryForwardBalance := HRLeaveAlloc."No. Of days";
+                HRLeaveAlloc.Reset();
+                HRLeaveAlloc.SetRange("No.", employeeNo);
+                HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
+                HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
+                HRLeaveAlloc.SetRange("Leave Type", leaveType);
+                HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
+                if HRLeaveAlloc.FindSet() then begin
+                    HRLeaveAlloc.CalcSums("No. Of days");
+                    AllocatedDays := HRLeaveAlloc."No. Of days";
+                end;
+
+                HRLeaveAlloc.Reset();
+                HRLeaveAlloc.SetRange("No.", employeeNo);
+                HRLeaveAlloc.SetRange("Calendar Code", HRLeaveCal.Code);
+                HRLeaveAlloc.SetRange("Leave Type", leaveType);
+                HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::"Carry Forward");
+                if HRLeaveAlloc.FindSet() then begin
+                    HRLeaveAlloc.CalcSums("No. Of days");
+                    CarryForwardBalance := HRLeaveAlloc."No. Of days";
+                end;
             end;
         end;
 
@@ -4559,7 +6068,7 @@ codeunit 50049 "Staff Portal Codeunit"
             CarryForwardBalance := AnnualCarryForward;
             CurrentTotalLeaveTaken := AnnualTotalLeaveTakenToDate;
             CurrentLeaveBalance := AnnualAvailableLeaveBalance;
-        end else
+        end else if not IsExtHandled then
             CurrentLeaveBalance :=
               (AllocatedDays + ReimbursedDays + CarryForwardBalance) - CurrentTotalLeaveTaken;
 
@@ -4577,12 +6086,21 @@ codeunit 50049 "Staff Portal Codeunit"
         Result.Add('earnedLeaveDays', AnnualLeaveAccruedToDate);
         Result.Add('leaveAccruedToDate', AnnualLeaveAccruedToDate);
         Result.Add('carryForwardBalance', AnnualCarryForwardBalance);
-        Result.Add('leaveEntitlement', AnnualLeaveEntitlement);
-        Result.Add('carryForward', AnnualCarryForward);
+        if IsAnnual then begin
+            Result.Add('leaveEntitlement', AnnualLeaveEntitlement);
+            Result.Add('carryForward', AnnualCarryForward);
+            Result.Add('totalLeaveTakenToDate', AnnualTotalLeaveTakenToDate);
+        end else begin
+            Result.Add('leaveEntitlement', AllocatedDays);
+            Result.Add('carryForward', CarryForwardBalance);
+            Result.Add('totalLeaveTakenToDate', CurrentTotalLeaveTaken);
+        end;
         Result.Add('totalAvailableLeaveBalance', AnnualCardBalance);
-        Result.Add('totalLeaveTakenToDate', AnnualTotalLeaveTakenToDate);
-        Result.Add('availableLeaveBalance', AnnualAvailableLeaveBalance);
+        // Type-specific available balance. Never reuse the annual card figure for
+        // Sick/Paternity/etc. â€” that made every leave type show ~23.8 days.
+        Result.Add('availableLeaveBalance', CurrentLeaveBalance);
         Result.Add('applicationLimit', CurrentLeaveBalance);
+        Result.Add('annualAvailableLeaveBalance', AnnualAvailableLeaveBalance);
         if LeaveTypeSetup.Get(leaveType) then begin
             Result.Add('setupDays', LeaveTypeSetup.Days);
             Result.Add('unlimitedDays', LeaveTypeSetup."Unlimited Days");
@@ -4593,8 +6111,6 @@ codeunit 50049 "Staff Portal Codeunit"
     end;
 
     local procedure ApplyPortalLeaveFields(var LeaveApp: Record "HR Leave Application"; employeeNo: Code[100]; leaveType: Code[30]; reason: Text[250]; daysApplied: Decimal; startDate: DateTime; endDate: DateTime; returnDate: DateTime; reliever: Code[30]; isRequestLeaveAllowance: Boolean; isHalfDayLeave: Boolean; myUserID: Code[30]; familyMember: Text[30]; deliveryDate: DateTime)
-    var
-        CalendarDays: Integer;
     begin
         AssertPortalLeaveEligibility(employeeNo, leaveType, Dt2Date(startDate));
         LeaveApp."Employee No." := employeeNo;
@@ -4602,7 +6118,7 @@ codeunit 50049 "Staff Portal Codeunit"
         LeaveApp."User ID" := myUserID;
         LeaveApp."Leave Type" := leaveType;
         LeaveApp.Validate("Leave Type");
-        LeaveApp."Reason for leave" := reason;
+        LeaveApp."Reason for leave" := CopyStr(reason, 1, MaxStrLen(LeaveApp."Reason for leave"));
 
         // Maternity leave derives its dates from Delivery Date, mourning leave derives its
         // entitled days from Family Member via Mourning Leave Setup. Both stay untouched
@@ -4622,10 +6138,9 @@ codeunit 50049 "Staff Portal Codeunit"
         LeaveApp.Validate("Start Date");
 
         if Dt2Date(deliveryDate) = 0D then begin
-            CalendarDays := Round(daysApplied, 1, '>');
-            if CalendarDays < 1 then
-                CalendarDays := 1;
-            LeaveApp."End Date" := LeaveApp."Start Date" + CalendarDays - 1;
+            if Dt2Date(endDate) = 0D then
+                Error('End Date is required. Recalculate the leave dates and try again.');
+            LeaveApp."End Date" := Dt2Date(endDate);
         end else
             if (LeaveApp."End Date" = 0D) and (Dt2Date(endDate) <> 0D) then
                 LeaveApp."End Date" := Dt2Date(endDate);
@@ -4726,6 +6241,7 @@ codeunit 50049 "Staff Portal Codeunit"
         HRLeaveAlloc: Record "HR Leave Allocation";
         LeaveTypes: Record "Leave Types";
         HREmployee: Record "HR-Employee";
+        ExtLeaveMgt: Codeunit "EXT Leave Mgt";
         LeaveEntitlement: Decimal;
         CarryForward: Decimal;
         TotalAvailableLeaveBalance: Decimal;
@@ -4735,6 +6251,7 @@ codeunit 50049 "Staff Portal Codeunit"
         AccruedDays: Decimal;
         CarryForwardBalance: Decimal;
         IsAnnualLeave: Boolean;
+        IsExtHandled: Boolean;
     begin
         LeaveApp.TestField("Leave Type");
 
@@ -4751,50 +6268,63 @@ codeunit 50049 "Staff Portal Codeunit"
         if HRLeaveCal.Count > 1 then
             Error('No active calendar exists');
 
-        HRLeaveAlloc.Reset();
-        HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
-        HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Negative Adjustment");
-        HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
-        HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
-        if HRLeaveAlloc.FindSet() then begin
-            HRLeaveAlloc.CalcSums("No. Of days");
-            LeaveApp."Current Total Leave Taken" := (HRLeaveAlloc."No. Of days") * -1;
-        end;
-
-        HRLeaveAlloc.Reset();
-        HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
-        HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
-        HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
-        HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Reimbursement);
-        if HRLeaveAlloc.FindSet() then begin
-            HRLeaveAlloc.CalcSums("No. Of days");
-            LeaveApp."Reimbursed Days" := HRLeaveAlloc."No. Of days";
-        end;
-
-        HRLeaveAlloc.Reset();
-        HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
-        HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
-        HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
-        HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
-        if HRLeaveAlloc.FindSet() then begin
-            HRLeaveAlloc.CalcSums("No. Of days");
-            LeaveApp."Allocated Days" := HRLeaveAlloc."No. Of days";
-        end;
-
-        HRLeaveAlloc.Reset();
-        HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
-        HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
-        HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::"Carry Forward");
-        if HRLeaveAlloc.FindSet() then begin
-            HRLeaveAlloc.CalcSums("No. Of days");
-            LeaveApp."Carry Forward Balance" := HRLeaveAlloc."No. Of days";
-        end;
-
-        if LeaveTypes.Get(LeaveApp."Leave Type") then begin
+        if LeaveTypes.Get(LeaveApp."Leave Type") then
             IsAnnualLeave := LeaveTypes.Annual or
                 (UpperCase(LeaveTypes.Code) = 'ANNUAL') or
                 (UpperCase(LeaveTypes.Code) = '0001') or
                 (StrPos(UpperCase(LeaveTypes.Description), 'ANNUAL') > 0);
+
+        if not IsAnnualLeave then
+            IsExtHandled := ExtLeaveMgt.GetLeaveTypeSummary(
+                CopyStr(LeaveApp."Employee No.", 1, 20),
+                LeaveApp."Leave Type",
+                HRLeaveCal.Code,
+                LeaveApp."Allocated Days",
+                LeaveApp."Carry Forward Balance",
+                LeaveApp."Current Total Leave Taken",
+                LeaveApp."Reimbursed Days",
+                LeaveApp."Current Leave Balance");
+
+        if not IsExtHandled then begin
+            HRLeaveAlloc.Reset();
+            HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
+            HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Negative Adjustment");
+            HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
+            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
+            if HRLeaveAlloc.FindSet() then begin
+                HRLeaveAlloc.CalcSums("No. Of days");
+                LeaveApp."Current Total Leave Taken" := (HRLeaveAlloc."No. Of days") * -1;
+            end;
+
+            HRLeaveAlloc.Reset();
+            HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
+            HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
+            HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
+            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Reimbursement);
+            if HRLeaveAlloc.FindSet() then begin
+                HRLeaveAlloc.CalcSums("No. Of days");
+                LeaveApp."Reimbursed Days" := HRLeaveAlloc."No. Of days";
+            end;
+
+            HRLeaveAlloc.Reset();
+            HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
+            HRLeaveAlloc.SetRange("Entry Type", HRLeaveAlloc."Entry Type"::"Positive Adjustment");
+            HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
+            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::Normal);
+            if HRLeaveAlloc.FindSet() then begin
+                HRLeaveAlloc.CalcSums("No. Of days");
+                LeaveApp."Allocated Days" := HRLeaveAlloc."No. Of days";
+            end;
+
+            HRLeaveAlloc.Reset();
+            HRLeaveAlloc.SetRange("No.", LeaveApp."Employee No.");
+            HRLeaveAlloc.SetRange("Leave Type", LeaveApp."Leave Type");
+            HRLeaveAlloc.SetRange("Posting Type", HRLeaveAlloc."Posting Type"::"Carry Forward");
+            if HRLeaveAlloc.FindSet() then begin
+                HRLeaveAlloc.CalcSums("No. Of days");
+                LeaveApp."Carry Forward Balance" := HRLeaveAlloc."No. Of days";
+            end;
+
             if (LeaveApp."Allocated Days" = 0) and (LeaveTypes.Days > 0) then
                 LeaveApp."Allocated Days" := LeaveTypes.Days;
         end;
@@ -4820,12 +6350,12 @@ codeunit 50049 "Staff Portal Codeunit"
             // This is intentionally the accrued/application balance, not the
             // employee's larger full-year Total Available Leave Balance.
             LeaveApp."Current Leave Balance" := AvailableLeaveBalance;
-        end else
+        end else if not IsExtHandled then
             LeaveApp."Current Leave Balance" :=
                 (LeaveApp."Allocated Days" + LeaveApp."Reimbursed Days" + LeaveApp."Carry Forward Balance") -
                 LeaveApp."Current Total Leave Taken";
 
-        if LeaveApp."Current Leave Balance" < LeaveApp."Days Applied" then
+        if (not LeaveTypes."Unlimited Days") and (LeaveApp."Current Leave Balance" < LeaveApp."Days Applied") then
             Error('Your current leave balance is less than days applied');
 
         LeaveApp."Application Date" := Today;
@@ -4865,7 +6395,32 @@ codeunit 50049 "Staff Portal Codeunit"
         var AvailableLeaveBalance: Decimal;
         var AccruedDays: Decimal;
         var CarryForwardBalance: Decimal)
+    var
+        ExtEmp: Record "EXT External Employee";
+        ExtLeaveMgt: Codeunit "EXT Leave Mgt";
+        YearBalance: Decimal;
     begin
+        if ExtEmp.Get(HREmployee."No.") then begin
+            ExtLeaveMgt.GetAnnualSummary(
+                ExtEmp,
+                LeaveEntitlement,
+                CarryForward,
+                AccruedDays,
+                TotalLeaveTakenToDate,
+                AvailableLeaveBalance,
+                YearBalance);
+            CarryForwardBalance := CarryForward;
+            LeaveAccruedToDate := CarryForward + AccruedDays;
+            if LeaveAccruedToDate < 0 then
+                LeaveAccruedToDate := 0;
+            TotalAvailableLeaveBalance := LeaveEntitlement + CarryForward;
+            if TotalAvailableLeaveBalance < 0 then
+                TotalAvailableLeaveBalance := 0;
+            if AvailableLeaveBalance < 0 then
+                AvailableLeaveBalance := 0;
+            exit;
+        end;
+
         // Read the same fields used by the ABH Employee Card. FlowFields are
         // recalculated here so SOAP does not depend on somebody opening the card.
         HREmployee.CalcFields("Current HR Calender");
@@ -4877,26 +6432,30 @@ codeunit 50049 "Staff Portal Codeunit"
 
         LeaveEntitlement := HREmployee."Leave Allocation";
         CarryForward := HREmployee."Carry forward";
-        AccruedDays := HREmployee."Earned Leave Days";
         CarryForwardBalance := HREmployee."Carry forward Balance";
         TotalLeaveTakenToDate := Abs(HREmployee."Total Leave Taken");
 
-        // Employee Card "Annual Leave balance": full-year entitlement remaining.
-        TotalAvailableLeaveBalance :=
-            LeaveEntitlement + CarryForward - TotalLeaveTakenToDate;
+        // Accrued Days = (Leave Entitlement / 365) Ã— No of Worked Days.
+        // Fall back to the employee card Earned Leave Days when worked days are blank.
+        if (LeaveEntitlement > 0) and (HREmployee."No of Worked Days" > 0) then
+            AccruedDays := Round((LeaveEntitlement / 365) * HREmployee."No of Worked Days", 0.01)
+        else
+            AccruedDays := HREmployee."Earned Leave Days";
+
+        // Annual Leave balance = Entitlement + Carry Forward (gross, before taken).
+        TotalAvailableLeaveBalance := LeaveEntitlement + CarryForward;
         if TotalAvailableLeaveBalance < 0 then
             TotalAvailableLeaveBalance := 0;
 
-        // Employee Card "Leave Accrued To-Date".
-        LeaveAccruedToDate := CarryForwardBalance + AccruedDays;
+        // Leave Accrued To-Date = Carry Forward + Accrued Days (gross carry, not CF Balance).
+        LeaveAccruedToDate := CarryForward + AccruedDays;
         if LeaveAccruedToDate < 0 then
             LeaveAccruedToDate := 0;
 
-        // The employee can apply only up to what has accrued, while never
-        // exceeding the remaining full-year balance.
-        AvailableLeaveBalance := LeaveAccruedToDate;
-        if TotalAvailableLeaveBalance < AvailableLeaveBalance then
-            AvailableLeaveBalance := TotalAvailableLeaveBalance;
+        // Available / remain balance = Leave Accrued To-Date âˆ’ Leave Taken To-Date.
+        AvailableLeaveBalance := LeaveAccruedToDate - TotalLeaveTakenToDate;
+        if AvailableLeaveBalance < 0 then
+            AvailableLeaveBalance := 0;
     end;
 
     procedure GetPurchaseProcurementProcess(requestNo: Code[50]) return_value: Text
@@ -4927,6 +6486,242 @@ codeunit 50049 "Staff Portal Codeunit"
         exit(ProcurementMgt.UpdateStoreProcess(requestNo, actionCode, linkedDocumentNo, actionComment, actorUserID, actorJobTitle));
     end;
 
+    /// <summary>
+    /// Store Manager: Start Local Purchase (LPR) with the BC card prompts — source (LOCAL / FOREIGN),
+    /// project (blank = non-project) and officer (PROCUREMENT / PROJECT, blank = follows the project).
+    /// </summary>
+    procedure StartPortalStoreLpr(requestNo: Code[50]; projectNo: Code[50]; actionComment: Text[250]; actorUserID: Code[100]; actorJobTitle: Text[100]; procurementSource: Text[30]; officerType: Text[30]) return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.StartStoreLpr(requestNo, projectNo, actionComment, actorUserID, actorJobTitle, procurementSource, officerType));
+    end;
+
+    /// <summary>
+    /// Officer and approver user IDs from ABH Local Proc Setup, for the portal Start LPR prompts.
+    /// </summary>
+    procedure PortalLprOfficers() return_value: Text
+    var
+        Setup: Record "ABH Local Proc Setup";
+        Root: JsonObject;
+        JsonText: Text;
+    begin
+        if not Setup.Get('SETUP') then
+            Clear(Setup);
+        Root.Add('procurementOfficer', Setup."Procurement User ID");
+        Root.Add('projectProcurementOfficer', Setup."Project Procurement User ID");
+        Root.Add('operationsManager', Setup."Operations Manager User ID");
+        Root.Add('fad', Setup."FAD User ID");
+        Root.WriteTo(JsonText);
+        return_value := JsonText;
+    end;
+
+    /// <summary>
+    /// Local Purchase (LPR→RFQ→PO→pay) actions for the Self-Service Portal.
+    /// actionCode examples: APPROVE_LPR_FAD, CONVERT_TO_RFQ, UPSERT_VENDOR_QUOTE, AUTO_SELECT_WINNER,
+    /// SEND_TO_TECHNICAL, SEND_FOR_FAD_APPROVAL, SUBMIT_TECHNICAL_REVIEW, SELECT_WINNER_FAD,
+    /// APPROVE_WINNER_FAD_FINAL, CREATE_PO, APPROVE_PO_FINANCE_CHECKER, APPROVE_PO_FAD,
+    /// PREPARE_LOCAL_RECEIVE, CREATE_LOCAL_INVOICE, VERIFY_PO_GRN_INVOICE, APPROVE_PAYMENT_CEO,
+    /// CLOSE_LPR_AFTER_PAYMENT, FIX_LOCAL_CURRENCY.
+    /// </summary>
+    procedure PortalLocalPurchaseAction(documentNo: Code[50]; actionCode: Text[50]; linkedDocumentNo: Code[50]; actionComment: Text[250]; actorUserID: Code[100]; payloadJson: Text) return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.RunLocalPurchaseAction(documentNo, actionCode, linkedDocumentNo, actionComment, actorUserID, payloadJson));
+    end;
+
+    procedure PortalListVendorQuotes(rfqNo: Code[50]) return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.ListVendorQuotes(rfqNo));
+    end;
+
+    procedure PortalLocalPurchaseChain(documentNo: Code[50]) return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.GetLocalPurchaseChain(documentNo));
+    end;
+    procedure PortalLocalPurchaseRoles(actorUserID: Code[100]) return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.GetLocalPurchaseRoles(actorUserID));
+    end;
+
+    procedure PortalLprProjects() return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.ListLprProjects());
+    end;
+
+    procedure PortalLprBankAccounts() return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.ListLprBankAccounts());
+    end;
+
+    procedure PortalLprVendors() return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.ListLprVendors());
+    end;
+
+    /// <summary>
+    /// 1.0.3.613: stores for the Store Manager's Assign Store (storeCode, name, locationCode). ASSIGN_STORE takes
+    /// the locationCode.
+    /// </summary>
+    procedure PortalLprReceivingStores() return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.ListReceivingStores());
+    end;
+
+    /// <summary>
+    /// Store Manager's lists for item setup in Assign Store (categories, sub-categories, VAT, FA posting groups).
+    /// </summary>
+    procedure PortalReceiveItemOptions() return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.ListReceiveItemOptions());
+    end;
+
+    /// <summary>
+    /// Payment terms, payment methods and shipment methods for the Purchase Order form in the portal
+    /// (UPDATE_PO_HEADER paymentTermsCode / paymentMethodCode / shipmentMethodCode).
+    /// </summary>
+    procedure PortalLprPaymentOptions() return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.ListLprPaymentOptions());
+    end;
+
+    /// <summary>
+    /// Local Purchase documents as PDF (base64): VENDOR_RFQ or RFQ_ANALYSIS for a Local RFQ, PO for a Local Purchase Order.
+    /// </summary>
+    procedure PortalLocalPurchasePdf(documentNo: Code[50]; documentKind: Text[30]) return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+    begin
+        exit(ProcurementMgt.LocalPurchasePdf(documentNo, documentKind));
+    end;
+
+    procedure PortalAttachVendorQuoteFile(rfqNo: Code[50]; lineNo: Integer; fileName: Text[250]; fileBase64: BigText; description: Text[250]) return_value: Text
+    var
+        ProcurementMgt: Codeunit "Portal Procurement Mgt.";
+        ContentText: Text;
+    begin
+        fileBase64.GetSubText(ContentText, 1);
+        exit(ProcurementMgt.AttachVendorQuoteFile(rfqNo, lineNo, fileName, ContentText, description));
+    end;
+
+    procedure CreateIctHelpdeskTicket(
+        employeeNo: Code[20];
+        dim1: Code[20];
+        dim2: Code[20];
+        priorityCode: Text[20];
+        requestType: Text[50];
+        subject: Text[150];
+        description: Text[250];
+        contactPhone: Text[50];
+        contactEmail: Text[80];
+        locationBranch: Text[100];
+        requiredDate: Date;
+        attachmentName: Text[250]
+    ) return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+        Hrset: Record "HR Setup";
+        TicketNo: Code[20];
+        Parsed: JsonObject;
+        Token: JsonToken;
+    begin
+        return_value := IctMgt.CreateTicket(
+            employeeNo, dim1, dim2, priorityCode, requestType, subject, description,
+            contactPhone, contactEmail, locationBranch, requiredDate, attachmentName);
+        if Parsed.ReadFrom(return_value) then
+            if Parsed.Get('no', Token) then
+                TicketNo := CopyStr(Token.AsValue().AsText(), 1, MaxStrLen(TicketNo));
+        if (TicketNo <> '') and Hrset.Get() then
+            if Hrset."ICT Email" <> '' then
+                SendEmail(
+                    Hrset."ICT Email",
+                    CopyStr('ICT Helpdesk ' + TicketNo, 1, 50),
+                    CopyStr('Ticket ' + TicketNo + ' (' + requestType + ') â€” ' + subject + '. Priority: ' + priorityCode + '.', 1, 1000));
+    end;
+
+    procedure GetIctHelpdeskTicket(docNo: Code[20]) return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+    begin
+        exit(IctMgt.GetTicket(docNo));
+    end;
+
+    procedure ListIctHelpdeskTickets(employeeNo: Code[20]; ictView: Boolean) return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+    begin
+        exit(IctMgt.ListTickets(employeeNo, ictView));
+    end;
+
+    procedure UpdateIctHelpdeskTicket(
+        docNo: Code[20];
+        actorEmployeeNo: Code[20];
+        trackingStatus: Code[30];
+        assignee: Code[20];
+        ictTeam: Text[100];
+        expectedResolve: Date;
+        actionTaken: Text[250];
+        rootCause: Text[250];
+        resolutionRemarks: Text[250];
+        closureReason: Text[150];
+        satisfaction: Integer;
+        userClosingRemarks: Text[250]
+    ) return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+    begin
+        exit(IctMgt.UpdateTicket(
+            docNo, actorEmployeeNo, trackingStatus, assignee, ictTeam, expectedResolve,
+            actionTaken, rootCause, resolutionRemarks, closureReason, satisfaction, userClosingRemarks));
+    end;
+
+    procedure CancelIctHelpdeskTicket(docNo: Code[20]; cancelRemarks: Text[250]) return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+    begin
+        exit(IctMgt.CancelTicket(docNo, cancelRemarks));
+    end;
+
+    procedure ConfirmIctHelpdeskTicket(docNo: Code[20]; remarks: Text[250]; satisfaction: Integer) return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+    begin
+        exit(IctMgt.ConfirmTicket(docNo, remarks, satisfaction));
+    end;
+
+    procedure ListIctHelpdeskRequestTypes() return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+    begin
+        exit(IctMgt.ListRequestTypes());
+    end;
+
+    procedure ListIctHelpdeskOfficers() return_value: Text
+    var
+        IctMgt: Codeunit "Portal ICT Helpdesk Mgt.";
+    begin
+        exit(IctMgt.ListIctOfficers());
+    end;
+
     local procedure ApplyPortalReturnDate(var LeaveApp: Record "HR Leave Application"; returnDate: DateTime; endDate: Date)
     var
         portalReturn: Date;
@@ -4934,9 +6729,516 @@ codeunit 50049 "Staff Portal Codeunit"
         if endDate = 0D then
             exit;
 
-        // ABH production invariant: an employee returns on the calendar day
-        // immediately after the final leave day.
-        portalReturn := endDate + 1;
+        portalReturn := Dt2Date(returnDate);
+        if portalReturn = 0D then
+            portalReturn := PortalNextWorkingDate(endDate);
+        if portalReturn < endDate then
+            Error('Return Date cannot be before End Date. Recalculate the leave dates and try again.');
         LeaveApp."Return Date" := portalReturn;
+    end;
+
+    procedure AcceptPortalRevisedItem(requestNo: Code[20]; actorUserID: Code[50]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        return_value := StoreMgmt.AcceptRevisedItemForPortal(ReqHeader, actorUserID);
+    end;
+
+    procedure DeclinePortalRevisedItem(requestNo: Code[20]; actorUserID: Code[50]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.DeclineRevisedItemForPortal(ReqHeader, actorUserID);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Storekeeper: Submit to Store Manager (the store offer line must already exist).
+    /// </summary>
+    procedure PreparePortalStoreIssue(requestNo: Code[20]; actorUserID: Code[50]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.PrepareIssueForManagerForPortal(ReqHeader, actorUserID);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Store manager: Accept Item (Store Manager). No voucher is created yet.
+    /// </summary>
+    procedure AcceptPortalStoreIssue(requestNo: Code[20]; actorUserID: Code[50]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.AcceptIssueAsManagerForPortal(ReqHeader, actorUserID);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Requester: Confirm Receipt after the item is In Transit.
+    /// </summary>
+    procedure ConfirmPortalStoreReceipt(requestNo: Code[20]; actorUserID: Code[50]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.ConfirmReceiptForPortal(ReqHeader, actorUserID);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Store portal features in this BC app, so the portal shows only what BC can do.
+    /// </summary>
+    procedure PortalStoreFeatures() return_value: Text
+    var
+        Root: JsonObject;
+        Features: JsonArray;
+        JsonText: Text;
+    begin
+        Features.Add('storeList');
+        Features.Add('unitsOfMeasure');
+        Features.Add('storeHandOff');
+        Features.Add('storeOffers');
+        Features.Add('startLprOptions');
+        Features.Add('storeDocuments');
+        Features.Add('storeRoles');
+        Root.Add('features', Features);
+        Root.WriteTo(JsonText);
+        return_value := JsonText;
+    end;
+
+    /// <summary>
+    /// Store Manager / Store Keeper roles of a portal user, from Warehouse Employees and the store cards.
+    /// </summary>
+    procedure PortalStoreRoles(actorUserID: Code[50]) return_value: Text
+    var
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        return_value := StoreMgmt.GetPortalStoreRoles(actorUserID);
+    end;
+
+    /// <summary>
+    /// Storekeeper: the store's items (in stock first) for Add Item to Issue; a search looks at every item.
+    /// </summary>
+    procedure PortalStoreOfferItems(requestNo: Code[20]; actorUserID: Code[50]; searchText: Text[50]) return_value: Text
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        return_value := StoreMgmt.ListStoreOfferItemsForPortal(ReqHeader, actorUserID, searchText, 200);
+    end;
+
+    /// <summary>
+    /// Storekeeper: Add Item to Issue (Store Offer line). Returns the new line number.
+    /// </summary>
+    procedure AddPortalStoreOffer(requestNo: Code[20]; actorUserID: Code[50]; itemNo: Code[20]; quantity: Decimal) return_value: Integer
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        return_value := StoreMgmt.AddStoreOfferForPortal(ReqHeader, actorUserID, itemNo, quantity);
+    end;
+
+    /// <summary>
+    /// Storekeeper: remove a Store Offer line before the store manager accepts it.
+    /// </summary>
+    procedure RemovePortalStoreOffer(requestNo: Code[20]; actorUserID: Code[50]; lineNo: Integer) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.RemoveStoreOfferForPortal(ReqHeader, actorUserID, lineNo);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Storekeeper: Offer Another Item after the requester declined.
+    /// </summary>
+    procedure OfferAnotherPortalStoreItem(requestNo: Code[20]; actorUserID: Code[50]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.OfferAnotherItemForPortal(ReqHeader, actorUserID);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Storekeeper: Close Request after the requester declined (no GIV).
+    /// </summary>
+    procedure ClosePortalStoreRequest(requestNo: Code[20]; actorUserID: Code[50]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.CloseDeclinedRequestForPortal(ReqHeader, actorUserID);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Requester: store, Is Project and project code on an Open store requisition.
+    /// </summary>
+    procedure SetPortalStoreRequisitionDetails(requestNo: Code[20]; actorUserID: Code[50]; storeCode: Code[20]; isProject: Boolean; projectCode: Code[20]) return_value: Boolean
+    var
+        ReqHeader: Record "Store Requistion Header";
+        StoreMgmt: Codeunit "Store Mgmt";
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        StoreMgmt.SetStoreAndProjectForPortal(ReqHeader, actorUserID, storeCode, isProject, projectCode);
+        return_value := true;
+    end;
+
+    /// <summary>
+    /// Stores a requester may pick (same filter as the Store lookup on the request).
+    /// </summary>
+    procedure PortalStoreList() return_value: Text
+    var
+        Store: Record "ABH Store";
+        Root: JsonObject;
+        Arr: JsonArray;
+        Row: JsonObject;
+        JsonText: Text;
+    begin
+        Store.SetRange(Active, true);
+        Store.SetRange(Blocked, false);
+        Store.SetRange("Allow Issue", true);
+        Store.SetFilter("Location Code", '<>%1', '');
+        if Store.FindSet() then
+            repeat
+                Clear(Row);
+                Row.Add('code', Store.Code);
+                Row.Add('name', Store.Name);
+                Row.Add('locationCode', Store."Location Code");
+                Row.Add('centralStore', Store."Central Store");
+                Row.Add('defaultIssueStore', Store."Default Issue Store");
+                Arr.Add(Row);
+            until Store.Next() = 0;
+        Root.Add('stores', Arr);
+        Root.WriteTo(JsonText);
+        return_value := JsonText;
+    end;
+
+    /// <summary>
+    /// Units of measure for store requisition lines (same list as the UOM lookup).
+    /// </summary>
+    procedure PortalUnitsOfMeasure() return_value: Text
+    var
+        UnitOfMeasure: Record "Unit of Measure";
+        Root: JsonObject;
+        Arr: JsonArray;
+        Row: JsonObject;
+        JsonText: Text;
+    begin
+        if UnitOfMeasure.FindSet() then
+            repeat
+                Clear(Row);
+                Row.Add('code', UnitOfMeasure.Code);
+                Row.Add('description', UnitOfMeasure.Description);
+                Arr.Add(Row);
+            until UnitOfMeasure.Next() = 0;
+        Root.Add('unitsOfMeasure', Arr);
+        Root.WriteTo(JsonText);
+        return_value := JsonText;
+    end;
+
+    /// <summary>
+    /// Base64 PDF of the Item Borrowing Form (BORROWING) or the Store Issuance Voucher (GIV).
+    /// </summary>
+    procedure PortalStoreRequisitionPdf(requestNo: Code[20]; documentKind: Text[30]) return_value: Text
+    var
+        ReqHeader: Record "Store Requistion Header";
+        BorrowingForm: Report "ABH Item Borrowing Form";
+        StoreIssue: Report "Store Issue";
+        TempBlob: Codeunit "Temp Blob";
+        Base64Convert: Codeunit "Base64 Convert";
+        HeaderRef: RecordRef;
+        PdfOutStream: OutStream;
+        PdfInStream: InStream;
+    begin
+        if not ReqHeader.Get(requestNo) then
+            Error('Store requisition %1 was not found.', requestNo);
+        ReqHeader.SetRecFilter();
+        HeaderRef.GetTable(ReqHeader);
+        TempBlob.CreateOutStream(PdfOutStream);
+        case UpperCase(documentKind) of
+            'BORROWING':
+                begin
+                    BorrowingForm.SetTableView(ReqHeader);
+                    BorrowingForm.SaveAs('', ReportFormat::Pdf, PdfOutStream, HeaderRef);
+                end;
+            'GIV':
+                begin
+                    if ReqHeader."Store Issue No" = '' then
+                        Error('Store requisition %1 has no GIV number yet.', requestNo);
+                    StoreIssue.SetTableView(ReqHeader);
+                    StoreIssue.SaveAs('', ReportFormat::Pdf, PdfOutStream, HeaderRef);
+                end;
+            else
+                Error('Unknown store document %1. Use BORROWING or GIV.', documentKind);
+        end;
+        if not TempBlob.HasValue() then
+            Error('Business Central did not produce the %1 PDF for store requisition %2.', documentKind, requestNo);
+        TempBlob.CreateInStream(PdfInStream);
+        return_value := Base64Convert.ToBase64(PdfInStream);
+    end;
+
+    // ------------------------------------------------------------------------------------------
+    // Staff Overtime Stage 1 — Work authorization (Superior → FAD). Sheet only after Stage 2.
+    // ------------------------------------------------------------------------------------------
+
+    procedure PortalOvertimeContext(employeeNo: Code[20]; requesterUserId: Code[50]) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.ContextJson(employeeNo, requesterUserId));
+    end;
+
+    procedure PortalOvertimeList(employeeNo: Code[20]) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.ListJson(employeeNo));
+    end;
+
+    procedure PortalOvertimeByNo(requestNo: Code[20]) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.RequestByNoJson(requestNo));
+    end;
+
+    procedure PortalOvertimeSave(employeeNo: Code[20]; requesterUserId: Code[50]; requestNo: Code[20]; detailsJson: Text; submitRequest: Boolean) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.SaveRequest(employeeNo, requesterUserId, requestNo, detailsJson, submitRequest));
+    end;
+
+    procedure PortalOvertimeWithdraw(employeeNo: Code[20]; requestNo: Code[20]) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.WithdrawRequest(employeeNo, requestNo));
+    end;
+
+    procedure PortalOvertimeDelete(employeeNo: Code[20]; requestNo: Code[20]) return_value: Boolean
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.DeleteRequest(employeeNo, requestNo));
+    end;
+
+    procedure PortalOvertimeApprovals(approverUserIds: Text; scope: Text[20]) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.ApprovalsJson(approverUserIds, scope));
+    end;
+
+    procedure PortalOvertimeDecide(approverUserIds: Text; requestNo: Code[20]; approve: Boolean; remarks: Text[250]) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.DecideRequest(approverUserIds, requestNo, approve, remarks));
+    end;
+
+    // ------------------------------------------------------------------------------------------
+    // Staff Overtime Stage 2 — Payment Request (Superior). Hours → overtime sheet on approve.
+    // ------------------------------------------------------------------------------------------
+
+    /// <summary>1.0.3.654: the approver sends the overtime request (Stage 1) back to the employee for correction.</summary>
+    procedure PortalOvertimeSendBack(approverUserIds: Text; requestNo: Code[20]; remarks: Text[250]) return_value: Text
+    var
+        OvertimeRequestMgt: Codeunit "ABH Overtime Request Mgt";
+    begin
+        exit(OvertimeRequestMgt.SendBackRequest(approverUserIds, requestNo, remarks));
+    end;
+
+    /// <summary>1.0.3.654: the approver sends the overtime payment request (Stage 2) back to the employee for correction.</summary>
+    procedure PortalOTPaymentSendBack(approverUserIds: Text; paymentNo: Code[20]; remarks: Text[250]) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.SendBackPayment(approverUserIds, paymentNo, remarks));
+    end;
+
+    procedure PortalOTPaymentContext(employeeNo: Code[20]; requesterUserId: Code[50]; otRequestNo: Code[20]) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.ContextJson(employeeNo, requesterUserId, otRequestNo));
+    end;
+
+    procedure PortalOTPaymentList(employeeNo: Code[20]) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.ListJson(employeeNo));
+    end;
+
+    procedure PortalOTPaymentByNo(paymentNo: Code[20]) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.PaymentByNoJson(paymentNo));
+    end;
+
+    procedure PortalOTPaymentSave(employeeNo: Code[20]; requesterUserId: Code[50]; paymentNo: Code[20]; detailsJson: Text; submitRequest: Boolean) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.SavePayment(employeeNo, requesterUserId, paymentNo, detailsJson, submitRequest));
+    end;
+
+    procedure PortalOTPaymentWithdraw(employeeNo: Code[20]; paymentNo: Code[20]) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.WithdrawPayment(employeeNo, paymentNo));
+    end;
+
+    procedure PortalOTPaymentDelete(employeeNo: Code[20]; paymentNo: Code[20]) return_value: Boolean
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.DeletePayment(employeeNo, paymentNo));
+    end;
+
+    procedure PortalOTPaymentApprovals(approverUserIds: Text; scope: Text[20]) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.ApprovalsJson(approverUserIds, scope));
+    end;
+
+    procedure PortalOTPaymentDecide(approverUserIds: Text; paymentNo: Code[20]; approve: Boolean; remarks: Text[250]) return_value: Text
+    var
+        PaymentMgt: Codeunit "ABH OT Payment Request Mgt";
+    begin
+        exit(PaymentMgt.DecidePayment(approverUserIds, paymentNo, approve, remarks));
+    end;
+
+    // ------------------------------------------------------------------------------------------
+    // Employee profile changes (1.0.3.609): the employee edits their profile, HR verifies it, the
+    // approved changes are written to the employee. JSON in and out; see "ABH Profile Change Mgt".
+    // ------------------------------------------------------------------------------------------
+
+    procedure PortalProfileEditContext(employeeNo: Code[20]; requesterUserId: Code[50]) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.EditContextJson(employeeNo, requesterUserId));
+    end;
+
+    procedure PortalProfileChangeSave(employeeNo: Code[20]; requesterUserId: Code[50]; changesJson: Text; note: Text[250]; submitRequest: Boolean) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.SaveChanges(employeeNo, requesterUserId, changesJson, note, submitRequest));
+    end;
+
+    procedure PortalProfileChangeDraft(employeeNo: Code[20]; requesterUserId: Code[50]) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.EnsureDraft(employeeNo, requesterUserId));
+    end;
+
+    procedure PortalProfileChangeWithdraw(employeeNo: Code[20]; requestNo: Code[20]) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.WithdrawRequest(employeeNo, requestNo));
+    end;
+
+    procedure PortalProfileChangeDiscard(employeeNo: Code[20]; requestNo: Code[20]) return_value: Boolean
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.DiscardDraft(employeeNo, requestNo));
+    end;
+
+    procedure PortalProfileChangeList(employeeNo: Code[20]) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.ListJson(employeeNo));
+    end;
+
+    procedure PortalProfileChangeByNo(requestNo: Code[20]) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.RequestByNoJson(requestNo));
+    end;
+
+    procedure PortalProfileChangeApprovals(approverUserIds: Text; scope: Text[20]) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.ApprovalsJson(approverUserIds, scope));
+    end;
+
+    procedure PortalProfileChangeDecide(approverUserIds: Text; requestNo: Code[20]; approve: Boolean; remarks: Text[250]) return_value: Text
+    var
+        ProfileChangeMgt: Codeunit "ABH Profile Change Mgt";
+    begin
+        exit(ProfileChangeMgt.DecideRequest(approverUserIds, requestNo, approve, remarks));
+    end;
+
+    local procedure BindForeignProcAttachment(docNo: Code[100]; var FromRecRef: RecordRef): Boolean
+    var
+        FprReq: Record "ABH FP Request";
+    begin
+        if not FprReq.Get(CopyStr(docNo, 1, 20)) then
+            exit(false);
+        FromRecRef.GetTable(FprReq);
+        exit(true);
+    end;
+
+    procedure PortalForeignProcWorkspace(actorUserID: Code[100]) return_value: Text
+    var
+        ForeignProcMgt: Codeunit "ABH Foreign Procurement Mgt";
+    begin
+        exit(ForeignProcMgt.GetWorkspaceJson(actorUserID));
+    end;
+
+    procedure PortalForeignProcDetail(fprNo: Code[20]; actorUserID: Code[100]) return_value: Text
+    var
+        ForeignProcMgt: Codeunit "ABH Foreign Procurement Mgt";
+    begin
+        exit(ForeignProcMgt.GetDetailJson(fprNo, actorUserID));
+    end;
+
+    procedure PortalForeignProcAction(fprNo: Code[20]; actionCode: Text[50]; actionComment: Text[250]; actorUserID: Code[100]; payloadJson: Text) return_value: Text
+    var
+        ForeignProcMgt: Codeunit "ABH Foreign Procurement Mgt";
+    begin
+        exit(ForeignProcMgt.RunPortalAction(fprNo, actionCode, actionComment, actorUserID, payloadJson));
     end;
 }

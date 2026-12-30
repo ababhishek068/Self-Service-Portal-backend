@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { FileUp, Loader2, Plus, Save, Trash2 } from 'lucide-react'
+import { Download, Eye, FileUp, Loader2, Plus, Save, Trash2 } from 'lucide-react'
 import {
   deleteAdvanceSettlementExpense,
   saveAdvanceSettlementExpense,
@@ -8,9 +8,15 @@ import {
   type SettlementLine,
 } from '@/api/endpoints/advanceSettlement'
 import { fetchPettyCashExpenseCategories } from '@/api/endpoints/pettyCashCategories'
-import { deleteRequestAttachment, downloadRequestAttachment, uploadRequestAttachment } from '@/api/endpoints/requestEndpoint'
+import {
+  deleteRequestAttachment,
+  downloadRequestAttachment,
+  fetchRequestAttachmentBlob,
+  uploadRequestAttachment,
+} from '@/api/endpoints/requestEndpoint'
 import { useConfirm } from '@/components/feedback/ConfirmProvider'
 import { useToast } from '@/components/feedback/ToastProvider'
+import { AttachmentViewer } from '@/components/shared/AttachmentViewer'
 import { attachmentVisual, formatFileSize } from '@/components/shared/attachmentUi'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -250,7 +256,6 @@ function ExpenseEntryCard({
   const submit = () => {
     setProblem('')
     if (purpose.trim().length < 3) return setProblem('Enter the purpose of the expense (at least 3 characters).')
-    if (!fromAdvance && !category) return setProblem('Choose the expense category.')
     const value = Number(amount || 0)
     if (!Number.isFinite(value) || value < 0 || (!fromAdvance && value <= 0)) {
       return setProblem(fromAdvance ? 'Enter the amount spent (0 when nothing was spent on it).' : 'Enter an amount above 0.')
@@ -302,7 +307,7 @@ function ExpenseEntryCard({
           />
         </div>
         <div className="space-y-1.5">
-          <Label htmlFor={`exp-category-${number}`}>Expense Category *</Label>
+          <Label htmlFor={`exp-category-${number}`}>Expense Category (Optional — OD validates)</Label>
           {fromAdvance || !editable ? (
             <p className="flex h-10 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-sm text-slate-800">
               {categoryLabel || '—'}
@@ -313,7 +318,7 @@ function ExpenseEntryCard({
               value={category}
               options={categories}
               disabled={disabled}
-              placeholder="Select expense category"
+              placeholder="Optional on V2 draft (OD sets category)"
               onChange={(event) => setCategory(event.target.value)}
             />
           )}
@@ -411,6 +416,25 @@ export function DocumentList({
   const input = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
+  const [previewDoc, setPreviewDoc] = useState<Attachment | null>(null)
+  const [previewBlob, setPreviewBlob] = useState<Blob | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState('')
+
+  const openPreview = async (document: Attachment) => {
+    setPreviewDoc(document)
+    setPreviewBlob(null)
+    setPreviewError('')
+    setPreviewLoading(true)
+    try {
+      const blob = await fetchRequestAttachmentBlob(request.id, document)
+      setPreviewBlob(blob)
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : 'Could not load document preview.')
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
 
   const accept = async (list: FileList | null) => {
     if (!list?.length) return
@@ -472,12 +496,32 @@ export function DocumentList({
                 </span>
                 <button
                   type="button"
-                  className="min-w-0 flex-1 truncate text-left text-sm text-[var(--portal-navy)] hover:underline"
-                  title={attachmentNote(document) || document.fileName}
-                  onClick={() => void downloadRequestAttachment(request.id, document)}
+                  className="min-w-0 flex-1 truncate text-left text-sm text-[var(--portal-navy)] hover:underline cursor-pointer"
+                  title={`Preview ${attachmentNote(document) || document.fileName}`}
+                  onClick={() => void openPreview(document)}
                 >
                   {document.fileName}
                 </button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  title="Preview document"
+                  aria-label={`Preview ${document.fileName}`}
+                  onClick={() => void openPreview(document)}
+                >
+                  <Eye className="h-4 w-4 text-[var(--portal-navy)]" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  title="Download document"
+                  aria-label={`Download ${document.fileName}`}
+                  onClick={() => void downloadRequestAttachment(request.id, document)}
+                >
+                  <Download className="h-4 w-4" />
+                </Button>
                 {editable ? (
                   <Button
                     type="button"
@@ -542,6 +586,21 @@ export function DocumentList({
             <span className="text-[11px] text-slate-500">PDF, DOC, DOCX, JPG or PNG · up to 10 MB</span>
           </button>
         </>
+      ) : null}
+      {previewDoc ? (
+        <AttachmentViewer
+          fileName={previewDoc.fileName}
+          fileType={previewDoc.fileType || ''}
+          blob={previewBlob}
+          loading={previewLoading}
+          error={previewError}
+          onClose={() => {
+            setPreviewDoc(null)
+            setPreviewBlob(null)
+            setPreviewError('')
+          }}
+          onDownload={() => void downloadRequestAttachment(request.id, previewDoc)}
+        />
       ) : null}
     </div>
   )

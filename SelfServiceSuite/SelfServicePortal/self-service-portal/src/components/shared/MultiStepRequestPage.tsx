@@ -51,7 +51,7 @@ import {
 } from '@/api/endpoints/requestEndpoint'
 import { formatCurrency, formatDate } from '@/utils/formatters'
 import { cn } from '@/lib/utils'
-import { approvalHistorySteps, canDeleteDocumentDraft, canDeleteRequestItems, canRequestApproval, canUploadRequestAttachments, editingStatus, isEditableRequestStatus, PORTAL_ATTACHMENT_MODULES, sentBackInfo, shouldShowApprovalHistory } from '@/utils/requestStatus'
+import { approvalHistorySteps, canDeleteDocumentDraft, canModifyRequestAttachments, canRequestApproval, editingStatus, isEditableRequestStatus, PORTAL_ATTACHMENT_MODULES, sentBackInfo, shouldShowApprovalHistory } from '@/utils/requestStatus'
 import type { PortalRequest } from '@/types/erp.types'
 
 export interface LineColumn {
@@ -1332,7 +1332,7 @@ export function MultiStepRequestPage(config: MultiStepRequestConfig) {
                       {selected.status === 'Pending Approval' ? 'Cancel Approval' : 'Cancel'}
                     </Button>
                   ) : null}
-                  {!bcCard && canDeleteDocumentDraft(selected.status, config.module.module) ? (
+                  {!bcCard && canDeleteDocumentDraft(selected.status, config.module.module, selected) ? (
                     <Button
                       type="button"
                       variant="destructive"
@@ -1662,8 +1662,10 @@ export function MultiStepRequestPage(config: MultiStepRequestConfig) {
                   <RequestAttachments
                     requestId={selected.id}
                     attachments={selected.attachments}
-                    canUpload={canUploadRequestAttachments(editingStatus(selected), config.module.module)}
-                    canDelete={canDeleteRequestItems(editingStatus(selected), config.module.module)}
+                    attachmentHistory={selected.attachmentHistory}
+                    canUpload={canModifyRequestAttachments(selected, config.module.module)}
+                    canDelete={canModifyRequestAttachments(selected, config.module.module)}
+                    canReplace={canModifyRequestAttachments(selected, config.module.module)}
                     categoryOptions={config.attachmentCategoryOptions}
                     categoryHint={config.attachmentCategoryHint}
                     title={config.attachmentsTitle}
@@ -1780,7 +1782,7 @@ export function MultiStepRequestPage(config: MultiStepRequestConfig) {
               {row.status === 'Pending Approval' ? 'Cancel Approval' : 'Cancel'}
             </Button>
           ) : null}
-          {canDeleteDocumentDraft(row.status, config.module.module) ? (
+          {canDeleteDocumentDraft(row.status, config.module.module, row) ? (
             <Button
               type="button"
               variant="ghost"

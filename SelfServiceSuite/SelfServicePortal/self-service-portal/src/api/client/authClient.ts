@@ -1,6 +1,7 @@
 import axios, { type AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
 import { trackAxiosActivity } from '@/lib/apiActivity'
 import { env } from '@/config/env'
+import { PORTAL_MODULES_CHANGED_EVENT } from '@/config/portalModules'
 
 /**
  * HTTP client for "our backend" (Node/Express) — way #2 login.
@@ -177,6 +178,10 @@ authHttp.interceptors.response.use(
     readApiErrorPayload(error.response?.data).then((payload) => {
       const status = error.response?.status
       if (status === 401) clearToken()
+      // An ESSP administrator switched this module off: re-read module visibility now.
+      if (status === 403 && payload?.code === 'MODULE_DISABLED' && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(PORTAL_MODULES_CHANGED_EVENT))
+      }
       return Promise.reject(
         new AuthApiError({
           message: friendlyHttpMessage(status, payload?.message ?? error.message),

@@ -6,6 +6,10 @@ export function extractApplicationReason(
   if (!payload) return title?.trim() ?? ''
 
   const keys = [
+    'RequestJustification',
+    'Request_Justification',
+    'requestJustification',
+    'fullReason',
     'reason',
     'PostingDescription',
     'Posting_Description',

@@ -79,6 +79,7 @@ export function LprStoreAttachments({ lprRequestId }: { lprRequestId: string }) 
                     {[
                       attachment.description !== attachment.fileName ? attachment.description : '',
                       sizeLabel(attachment.size),
+                      attachment.attachedBy ? `By ${attachment.attachedBy}` : '',
                       attachment.uploadedAt ? formatDateTime(attachment.uploadedAt) : '',
                     ]
                       .filter(Boolean)

@@ -6,10 +6,11 @@ import { Banknote, HandCoins, Landmark, Receipt, UserCheck } from 'lucide-react'
 import { MultiStepRequestPage } from '@/components/shared/MultiStepRequestPage'
 import { FinanceEmployeeOrgBanner } from '@/components/finance/FinanceEmployeeOrgBanner'
 import { AdvanceRequestCreate } from '@/components/finance/AdvanceRequestCreate'
+import { ExecPaymentGateCard } from '@/components/finance/ExecPaymentGateCard'
 import { fetchAdvancePaymentContext } from '@/api/endpoints/advancePaymentContext'
 import { AdvanceReceiptPanel } from '@/components/finance/AdvanceReceiptPanel'
 import { AdvanceSettleByNote } from '@/components/finance/AdvanceOutstandingNotice'
-import { advancePaid, fullySettled, receiptConfirmed } from '@/utils/advanceReceipt'
+import { advancePaid, fullySettled, receiptConfirmed, underSettlementReview } from '@/utils/advanceReceipt'
 import { listModuleRequests } from '@/api/endpoints/requestEndpoint'
 import {
   allAdvancePurposeOptions,
@@ -30,43 +31,48 @@ const today = formatISO(new Date(), { representation: 'date' })
 const module = { module: 'imprest', entity: 'selfServiceImprestRequests' } as const
 
 /**
- * Advance Request route, shown until BC has the approval entries. BC 1.0.3.669 (client Pending issues, 20 Nov 2026):
- * FAD approves every advance; from ETB 50,000 COO (up to 100,000) or CEO (above) approves after FAD.
+ * BC 1.0.3.731 — Exact 8-Step Advance Payment Workflow (ALL advances incl. < ETB 50,000):
+ * 1. Initiator -> 2. Line Manager -> 3. FD/FAD -> 4. COO (<= 5M) / CEO (> 5M)
+ * -> 5. Payables Create PV -> 6. COO/CEO Approve PV -> 7. Payables Post PV -> 8. Requester Confirm Receipt.
  */
 const ADVANCE_APPROVERS: TrackerStep[] = [
-  { key: 'line-manager', heading: 'Line Manager', owner: 'Workflow User Group', icon: UserCheck },
-  { key: 'amount-fad', heading: 'FAD', owner: 'Every advance', icon: Landmark },
-  { key: 'final-approver', heading: 'COO | CEO', owner: 'From ETB 50,000: COO up to 100k, CEO above', icon: Landmark },
+  { key: 'line-manager', heading: 'Line Manager', owner: 'Step 2 · Purpose & necessity', icon: UserCheck },
+  { key: 'amount-fad', heading: 'Finance Director (FD)', owner: 'Step 3 · Budget & compliance', icon: Landmark },
+  { key: 'final-approver', heading: 'COO / CEO', owner: 'Step 4 · ≤ 5M COO, > 5M CEO (all amounts)', icon: Landmark },
 ]
 
-/**
- * Business requirement (Nov 2026): approval → Finance pays → the requester confirms receipt in ESSP → only then
- * settlement (BC 1.0.3.653). On older BC there is no receipt step. BC 1.0.3.662 (`afterApproval`): the receipt can
- * be confirmed right after approval, like the Store receipt; settlement still waits for Finance's payment in BC.
- */
 function advanceAfterApproval(request: PortalRequest, withReceipt: boolean, afterApproval: boolean): AfterApproval {
+  const payload = request.payload ?? {}
+  const linkedPv = String(
+    payload.PaymentVoucherNo ?? payload.Payment_Voucher_No ?? payload.PVNo ?? payload.PV_No ?? '',
+  ).trim()
   const paid = advancePaid(request)
   const received = receiptConfirmed(request)
   const settled = fullySettled(request)
   const steps: TrackerStep[] = [
-    { key: 'payment', heading: 'Finance', owner: 'Pays the advance', icon: Banknote },
-    ...(withReceipt ? [{ key: 'receipt', heading: 'Payment received', owner: 'You confirm in ESSP', icon: HandCoins }] : []),
-    { key: 'settlement', heading: 'Settlement', owner: 'Advance Settlement', icon: Receipt },
+    { key: 'create-pv', heading: 'Payables (PV)', owner: linkedPv ? `Step 5 · ${linkedPv}` : 'Step 5 · Prepares PV', icon: Receipt },
+    { key: 'pv-exec', heading: 'COO / CEO (PV)', owner: 'Step 6 · Approves PV', icon: Landmark },
+    { key: 'payment', heading: 'Payables (Post)', owner: 'Step 7 · Processes payment', icon: Banknote },
+    ...(withReceipt ? [{ key: 'receipt', heading: 'Requester Receipt', owner: 'Step 8 · Confirm in ESSP', icon: HandCoins }] : []),
+    { key: 'settlement', heading: 'Settlement V2', owner: 'Expense Settlement', icon: Receipt },
   ]
   if (settled) return { steps, caption: 'Settled', current: steps.length }
-  if (withReceipt && afterApproval) {
-    if (!received) {
-      return paid
-        ? { steps, caption: 'Paid · confirm you received the money', current: 1 }
-        : { steps, caption: 'Finance pays the advance · confirm below once you receive it', current: 0 }
-    }
-    return paid
-      ? { steps, caption: 'Settle the advance under Advance Settlement', current: 2 }
-      : { steps, caption: 'Received · settle once Finance has recorded the payment in Business Central', current: 2 }
+  if (underSettlementReview(request)) {
+    return { steps, caption: 'Settlement posted · waiting for Finance to close it', current: steps.length - 1 }
   }
-  if (!paid) return { steps, caption: 'Waiting for Finance to pay the advance', current: 0 }
-  if (withReceipt && !received) return { steps, caption: 'Paid · confirm you received the money', current: 1 }
-  return { steps, caption: 'Settle the advance under Advance Settlement', current: withReceipt ? 2 : 1 }
+  if (paid && received) {
+    return { steps, caption: 'Step 8 complete · proceed to Expense Advance Settlement V2', current: steps.length - 1 }
+  }
+  if (paid) {
+    return { steps, caption: 'Step 7 complete (Fully Paid) · confirm payment received below (Step 8)', current: 3 }
+  }
+  if (linkedPv) {
+    return { steps, caption: `Step 5 complete (${linkedPv}) · awaiting Step 6 COO/CEO PV approval & Step 7 posting`, current: 1 }
+  }
+  if (withReceipt && afterApproval && received) {
+    return { steps, caption: 'Receipt noted · waiting for Payables to create & post PV', current: 0 }
+  }
+  return { steps, caption: 'Approved · awaiting Step 5 Payables Payment Voucher creation', current: 0 }
 }
 
 function receiptStatus(request: PortalRequest, afterApproval: boolean) {
@@ -161,7 +167,7 @@ export function ImprestRequest() {
     <MultiStepRequestPage
       title="Advance Request"
       headerLabel="New Advance Request"
-      description={`Request field activity advance funds (Phase 1–2 of the Advance & Settlement cycle). Fill in the purpose, justification and activity dates, choose one or more advance types with the amount of each (ETB), attach supporting documents (activity plan, assignment approval, budget support or other evidence), then submit for approval. Approval: Line Manager first (Workflow User Group), then FAD; FAD is the final approver below ETB 50,000, COO approves after FAD for ETB 50,000–100,000, and CEO approves after FAD above ETB 100,000. After Finance pays the advance, confirm here that you received the money (Confirm Payment Received); only then can it be settled via Advance Settlement, within ${settleDays} days of the activity end date. An employee with ${outstanding?.maxUnsettled || 4} advances not settled cannot request a new one until one is settled.`}
+      description={`Request field activity advance funds (BC 1.0.3.731 Exact 8-Step Advance Payment Workflow): 1. Requester submits with supporting docs → 2. Line Manager → 3. Finance Director (FD) → 4. COO (≤ ETB 5M) / CEO (> ETB 5M) for ALL amounts incl. < 50k → 5. Accounts Payable creates PV → 6. COO/CEO approves PV → 7. Accounts Payable posts PV (marks Fully Paid) → 8. Requester clicks Confirm Payment Received, unlocking Expense Advance Settlement V2 (due within ${settleDays} days of activity end; max ${outstanding?.maxUnsettled || 4} unsettled). Payables selects ABH's paying bank in BC.`}
       module={module}
       queryKey={['finance', 'advance-request']}
       listRequests={() => listModuleRequests(module)}
@@ -198,6 +204,12 @@ export function ImprestRequest() {
           {/* BC 1.0.3.667: settle-by date (activity end + 7 days), or how long the settlement is overdue. */}
           <AdvanceSettleByNote outstanding={outstanding} advanceNo={request.requestNo} />
           <AdvanceReceiptPanel request={request} supportsReceipt={supportsReceipt} receiptAfterApproval={receiptAfterApproval} />
+          <ExecPaymentGateCard
+            moduleType="imprest"
+            docNo={request.requestNo}
+            amount={Number(request.amount || request.payload?.TotalNetAmount || 0)}
+            status={request.status}
+          />
         </div>
       )}
       extraDetailActions={[
@@ -224,10 +236,7 @@ export function ImprestRequest() {
           <div className="rounded-xl border border-teal-200 bg-teal-50/80 px-3 py-2.5 text-sm text-teal-950">
             <p className="font-semibold">Finance approval (Business Central)</p>
             <p className="mt-1 text-xs leading-5 text-teal-900/90">
-              ESSP submission → Business Central → Line Manager approval → FAD → by amount (ETB): below 50,000 FAD
-              is final; 50,000–100,000 FAD, then COO; above 100,000 FAD, then CEO. The Line Manager is the
-              Workflow User Group on the Advance Request workflow. Activity / Purpose of Assignment is one list for
-              every requester — choose Other (Specify) when needed. Settlement is only via Advance Settlement.
+              <strong>Exact 8-Step Flow (BC 1.0.3.731):</strong> 1. Requester submits → 2. Line Manager → 3. FD → 4. COO (≤ ETB 5M) / CEO (&gt; ETB 5M) for all amounts → 5. Payables creates PV → 6. COO/CEO approves PV → 7. Payables posts PV → 8. Requester confirms receipt (unlocks Settlement V2). Payables chooses ABH&apos;s paying bank account in Business Central.
             </p>
           </div>
         </div>
@@ -302,7 +311,7 @@ export function ImprestRequest() {
           label: 'Request Justification *',
           type: 'textarea',
           fullWidth: true,
-          maxLength: 250,
+          maxLength: 1000,
           placeholder: 'Explain why the advance is needed',
           valuePaths: ['RequestJustification', 'Request_Justification', 'Purpose'],
         },
@@ -437,8 +446,8 @@ export function ImprestRequest() {
           resolve: (request) => (supportsReceipt ? receiptStatus(request, receiptAfterApproval) : undefined),
         },
         {
-          label: 'Payment Reference',
-          paths: ['payload.PVNo', 'payload.PV_No', 'payload.PaymentVoucherNo', 'payload.Payment_Voucher_No'],
+          label: 'Payment Voucher No.',
+          paths: ['payload.PaymentVoucherNo', 'payload.Payment_Voucher_No', 'payload.PVNo', 'payload.PV_No'],
         },
         {
           label: 'Rejection Reason',

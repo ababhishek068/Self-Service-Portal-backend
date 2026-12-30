@@ -11,6 +11,8 @@ import {
   CalendarClock,
   Check,
   CircleAlert,
+  Download,
+  Eye,
   History,
   Landmark,
   Loader2,
@@ -30,7 +32,10 @@ import {
   deleteModuleRequest,
   deleteRequestAttachment,
   deleteRequestLine,
+  downloadRequestAttachment,
+  fetchRequestAttachmentBlob,
   getModuleRequest,
+  saveBlobAs,
   submitModuleRequest,
   updateRequestHeader,
   updateRequestLine,
@@ -44,6 +49,7 @@ import { AdvanceOutstandingNotice } from '@/components/finance/AdvanceOutstandin
 import { useConfirm } from '@/components/feedback/ConfirmProvider'
 import { useToast } from '@/components/feedback/ToastProvider'
 import { ApprovalHistorySection } from '@/components/shared/ApprovalHistory'
+import { AttachmentViewer } from '@/components/shared/AttachmentViewer'
 import { RequestProgress } from '@/components/shared/RequestProgress'
 import { SentBackNotice } from '@/components/shared/SentBackNotice'
 import type { TrackerStep } from '@/components/shared/ProcessTracker'
@@ -66,17 +72,18 @@ import type { Attachment, PortalRequest } from '@/types/erp.types'
 const ALLOWED_EXTENSIONS = new Set(['pdf', 'doc', 'docx', 'jpg', 'png'])
 const MAX_FILE_BYTES = 10_000_000
 const TEXT_LIMIT = 250
-/** The meter's scale: thresholds at ETB 50,000 and 100,000 sit at one and two thirds. */
-const METER_MAX = 150_000
+const JUSTIFICATION_LIMIT = 1000
+/** The meter's scale: 0 to 10M ETB with the COO/CEO threshold at ETB 5,000,000 (midpoint). */
+const METER_MAX = 10_000_000
 
 /**
- * Developer handover §4.1: Line Manager first, then by amount. Client Pending issues (20 Nov 2026, BC 1.0.3.669):
- * FAD approves every advance — alone below ETB 50,000, then COO (50,000–100,000) or CEO (above 100,000) as final.
+ * BC 1.0.3.731 — Exact 8-Step Advance Payment Workflow (ALL advances, incl. < ETB 50,000):
+ * 1. Initiator submits -> 2. Line Manager -> 3. FD/FAD -> 4. COO (<= 5M) or CEO (> 5M)
+ * -> 5. Payables creates PV -> 6. COO/CEO approves PV -> 7. Payables posts PV -> 8. Requester confirms receipt.
  */
 const APPROVAL_LIMITS = [
-  { key: 'fad', range: 'Below ETB 50,000', phrase: 'below ETB 50,000', approver: 'FAD', chain: ['FAD'], matches: (amount: number) => amount > 0 && amount < 50_000 },
-  { key: 'coo', range: 'ETB 50,000 – 100,000', phrase: 'ETB 50,000 – 100,000', approver: 'FAD, then COO', chain: ['FAD', 'COO'], matches: (amount: number) => amount >= 50_000 && amount <= 100_000 },
-  { key: 'ceo', range: 'Above ETB 100,000', phrase: 'above ETB 100,000', approver: 'FAD, then CEO', chain: ['FAD', 'CEO'], matches: (amount: number) => amount > 100_000 },
+  { key: 'coo', range: 'Up to ETB 5,000,000 (all amounts incl. < 50k)', phrase: 'up to ETB 5,000,000', approver: 'Line Manager → FD → COO', chain: ['FD', 'COO'], matches: (amount: number) => amount > 0 && amount <= 5_000_000 },
+  { key: 'ceo', range: 'Above ETB 5,000,000', phrase: 'above ETB 5,000,000', approver: 'Line Manager → FD → CEO', chain: ['FD', 'CEO'], matches: (amount: number) => amount > 5_000_000 },
 ] as const
 
 const SECTION_OF_FIELD: Record<string, string> = {
@@ -363,10 +370,10 @@ function FieldError({ message }: { message?: unknown }) {
   ) : null
 }
 
-function Counter({ value }: { value: string }) {
+function Counter({ value, limit = TEXT_LIMIT }: { value: string; limit?: number }) {
   return (
-    <span className={cn('text-[11px] tabular-nums', value.length >= TEXT_LIMIT ? 'text-rose-600' : 'text-[var(--portal-muted)]')}>
-      {value.length}/{TEXT_LIMIT}
+    <span className={cn('text-[11px] tabular-nums', value.length >= limit ? 'text-rose-600' : 'text-[var(--portal-muted)]')}>
+      {value.length}/{limit}
     </span>
   )
 }
@@ -443,6 +450,54 @@ export function AdvanceRequestCreate({
   const [itemErrors, setItemErrors] = useState<Record<string, string>>({})
   const [savedAttachments, setSavedAttachments] = useState<Attachment[]>(() => request?.attachments ?? [])
   const [removingAttachment, setRemovingAttachment] = useState<string | null>(null)
+  const [previewDoc, setPreviewDoc] = useState<{
+    fileName: string
+    fileType: string
+    blob: Blob | null
+    loading: boolean
+    error?: string
+    onDownload: () => void
+  } | null>(null)
+
+  const openSavedAttachmentPreview = async (attachment: Attachment) => {
+    if (!request?.id) return
+    setPreviewDoc({
+      fileName: attachment.fileName,
+      fileType: attachment.fileType || '',
+      blob: null,
+      loading: true,
+      onDownload: () => void downloadRequestAttachment(request.id, attachment),
+    })
+    try {
+      const blob = await fetchRequestAttachmentBlob(request.id, attachment)
+      setPreviewDoc({
+        fileName: attachment.fileName,
+        fileType: attachment.fileType || blob.type || '',
+        blob,
+        loading: false,
+        onDownload: () => void downloadRequestAttachment(request.id, attachment),
+      })
+    } catch (err) {
+      setPreviewDoc({
+        fileName: attachment.fileName,
+        fileType: attachment.fileType || '',
+        blob: null,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Could not open this attachment.',
+        onDownload: () => void downloadRequestAttachment(request.id, attachment),
+      })
+    }
+  }
+
+  const openPendingFilePreview = (item: PendingFile) => {
+    setPreviewDoc({
+      fileName: item.file.name,
+      fileType: item.file.type || '',
+      blob: item.file,
+      loading: false,
+      onDownload: () => saveBlobAs(item.file, item.file.name),
+    })
+  }
   const fileInput = useRef<HTMLInputElement>(null)
   const [files, setFiles] = useState<PendingFile[]>([])
   const [dragOver, setDragOver] = useState(false)
@@ -607,11 +662,11 @@ export function AdvanceRequestCreate({
           icon: Landmark,
         }))
       : [
-          { key: 'amount-fad', heading: 'FAD', owner: 'Approves every advance', icon: Landmark },
-          { key: 'amount-final', heading: 'COO | CEO', owner: 'Final approver from ETB 50,000', icon: Landmark },
+          { key: 'amount-fd', heading: 'Finance Director (FD)', owner: 'Step 3 · Approves every advance', icon: Landmark },
+          { key: 'amount-final', heading: 'COO | CEO', owner: 'Step 4 · All amounts: ≤ 5M COO, > 5M CEO', icon: Landmark },
         ]),
   ]
-  const routeRoles: readonly string[] = finalLimit ? finalLimit.chain : ['FAD', 'Final approver']
+  const routeRoles: readonly string[] = finalLimit ? finalLimit.chain : ['FD', 'COO / CEO']
 
   // The form's Advance Type is the first chosen type and, with several, its Requested Amount is their total — so the
   // schema's checks (a type, an amount above zero) hold for one type and for many.
@@ -671,6 +726,7 @@ export function AdvanceRequestCreate({
       dateRequired: values.dateRequired,
       requestPurpose: code,
       purposeCode: code,
+      purposeLabel: label,
       otherPurposeDetails: needsOther ? String(values.otherPurposeDetails ?? '').trim() : '',
       justification,
       purpose: justification || label,
@@ -1213,12 +1269,12 @@ export function AdvanceRequestCreate({
                     Request justification
                     <Required />
                   </Label>
-                  <Counter value={text('justification')} />
+                  <Counter value={text('justification')} limit={JUSTIFICATION_LIMIT} />
                 </div>
                 <Textarea
                   id="adv-justification"
-                  rows={3}
-                  maxLength={TEXT_LIMIT}
+                  rows={4}
+                  maxLength={JUSTIFICATION_LIMIT}
                   placeholder="Explain why the advance is needed"
                   {...form.register('justification')}
                 />
@@ -1472,7 +1528,7 @@ export function AdvanceRequestCreate({
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Landmark className="h-4 w-4 text-[var(--portal-primary)]" />
-                      <span className="text-sm font-semibold text-[var(--portal-text)]">Employee Bank Details</span>
+                      <span className="text-sm font-semibold text-[var(--portal-text)]">Employee Receiving Bank Details</span>
                     </div>
                     {profileBankName || profileAccountNo ? (
                       <span className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
@@ -1483,7 +1539,7 @@ export function AdvanceRequestCreate({
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
                       <Label htmlFor="adv-bank-name" className="text-xs">
-                        Bank name
+                        Employee Receiving Bank Name
                         <Required />
                       </Label>
                       <Input
@@ -1496,7 +1552,7 @@ export function AdvanceRequestCreate({
                     </div>
                     <div className="space-y-1">
                       <Label htmlFor="adv-bank-account" className="text-xs">
-                        Bank account number
+                        Employee Receiving Account Number
                         <Required />
                       </Label>
                       <Input
@@ -1509,7 +1565,7 @@ export function AdvanceRequestCreate({
                     </div>
                   </div>
                   <p className="text-xs text-[var(--portal-muted)]">
-                    Advance funds will be transferred to this bank account once approvals and finance processing are complete.
+                    Enter your personal receiving bank account. ABH&apos;s paying bank account is selected exclusively by Payables inside Business Central.
                   </p>
                 </div>
               ) : form.watch('paymentMethod') === 'Cheque' ? (
@@ -1605,21 +1661,53 @@ export function AdvanceRequestCreate({
                         <Icon className="h-4 w-4" />
                       </span>
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium text-[var(--portal-text)]">{attachment.fileName}</p>
+                        <button
+                          type="button"
+                          onClick={() => void openSavedAttachmentPreview(attachment)}
+                          className="truncate text-left text-sm font-medium text-[var(--portal-navy)] hover:underline cursor-pointer max-w-full block"
+                          title={`View ${attachment.fileName}`}
+                        >
+                          {attachment.fileName}
+                        </button>
                         <p className="truncate text-[11px] text-[var(--portal-muted)]">
                           {attachment.description || 'Saved in Business Central'}
                         </p>
                       </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={busy || removingAttachment === attachment.id}
-                        aria-label={`Remove ${attachment.fileName}`}
-                        onClick={() => void removeSavedAttachment(attachment)}
-                      >
-                        {removingAttachment === attachment.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          aria-label={`View ${attachment.fileName}`}
+                          title="View / Preview"
+                          onClick={() => void openSavedAttachmentPreview(attachment)}
+                        >
+                          <Eye className="h-4 w-4 text-[#1b4d78]" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          aria-label={`Download ${attachment.fileName}`}
+                          title="Download"
+                          onClick={() => void downloadRequestAttachment(request!.id, attachment)}
+                        >
+                          <Download className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy || removingAttachment === attachment.id}
+                          aria-label={`Remove ${attachment.fileName}`}
+                          title="Remove"
+                          onClick={() => void removeSavedAttachment(attachment)}
+                        >
+                          {removingAttachment === attachment.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                        </Button>
+                      </div>
                     </li>
                   )
                 })}
@@ -1681,19 +1769,52 @@ export function AdvanceRequestCreate({
                           }
                         />
                         <p className="truncate text-[11px] text-[var(--portal-muted)] sm:col-span-2">
-                          {item.file.name}, {formatFileSize(item.file.size)}
+                          <button
+                            type="button"
+                            onClick={() => openPendingFilePreview(item)}
+                            className="font-medium text-[var(--portal-navy)] hover:underline cursor-pointer"
+                            title={`Preview ${item.file.name}`}
+                          >
+                            {item.file.name}
+                          </button>
+                          {`, ${formatFileSize(item.file.size)}`}
                         </p>
                       </div>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={busy}
-                        aria-label={`Remove ${item.file.name}`}
-                        onClick={() => setFiles((current) => current.filter((row) => row.id !== item.id))}
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          aria-label={`View ${item.file.name}`}
+                          title="View / Preview"
+                          onClick={() => openPendingFilePreview(item)}
+                        >
+                          <Eye className="h-4 w-4 text-[#1b4d78]" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          aria-label={`Download ${item.file.name}`}
+                          title="Download"
+                          onClick={() => saveBlobAs(item.file, item.file.name)}
+                        >
+                          <Download className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          aria-label={`Remove ${item.file.name}`}
+                          title="Remove"
+                          onClick={() => setFiles((current) => current.filter((row) => row.id !== item.id))}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
                     </li>
                   )
                 })}
@@ -1716,7 +1837,7 @@ export function AdvanceRequestCreate({
                   <History className="mr-1.5 h-4 w-4" />
                   View History
                 </Button>
-                {request && canDeleteDocumentDraft(request.status, 'imprest') ? (
+                {request && canDeleteDocumentDraft(request.status, 'imprest', request) ? (
                   <Button
                     type="button"
                     variant="ghost"
@@ -1801,9 +1922,9 @@ export function AdvanceRequestCreate({
                 </div>
                 <div className="adv-scale" aria-hidden="true">
                   <span>0</span>
-                  <span>50k</span>
-                  <span>100k</span>
-                  <span>150k+</span>
+                  <span>2.5M</span>
+                  <span>5M</span>
+                  <span>10M+</span>
                 </div>
               </div>
 
@@ -1850,7 +1971,7 @@ export function AdvanceRequestCreate({
                 })}
               </ul>
               <p className="mt-3 text-xs text-[var(--portal-muted)]">
-                Business Central runs the approval. You follow its status, comments and payment reference here.
+                Exact 8-Step Flow (BC 1.0.3.731): 1. Requester → 2. Line Manager → 3. FD → 4. COO (≤ 5M) / CEO (&gt; 5M) for all amounts → 5. Payables Create PV → 6. COO/CEO Approve PV → 7. Payables Post PV → 8. Requester Confirm Receipt.
               </p>
             </div>
           </section>
@@ -1897,6 +2018,18 @@ export function AdvanceRequestCreate({
         <div id="adv-history" className="scroll-mt-24">
           <ApprovalHistorySection steps={historySteps} />
         </div>
+      ) : null}
+
+      {previewDoc ? (
+        <AttachmentViewer
+          fileName={previewDoc.fileName}
+          fileType={previewDoc.fileType}
+          blob={previewDoc.blob}
+          loading={previewDoc.loading}
+          error={previewDoc.error}
+          onClose={() => setPreviewDoc(null)}
+          onDownload={previewDoc.onDownload}
+        />
       ) : null}
 
       {success

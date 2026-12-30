@@ -44,6 +44,7 @@ import { getToken, resolveApiBaseUrl } from '@/api/client/authClient'
 import { BACKEND_NOT_CONFIGURED } from '@/api/requireBackend'
 import { getDashboardSummary } from '@/api/endpoints/employee'
 import { getMyStoreRoles } from '@/api/endpoints/requestEndpoint'
+import { fetchExecPendingQueue, fetchPaymentControlAccess } from '@/api/endpoints/paymentVoucher'
 import {
   DocumentsByModuleChart,
   StockAvailabilityPanel,
@@ -56,6 +57,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useAuth } from '@/hooks/useAuth'
 import { useCountUp } from '@/hooks/useCountUp'
 import { usePermissions } from '@/hooks/usePermissions'
+import { usePortalModules } from '@/hooks/usePortalModules'
 import { approverRoles, type PortalRole } from '@/config/roles'
 import { formatAttendanceClock, formatCurrency, formatDate, formatDateTime, isRecordedAttendanceTime } from '@/utils/formatters'
 import { listAttendanceRecords, type AttendanceRow } from '@/api/endpoints/attendance'
@@ -145,6 +147,7 @@ const QUICK_LINK_META: Record<string, { icon: LucideIcon; tone: Tone }> = {
   '/finance/advance-surrender': { icon: ReceiptText, tone: 'blue' },
   '/finance/imprest-surrender': { icon: ReceiptText, tone: 'blue' },
   '/facility/local-purchase-request': { icon: ShoppingCart, tone: 'indigo' },
+  '/facility/foreign-purchase-request': { icon: ShoppingCart, tone: 'teal' },
   '/facility/store-requisition': { icon: Store, tone: 'indigo' },
 }
 
@@ -174,6 +177,8 @@ const BANNER_ICONS: Partial<Record<PortalNotificationKind, LucideIcon>> = {
   storeLpr: ShoppingCart,
   storeReceive: PackageOpen,
   localPurchase: ClipboardList,
+  lprReturnedToStore: CornerUpLeft,
+  foreignProcurement: ClipboardList,
   advanceReceipt: HandCoins,
   advanceOverdue: CalendarClock,
 }
@@ -366,7 +371,11 @@ function userLooksLikeStoreManager(employee: ReturnType<typeof useAuth>['employe
 
 export function Dashboard() {
   const { employee, isAuthenticated, bootstrapped } = useAuth()
-  const { has, canApprove, primaryRoleLabel, quickLinks } = usePermissions()
+  const { has, canApprove, primaryRoleLabel, quickLinks: roleQuickLinks } = usePermissions()
+  // Modules an ESSP administrator switched off lose their tiles, quick links and attendance card.
+  const { isPathEnabled } = usePortalModules()
+  const quickLinks = roleQuickLinks.filter((link) => isPathEnabled(link.href))
+  const attendanceEnabled = isPathEnabled('/hr/attendance')
   const apiBase = resolveApiBaseUrl()
   const canFetchSummary =
     bootstrapped && isAuthenticated && Boolean(apiBase) && Boolean(getToken())
@@ -397,6 +406,7 @@ export function Dashboard() {
         : null
   const visibleTiles = tiles.filter((tile) => {
     if (navPathHidden(tile.href)) return false
+    if (!isPathEnabled(tile.href)) return false
     if (tile.requiresApproval) return canApprove
     return !tile.roles || has(tile.roles)
   })
@@ -416,14 +426,95 @@ export function Dashboard() {
   const attendance = useQuery({
     queryKey: ['dashboard', 'attendance'],
     queryFn: listAttendanceRecords,
-    enabled: canFetchSummary,
+    enabled: canFetchSummary && attendanceEnabled,
     retry: false,
   })
 
-  /** Things the user can act on now: approvals, requests sent back, store / purchase steps. */
+  const paymentAccessQuery = useQuery({
+    queryKey: ['paymentControlAccess'],
+    queryFn: fetchPaymentControlAccess,
+    enabled: canFetchSummary,
+    staleTime: 60_000,
+    retry: false,
+  })
+  const execActive = Boolean(paymentAccessQuery.data?.canActAsCoo || paymentAccessQuery.data?.canActAsCeo)
+  const execInboxQuery = useQuery({
+    queryKey: ['execPendingQueue'],
+    queryFn: fetchExecPendingQueue,
+    enabled: canFetchSummary && execActive,
+    refetchInterval: 60_000,
+    retry: false,
+  })
+
+  /** Things the user can act on now: approvals, executive PVs sent by Payables, requests sent back, store / purchase steps. */
   const noticeItems = notifications.data?.items ?? []
   const approvalNotice = noticeItems.find((item) => item.kind === 'approvals')
   const attention: PanelItem[] = []
+
+  const execAccess = paymentAccessQuery.data
+  const execQueue = execInboxQuery.data
+  if (execActive && execQueue?.supported) {
+    const actionablePvs = execQueue.paymentVouchers.filter((pv) => {
+      if (execAccess?.canActAsCoo && pv.requiredRole === 'COO') return true
+      if (execAccess?.canActAsCeo && pv.requiredRole === 'CEO') return true
+      return pv.canActorRelease
+    })
+    if (actionablePvs.length === 1) {
+      const pv = actionablePvs[0]!
+      attention.push({
+        key: `exec-pv-${pv.pvNo}`,
+        icon: ShieldCheck,
+        tone: 'orange',
+        title: `${pv.pvNo} · ${pv.requiredRole} Final Release`,
+        detail: `${pv.payee || 'Payment Voucher'} · ${formatCurrency(pv.amountLcy)}${pv.payingBankName ? ` · ${pv.payingBankName}` : ''}`,
+        href: '/finance/coo-payment-approvals',
+        highlight: true,
+      })
+    } else if (actionablePvs.length > 1) {
+      const total = actionablePvs.reduce((sum, pv) => sum + Number(pv.amountLcy || 0), 0)
+      attention.push({
+        key: 'exec-pv-group',
+        icon: ShieldCheck,
+        tone: 'orange',
+        title: `${actionablePvs.length} Payment Vouchers for Final Release`,
+        detail: `Total ${formatCurrency(total)} · Open Executive Payment Desk`,
+        href: '/finance/coo-payment-approvals',
+        highlight: true,
+      })
+    }
+
+    const actionablePayroll = execQueue.payrollReviews.filter((pay) => {
+      if (execAccess?.canActAsCoo && pay.requiredRole === 'COO') return true
+      if (execAccess?.canActAsCeo && pay.requiredRole === 'CEO') return true
+      return pay.canActorRelease
+    })
+    if (actionablePayroll.length > 0) {
+      attention.push({
+        key: 'exec-payroll',
+        icon: Banknote,
+        tone: 'orange',
+        title: `${actionablePayroll.length} Payroll Batch${actionablePayroll.length === 1 ? '' : 'es'} for Release`,
+        detail: 'Sent to Finance · Open Executive Payment Desk',
+        href: '/finance/coo-payment-approvals',
+        highlight: true,
+      })
+    }
+
+    const actionablePerDiem = execQueue.perDiemSettlements.filter(
+      (pd) => Boolean(execAccess?.canActAsCoo) || pd.canActorRelease,
+    )
+    if (actionablePerDiem.length > 0) {
+      attention.push({
+        key: 'exec-per-diem',
+        icon: ReceiptText,
+        tone: 'indigo',
+        title: `${actionablePerDiem.length} Per Diem Settlement${actionablePerDiem.length === 1 ? '' : 's'} Pending COO`,
+        detail: 'Open Executive Payment Desk to review',
+        href: '/finance/coo-payment-approvals',
+        highlight: true,
+      })
+    }
+  }
   if (canApprove && pendingCount > 0) {
     attention.push({
       key: 'approvals',
@@ -591,15 +682,14 @@ export function Dashboard() {
                   </Link>
                   {employee?.departmentName ? <span className="truncate">{employee.departmentName}</span> : null}
                 </div>
-                {/* Sample data presentation instead of the long module list. */}
                 <div className="portal-hero-data mt-4 hidden sm:block" aria-hidden>
                   <div className="mb-2 flex items-center justify-between gap-2">
                     <p className="text-xs font-semibold text-white/80">Your portal pulse</p>
-                    <p className="text-[10px] text-white/50">Sample overview</p>
+                    <p className="text-[10px] text-white/50">Live overview</p>
                   </div>
                   <div className="grid grid-cols-[1.1fr_0.9fr] gap-3">
                     <div className="portal-hero-stat p-3">
-                      <svg viewBox="0 0 220 64" className="h-14 w-full" role="img" aria-label="Sample activity sparkline">
+                      <svg viewBox="0 0 220 64" className="h-14 w-full" role="img" aria-label="Portal activity trend">
                         <defs>
                           <linearGradient id="heroSparkFill" x1="0" y1="0" x2="0" y2="1">
                             <stop offset="0%" stopColor="#9df2fc" stopOpacity="0.45" />
@@ -670,11 +760,13 @@ export function Dashboard() {
                   </span>
                 </div>
 
-                <AttendanceToday
-                  rows={attendance.data ?? []}
-                  loading={attendance.isLoading}
-                  failed={attendance.isError}
-                />
+                {attendanceEnabled ? (
+                  <AttendanceToday
+                    rows={attendance.data ?? []}
+                    loading={attendance.isLoading}
+                    failed={attendance.isError}
+                  />
+                ) : null}
 
                 <div className="portal-today-section">
                   <p className="portal-today-label">Needs your attention</p>

@@ -202,7 +202,11 @@ const advanceHeaderShape = {
   /** BC purpose code from PortalAdvancePaymentContext (e.g. AC-RES, GN-OTH). */
   requestPurpose: z.string().min(1, 'Choose the Activity / Purpose of Assignment'),
   otherPurposeDetails: z.string().optional().default(''),
-  justification: z.string().trim().min(10, 'Explain why the advance is needed (at least 10 characters)'),
+  justification: z
+    .string()
+    .trim()
+    .min(10, 'Explain why the advance is needed (at least 10 characters)')
+    .max(1000, 'Keep Request justification to 1000 characters'),
   activityLocation: optionalText,
   /** Optional free text on older BC (1.0.3.651). Replaced by project-related Yes/No on 668. */
   projectAssignment: z.string().max(100, 'Keep Project / Assignment to 100 characters').optional().default(''),

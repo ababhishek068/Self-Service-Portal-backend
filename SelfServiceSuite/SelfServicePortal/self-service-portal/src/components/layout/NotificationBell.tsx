@@ -28,6 +28,8 @@ const KIND_ICONS: Record<PortalNotificationKind, LucideIcon> = {
   storeLpr: ShoppingCart,
   storeReceive: PackageOpen,
   localPurchase: ClipboardList,
+  lprReturnedToStore: CornerUpLeft,
+  foreignProcurement: ClipboardList,
   advanceReceipt: HandCoins,
   advanceOverdue: CalendarClock,
 }

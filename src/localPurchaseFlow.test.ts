@@ -3,22 +3,30 @@ import { beforeEach, describe, it } from 'node:test'
 import {
   assertLocalPurchaseActionAllowed,
   cachedLocalPurchaseAccess,
+  classifyVendorQuoteAttachment,
   clearLocalPurchaseAccessCache,
   hasBcLocalPurchaseRole,
+  isTechnicalOnlyViewer,
   localPurchaseChainDocumentNos,
   localPurchaseCardEditable,
   localPurchaseEditing,
   localPurchaseNextActions,
   localPurchaseProgress,
+  localPurchaseReceived,
   localPurchaseStepWaiting,
   localPurchaseStoreStep,
   normalizeLprVendors,
   parseBcLocalPurchaseRoles,
+  redactLocalPurchaseChainForRole,
+  redactVendorQuotesForRole,
   resolveLocalPurchaseAccess,
   LOCAL_PURCHASE_ACTIONS,
   type LocalPurchaseChain,
   type LocalPurchaseRole,
 } from './localPurchaseFlow.js'
+import { canModifyAttachmentsBeforeApproval, requestHasReceivedAnyApproval } from './staffModules.js'
+import { isUuidLike, listAttachmentAudit, lookupRecordedAttachmentUploader, recordAttachmentAudit } from './attachmentAudit.js'
+import { clearLprReturnNotification, getLprReturnOverlay, listActiveLprReturnsToStore, listPendingLprReturnNotifications, recordLprResubmitFromStore, recordLprReturnToStore } from './lprReturnStore.js'
 
 describe('assertLocalPurchaseActionAllowed', () => {
   it('allows each workflow action for the BC setup role that owns it', () => {
@@ -65,9 +73,9 @@ describe('assertLocalPurchaseActionAllowed', () => {
       },
     }
     const officer = localPurchaseNextActions(chain, ['procurement'])
-    assert.deepEqual(officer.filter((action) => action.allowed).map((action) => action.actionCode), ['SET_SERVICE_GL'])
+    assert.deepEqual(officer.filter((action) => action.allowed).map((action) => action.actionCode), ['SET_SERVICE_GL', 'CANCEL_PO'])
     const ops = localPurchaseNextActions(chain, ['operationsManager']).filter((action) => action.allowed)
-    assert.deepEqual(ops.map((action) => action.actionCode), ['SEND_BACK_PO', 'REJECT_PO'])
+    assert.deepEqual(ops.map((action) => action.actionCode), ['SEND_BACK_PO', 'REJECT_PO', 'CANCEL_PO'])
     assert.equal(
       localPurchaseNextActions(chain, ['financeChecker']).find((action) => action.actionCode === 'SET_SERVICE_GL')?.allowed,
       true,
@@ -288,15 +296,26 @@ function step(chain: LocalPurchaseChain, role: LocalPurchaseRole) {
 describe('localPurchaseNextActions — 26-step workflow (meeting 18 Oct)', () => {
   // Stage names are the BC captions (PortalLocalPurchaseChain sends Format(Flow Stage)).
   it('walks SR → LPR (Ops, FAD) → RFQ (Ops) → quotes → evaluation (Ops) → FAD Final → PO (Ops, FAD) → GRN → invoice (Ops, Finance) → F&A pay → close', () => {
-    // 7 Procurement Officer prepares the LPR (Draft) and submits it to the Operations Manager
+    // 7 Procurement Officer prepares the LPR (Draft) and submits it to the Operations Manager (or returns to Store)
     let s = step(demoChain({ lprStatus: 'Draft', lprStage: 'LPR Draft' }), 'procurement')
-    assert.deepEqual(s.mine, ['UPDATE_LPR_LINE@ABH-PQ000092', 'SUBMIT_LPR_OPS@ABH-PQ000092'])
+    assert.deepEqual(s.mine, [
+      'UPDATE_LPR_LINE@ABH-PQ000092',
+      'SUBMIT_LPR_OPS@ABH-PQ000092',
+      'SEND_BACK_LPR_TO_STORE@ABH-PQ000092',
+      'CANCEL_LPR@ABH-PQ000092',
+    ])
     assert.deepEqual(s.others, [])
     assert.deepEqual(step(demoChain({ lprStatus: 'Draft', lprStage: 'LPR Draft' }), 'operationsManager').mine, [])
 
     // 8 Operations Manager approves the LPR
     s = step(demoChain({ lprStatus: 'Pending Operations Manager', lprStage: 'Pending Operations Manager' }), 'operationsManager')
-    assert.deepEqual(s.mine, ['APPROVE_LPR_OPS@ABH-PQ000092', 'SEND_BACK_LPR@ABH-PQ000092', 'REJECT_LPR@ABH-PQ000092'])
+    assert.deepEqual(s.mine, [
+      'APPROVE_LPR_OPS@ABH-PQ000092',
+      'SEND_BACK_LPR@ABH-PQ000092',
+      'SEND_BACK_LPR_TO_STORE@ABH-PQ000092',
+      'REJECT_LPR@ABH-PQ000092',
+      'CANCEL_LPR@ABH-PQ000092',
+    ])
     assert.deepEqual(s.others, [])
     assert.deepEqual(
       step(demoChain({ lprStatus: 'Pending Operations Manager', lprStage: 'Pending Operations Manager' }), 'fad').mine,
@@ -305,32 +324,45 @@ describe('localPurchaseNextActions — 26-step workflow (meeting 18 Oct)', () =>
 
     // 9 F&A approves the LPR
     s = step(demoChain({ lprStatus: 'Pending Finance & Admin', lprStage: 'Pending FAD' }), 'fad')
-    assert.deepEqual(s.mine, ['APPROVE_LPR_FAD@ABH-PQ000092', 'SEND_BACK_LPR@ABH-PQ000092', 'REJECT_LPR@ABH-PQ000092'])
+    assert.deepEqual(s.mine, [
+      'APPROVE_LPR_FAD@ABH-PQ000092',
+      'SEND_BACK_LPR@ABH-PQ000092',
+      'SEND_BACK_LPR_TO_STORE@ABH-PQ000092',
+      'REJECT_LPR@ABH-PQ000092',
+      'CANCEL_LPR@ABH-PQ000092',
+    ])
     assert.deepEqual(s.others, [])
 
     // 10 Procurement prepares the RFQ
     s = step(demoChain({ lprStatus: 'Approved', lprStage: 'Ready for RFQ' }), 'procurement')
-    assert.deepEqual(s.mine, ['CONVERT_TO_RFQ@ABH-PQ000092'])
+    assert.deepEqual(s.mine, ['CONVERT_TO_RFQ@ABH-PQ000092', 'CANCEL_LPR@ABH-PQ000092'])
     // BC 1.0.3.588 (UAT-2): the RFQ is a draft until Procurement submits it to the Operations Manager.
     s = step(demoChain({ rfqStage: 'RFQ Draft' }), 'procurement')
-    assert.deepEqual(s.mine, ['SUBMIT_RFQ_OPS@ABH-PQ000093'])
+    assert.deepEqual(s.mine, ['SUBMIT_RFQ_OPS@ABH-PQ000093', 'CANCEL_RFQ@ABH-PQ000093'])
     assert.deepEqual(step(demoChain({ rfqStage: 'RFQ Draft' }), 'operationsManager').mine, [])
 
     // 11 Operations Manager approves the RFQ before quotations
     s = step(demoChain({ rfqStage: 'Pending Operations Manager RFQ' }), 'operationsManager')
-    assert.deepEqual(s.mine, ['APPROVE_RFQ_OPS@ABH-PQ000093', 'SEND_BACK_RFQ@ABH-PQ000093', 'REJECT_RFQ@ABH-PQ000093'])
-    assert.deepEqual(step(demoChain({ rfqStage: 'Pending Operations Manager RFQ' }), 'procurement').mine, [])
+    assert.deepEqual(s.mine, [
+      'APPROVE_RFQ_OPS@ABH-PQ000093',
+      'SEND_BACK_RFQ@ABH-PQ000093',
+      'REJECT_RFQ@ABH-PQ000093',
+      'CANCEL_RFQ@ABH-PQ000093',
+    ])
+    assert.deepEqual(step(demoChain({ rfqStage: 'Pending Operations Manager RFQ' }), 'procurement').mine, ['CANCEL_RFQ@ABH-PQ000093'])
     // Sent back before quotations: Procurement corrects the RFQ and resubmits it
     assert.deepEqual(step(demoChain({ rfqStage: 'RFQ Returned to Procurement' }), 'procurement').mine, [
       'RESUBMIT_RFQ@ABH-PQ000093',
+      'CANCEL_RFQ@ABH-PQ000093',
     ])
     assert.deepEqual(step(demoChain({ rfqStage: 'RFQ Returned to Procurement' }), 'operationsManager').mine, [])
 
     // 12–13 Procurement: quotes, evaluation (winner), send for Ops review
     s = step(demoChain({ rfqStage: 'RFQ Open' }), 'procurement')
-    assert.deepEqual(s.mine, ['UPSERT_VENDOR_QUOTE@ABH-PQ000093', 'AUTO_SELECT_WINNER@ABH-PQ000093'])
+    assert.deepEqual(s.mine, ['UPSERT_VENDOR_QUOTE@ABH-PQ000093', 'AUTO_SELECT_WINNER@ABH-PQ000093', 'CANCEL_RFQ@ABH-PQ000093'])
     s = step(demoChain({ rfqStage: 'Winner Selected' }), 'procurement')
     assert.ok(s.mine.includes('SEND_FOR_OPS_REVIEW@ABH-PQ000093'))
+    assert.ok(s.mine.includes('CANCEL_RFQ@ABH-PQ000093'))
     assert.ok(!s.mine.some((code) => code.startsWith('SEND_TO_TECHNICAL')), 'Technical routing is the Ops Manager')
     assert.ok(!s.mine.some((code) => code.startsWith('CREATE_PO')), 'no Create PO before FAD Final')
 
@@ -341,12 +373,13 @@ describe('localPurchaseNextActions — 26-step workflow (meeting 18 Oct)', () =>
       'SEND_FOR_FAD_APPROVAL@ABH-PQ000093',
       'SEND_BACK_RFQ@ABH-PQ000093',
       'REJECT_RFQ@ABH-PQ000093',
+      'CANCEL_RFQ@ABH-PQ000093',
     ])
     assert.deepEqual(step(demoChain({ rfqStage: 'Pending Operations Manager Evaluation' }), 'fad').mine, [])
 
     // 15 Technical (optional)
     s = step(demoChain({ rfqStage: 'Pending Technical' }), 'technical')
-    assert.deepEqual(s.mine, ['SUBMIT_TECHNICAL_REVIEW@ABH-PQ000093', 'SEND_BACK_RFQ@ABH-PQ000093'])
+    assert.deepEqual(s.mine, ['SUBMIT_TECHNICAL_REVIEW@ABH-PQ000093', 'SEND_BACK_RFQ@ABH-PQ000093', 'REJECT_RFQ@ABH-PQ000093'])
 
     // 16 FAD final supplier approval
     s = step(demoChain({ rfqStage: 'Pending FAD Final' }), 'fad')
@@ -354,13 +387,18 @@ describe('localPurchaseNextActions — 26-step workflow (meeting 18 Oct)', () =>
     assert.ok(s.mine.includes('APPROVE_WINNER_FAD_FINAL@ABH-PQ000093'))
     assert.ok(s.mine.includes('SEND_BACK_RFQ@ABH-PQ000093'))
     assert.ok(s.mine.includes('REJECT_RFQ@ABH-PQ000093'))
+    assert.ok(s.mine.includes('CANCEL_RFQ@ABH-PQ000093'))
     assert.deepEqual(step(demoChain({ rfqStage: 'Pending FAD Final' }), 'operationsManager').mine, [])
 
     // 17 Procurement prepares the PO
     s = step(demoChain({ rfqStage: 'Ready for PO' }), 'projectProcurement')
-    assert.deepEqual(s.mine, ['CREATE_PO@ABH-PQ000093'])
+    assert.deepEqual(s.mine, ['CREATE_PO@ABH-PQ000093', 'CANCEL_RFQ@ABH-PQ000093'])
     // LPR-UAT-2 Test Issues-3: FAD may still send it back, but the RFQ is not waiting for FAD (bell).
-    assert.deepEqual(step(demoChain({ rfqStage: 'Ready for PO' }), 'fad').mine, ['SEND_BACK_RFQ@ABH-PQ000093'])
+    assert.deepEqual(step(demoChain({ rfqStage: 'Ready for PO' }), 'fad').mine, [
+      'SEND_BACK_RFQ@ABH-PQ000093',
+      'REJECT_RFQ@ABH-PQ000093',
+      'CANCEL_RFQ@ABH-PQ000093',
+    ])
     assert.equal(localPurchaseStepWaiting(localPurchaseNextActions(demoChain({ rfqStage: 'Ready for PO' }), ['fad'])), false)
     assert.equal(
       localPurchaseStepWaiting(localPurchaseNextActions(demoChain({ rfqStage: 'Ready for PO' }), ['projectProcurement'])),
@@ -373,21 +411,36 @@ describe('localPurchaseNextActions — 26-step workflow (meeting 18 Oct)', () =>
 
     // BC 1.0.3.597 (UAT-2): the PO starts as a draft; Procurement completes it and submits it first.
     s = step(demoChain({ rfqStage: 'PO Created', poStage: 'PO Draft' }), 'projectProcurement')
-    assert.deepEqual(s.mine, ['SUBMIT_PO_OPS@ABH-PO000008'])
-    assert.deepEqual(step(demoChain({ rfqStage: 'PO Created', poStage: 'PO Draft' }), 'operationsManager').mine, [])
+    assert.deepEqual(s.mine, ['SUBMIT_PO_OPS@ABH-PO000008', 'CANCEL_PO@ABH-PO000008'])
+    assert.deepEqual(step(demoChain({ rfqStage: 'PO Created', poStage: 'PO Draft' }), 'operationsManager').mine, ['REJECT_PO@ABH-PO000008'])
 
     // 18 Operations Manager approves the PO, 19 then FAD
     s = step(demoChain({ rfqStage: 'PO Created', poStage: 'Pending Operations Manager PO' }), 'operationsManager')
-    assert.deepEqual(s.mine, ['APPROVE_PO_OPS@ABH-PO000008', 'SEND_BACK_PO@ABH-PO000008', 'REJECT_PO@ABH-PO000008'])
+    assert.deepEqual(s.mine, [
+      'APPROVE_PO_OPS@ABH-PO000008',
+      'SEND_BACK_PO@ABH-PO000008',
+      'REJECT_PO@ABH-PO000008',
+      'CANCEL_PO@ABH-PO000008',
+    ])
     // BC lets FAD send a PO back only from Pending FAD PO, not at the Operations Manager's step.
     assert.deepEqual(step(demoChain({ rfqStage: 'PO Created', poStage: 'Pending Operations Manager PO' }), 'fad').mine, [])
     assert.deepEqual(step(demoChain({ rfqStage: 'PO Created', poStage: 'Pending Finance PO' }), 'financeChecker').mine, [])
     // BC 1.0.3.592 (UAT-2): Finance reviews the PO between the Operations Manager and FAD.
     s = step(demoChain({ rfqStage: 'PO Created', poStage: 'Pending Finance Review PO' }), 'financeChecker')
-    assert.deepEqual(s.mine, ['APPROVE_PO_FINANCE@ABH-PO000008', 'SEND_BACK_PO@ABH-PO000008', 'REJECT_PO@ABH-PO000008'])
+    assert.deepEqual(s.mine, [
+      'APPROVE_PO_FINANCE@ABH-PO000008',
+      'SEND_BACK_PO@ABH-PO000008',
+      'REJECT_PO@ABH-PO000008',
+      'CANCEL_PO@ABH-PO000008',
+    ])
     assert.deepEqual(step(demoChain({ rfqStage: 'PO Created', poStage: 'Pending Finance Review PO' }), 'fad').mine, [])
     s = step(demoChain({ rfqStage: 'PO Created', poStage: 'Pending FAD PO' }), 'fad')
-    assert.deepEqual(s.mine, ['APPROVE_PO_FAD@ABH-PO000008', 'SEND_BACK_PO@ABH-PO000008', 'REJECT_PO@ABH-PO000008'])
+    assert.deepEqual(s.mine, [
+      'APPROVE_PO_FAD@ABH-PO000008',
+      'SEND_BACK_PO@ABH-PO000008',
+      'REJECT_PO@ABH-PO000008',
+      'CANCEL_PO@ABH-PO000008',
+    ])
     assert.deepEqual(step(demoChain({ rfqStage: 'PO Created', poStage: 'Pending FAD PO' }), 'operationsManager').mine, [])
 
     // 20–21 Store Keeper receives and records the GRN
@@ -440,8 +493,12 @@ describe('localPurchaseNextActions — 26-step workflow (meeting 18 Oct)', () =>
       'APPROVE_RFQ_OPS@ABH-PQ000093',
       'SEND_BACK_RFQ@ABH-PQ000093',
       'REJECT_RFQ@ABH-PQ000093',
+      'CANCEL_RFQ@ABH-PQ000093',
     ])
-    assert.deepEqual(step(demoChain({ rfqStage: 'RFQ Returned' }), 'procurement').mine, ['RESUBMIT_RFQ@ABH-PQ000093'])
+    assert.deepEqual(step(demoChain({ rfqStage: 'RFQ Returned' }), 'procurement').mine, [
+      'RESUBMIT_RFQ@ABH-PQ000093',
+      'CANCEL_RFQ@ABH-PQ000093',
+    ])
     assert.deepEqual(step(demoChain({ rfqStage: 'PO Created', poStage: 'Invoice Returned' }), 'procurement').mine, [
       'RESUBMIT_INVOICE@ABH-PO000008',
     ])
@@ -452,7 +509,9 @@ describe('localPurchaseNextActions — 26-step workflow (meeting 18 Oct)', () =>
     assert.deepEqual(step(demoChain({ lprStatus: 'Pending Operations', lprStage: 'Pending Operations' }), 'operationsManager').mine, [
       'APPROVE_LPR_OPS@ABH-PQ000092',
       'SEND_BACK_LPR@ABH-PQ000092',
+      'SEND_BACK_LPR_TO_STORE@ABH-PQ000092',
       'REJECT_LPR@ABH-PQ000092',
+      'CANCEL_LPR@ABH-PQ000092',
     ])
   })
 
@@ -625,5 +684,441 @@ describe('normalizeLprVendors', () => {
       ],
     )
     assert.deepEqual(normalizeLprVendors(undefined), [])
+  })
+})
+
+describe('Pay before delivery LPR workflow (BC 1.0.3.690 & 1.0.3.697 Cashier step 20)', () => {
+  const payBeforeChain = (
+    poStage: string,
+    extra: Partial<NonNullable<LocalPurchaseChain['po']>> = {},
+    receipts: Array<Record<string, unknown>> = [],
+  ): LocalPurchaseChain => ({
+    storeRequisitionNo: 'ABH-SR000159',
+    lpr: { no: 'ABH-PQ000092', lprStatus: 'Converted to RFQ', createdRfqNo: 'ABH-PQ000093' },
+    rfq: { no: 'ABH-PQ000093', flowStage: 'PO Created', createdPoNo: 'ABH-PO000008' },
+    po: {
+      no: 'ABH-PO000008',
+      flowStage: poStage,
+      payBeforeDelivery: true,
+      storeAssigned: true,
+      lines: [{ lineNo: 10000, needsGlAccount: false, needsItemSetup: false }],
+      ...extra,
+    },
+    receipts,
+  })
+
+  it('parses cashier role from BC PortalLocalPurchaseRoles', () => {
+    assert.deepEqual(parseBcLocalPurchaseRoles('{"roles":["cashier","financeChecker"]}'), [
+      'cashier',
+      'financeChecker',
+    ])
+    assert.equal(hasBcLocalPurchaseRole({ enabled: true, roles: ['cashier'] }), true)
+  })
+
+  it('walks steps 16-25: advance invoice → Ops → Finance → FAD → Cashier creates PV → COO/Cashier → GRN → Finance final invoice / refund', () => {
+    // Step 16: Procurement submits supplier advance invoice; Store Manager can assign store concurrently.
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Pending Advance Invoice', { storeAssigned: false }), ['procurement'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['SUBMIT_ADVANCE_INVOICE', 'FIX_LOCAL_CURRENCY'],
+    )
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Pending Advance Invoice', { storeAssigned: false }), ['storeManager'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['ASSIGN_STORE', 'CONFIRM_STORE'],
+    )
+
+    // Step 17-19: Ops -> Finance -> FAD, and NOT received yet (no ISSUE_AFTER_LPR!).
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Pending Ops Invoice'), ['operationsManager'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['APPROVE_INVOICE_OPS', 'SEND_BACK_INVOICE'],
+    )
+    assert.equal(localPurchaseReceived(payBeforeChain('Pending Ops Invoice')), false)
+
+    // Invoice returned -> Procurement resubmits advance invoice.
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Invoice Returned'), ['procurement'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['RESUBMIT_ADVANCE_INVOICE'],
+    )
+
+    // Step 18-19: Finance verifies PO = invoice; FAD approves payment.
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Pending Invoice Check'), ['financeChecker'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['VERIFY_PO_GRN_INVOICE', 'SEND_BACK_INVOICE'],
+    )
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Pending CEO Payment'), ['fad'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['APPROVE_PAYMENT_FAD', 'SEND_BACK_INVOICE'],
+    )
+
+    // Step 20 (BC 1.0.3.697): Cashier creates Advance Payment Voucher; Finance Checker is blocked.
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Payment Approved'), ['cashier'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['CREATE_ADVANCE_PV'],
+    )
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Payment Approved'), ['financeChecker'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      [],
+    )
+    assert.throws(
+      () => assertLocalPurchaseActionAllowed(['financeChecker'], 'CREATE_ADVANCE_PV', ''),
+      /not authorized/i,
+    )
+    assert.equal(assertLocalPurchaseActionAllowed(['cashier'], 'CREATE_ADVANCE_PV', ''), 'CREATE_ADVANCE_PV')
+
+    // Steps 21-22: Advance PV Created waits in BC for COO approval & Cashier PV posting.
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Advance PV Created'), ['cashier', 'financeChecker', 'fad'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      [],
+    )
+
+    // Step 23: Paid - Awaiting Goods -> Store Keeper receives (and Finance Checker can record refund if short).
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Paid - Awaiting Goods'), ['operations'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['PREPARE_LOCAL_RECEIVE', 'POST_LOCAL_RECEIVE'],
+    )
+    assert.equal(
+      localPurchaseEditing(payBeforeChain('Paid - Awaiting Goods'), ['operations']).receive,
+      true,
+    )
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Paid - Awaiting Goods'), ['financeChecker'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['CLOSE_ADVANCE_WITH_REFUND', 'FIX_LOCAL_CURRENCY'],
+    )
+    assert.equal(localPurchaseReceived(payBeforeChain('Paid - Awaiting Goods')), false)
+
+    // Step 24: Goods Received -> Finance Checker posts final invoice (advance deducted), Store Keeper issues GIV.
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Goods Received'), ['financeChecker'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['POST_ADVANCE_FINAL_INVOICE'],
+    )
+    assert.deepEqual(
+      localPurchaseNextActions(payBeforeChain('Goods Received'), ['operations'])
+        .filter((a) => a.allowed)
+        .map((a) => a.actionCode),
+      ['ISSUE_AFTER_LPR'],
+    )
+
+    // Partial delivery back at Paid - Awaiting Goods with a prior receipt still allows ISSUE_AFTER_LPR.
+    assert.equal(
+      localPurchaseReceived(payBeforeChain('Paid - Awaiting Goods', { finalInvoiceCount: 1 }, [{ no: 'GRN-1' }])),
+      true,
+    )
+    // Closed via full refund (0 receipts) does not offer ISSUE_AFTER_LPR.
+    assert.equal(localPurchaseReceived(payBeforeChain('LPR Closed', { finalInvoiceCount: 0 }, [])), false)
+  })
+})
+
+describe('LPR Operation Team attachment visibility & Technical Team price redaction', () => {
+  it('detects technical-only evaluators separately from commercial approvers', () => {
+    assert.equal(isTechnicalOnlyViewer(['technical']), true)
+    assert.equal(isTechnicalOnlyViewer(['operationsManager']), false)
+    assert.equal(isTechnicalOnlyViewer(['procurement']), false)
+    assert.equal(isTechnicalOnlyViewer(['operationsManager', 'technical']), false)
+    assert.equal(isTechnicalOnlyViewer(['fad']), false)
+  })
+
+  it('classifies supporting technical docs vs financial quotations (including legacy files)', () => {
+    assert.equal(classifyVendorQuoteAttachment('Supporting Technical Document — datasheet.pdf'), 'technical')
+    assert.equal(classifyVendorQuoteAttachment('Technical Specification — brochure.pdf'), 'technical')
+    assert.equal(classifyVendorQuoteAttachment('Financial Quotation — quote.pdf'), 'financial')
+    // Legacy vendor quote uploads default to financial so prices never leak to Technical Team.
+    assert.equal(classifyVendorQuoteAttachment('Vendor quote — quote.pdf'), 'financial')
+  })
+
+  it('hides quoted prices and financial quotations from Technical-only viewers while keeping them for Operations Manager', () => {
+    const sampleQuotes = {
+      rfqNo: 'ABH-PQ000130',
+      quotes: [
+        {
+          rfqNo: 'ABH-PQ000130',
+          lineNo: 10000,
+          vendorNo: 'V001',
+          vendorName: 'Ethio Tech PLC',
+          vendorQuoteNo: 'Q-101',
+          quotedAmount: 50000,
+          vatPercent: 15,
+          vatAmount: 7500,
+          totalAmount: 57500,
+          leadTimeDays: 5,
+          quoteDate: '2026-12-10',
+          rank: 1,
+          selected: true,
+          notes: 'Meets ISO spec',
+          lines: [
+            {
+              rfqLineNo: 10000,
+              description: 'Laptop i7',
+              specification: '16GB RAM, 512GB SSD',
+              unitOfMeasure: 'PCS',
+              quantity: 2,
+              unitPrice: 25000,
+              lineAmount: 50000,
+              remarks: '',
+            },
+          ],
+          attachments: 2,
+          attachmentFiles: [
+            {
+              id: '1',
+              fileName: 'price-quote.pdf',
+              fileType: 'application/pdf',
+              size: 1024,
+              description: 'Financial Quotation — price-quote.pdf',
+              category: 'financial',
+              uploadedAt: '2026-12-10',
+            },
+            {
+              id: '2',
+              fileName: 'tech-spec.pdf',
+              fileType: 'application/pdf',
+              size: 2048,
+              description: 'Supporting Technical Document — tech-spec.pdf',
+              category: 'technical',
+              uploadedAt: '2026-12-10',
+            },
+          ],
+        },
+      ],
+    }
+
+    // Operations Manager sees both prices and all attachments (Financial + Technical)
+    const opsQuotes = redactVendorQuotesForRole(sampleQuotes, ['operationsManager']) as {
+      hidePricing?: boolean
+      quotes: Array<Record<string, unknown>>
+    }
+    assert.equal(opsQuotes.hidePricing, undefined)
+    assert.equal(opsQuotes.quotes[0].quotedAmount, 50000)
+    assert.equal(opsQuotes.quotes[0].totalAmount, 57500)
+    assert.equal((opsQuotes.quotes[0].attachmentFiles as unknown[]).length, 2)
+
+    // Technical Team sees vendor name, specs, and technical attachment ONLY — zero prices or financial quotes
+    const techQuotes = redactVendorQuotesForRole(sampleQuotes, ['technical']) as {
+      hidePricing?: boolean
+      quotes: Array<Record<string, unknown>>
+    }
+    assert.equal(techQuotes.hidePricing, true)
+    assert.equal(techQuotes.quotes[0].vendorName, 'Ethio Tech PLC')
+    assert.equal('quotedAmount' in techQuotes.quotes[0], false)
+    assert.equal('vatAmount' in techQuotes.quotes[0], false)
+    assert.equal('totalAmount' in techQuotes.quotes[0], false)
+    const techLines = techQuotes.quotes[0].lines as Array<Record<string, unknown>>
+    assert.equal(techLines[0].specification, '16GB RAM, 512GB SSD')
+    assert.equal('unitPrice' in techLines[0], false)
+    assert.equal('lineAmount' in techLines[0], false)
+    const techFiles = techQuotes.quotes[0].attachmentFiles as Array<Record<string, unknown>>
+    assert.equal(techFiles.length, 1)
+    assert.equal(techFiles[0].fileName, 'tech-spec.pdf')
+    assert.equal(techQuotes.quotes[0].attachments, 1)
+  })
+
+  it('redacts selectionReason and line prices in the chain for Technical-only viewers', () => {
+    const chain: LocalPurchaseChain = {
+      rfq: {
+        no: 'ABH-PQ000130',
+        flowStage: 'Pending Technical',
+        selectionReason: 'Auto winner: lowest total incl. VAT 57500 (quoted 50000 + VAT 7500); shortest lead time 5 days.',
+        amountIncludingVat: 57500,
+        amountExclVat: 50000,
+        lines: [{ lineNo: 10000, bcDescription: 'Laptop i7', directUnitCost: 25000, lineAmount: 50000 }],
+      },
+    }
+    const techChain = redactLocalPurchaseChainForRole(chain, ['technical'])
+    assert.equal(techChain.rfq?.selectionReason, 'Hidden during technical evaluation')
+    assert.equal('amountIncludingVat' in (techChain.rfq ?? {}), false)
+    const techRfqLines = (techChain.rfq?.lines as Array<Record<string, unknown>>) ?? []
+    assert.equal('directUnitCost' in techRfqLines[0], false)
+    assert.equal('lineAmount' in techRfqLines[0], false)
+
+    const opsChain = redactLocalPurchaseChainForRole(chain, ['operationsManager'])
+    assert.match(String(opsChain.rfq?.selectionReason), /57500/)
+    assert.equal(opsChain.rfq?.amountIncludingVat, 57500)
+  })
+})
+
+describe('LPR Store return workflow & pre-approval attachments', () => {
+  it('offers SEND_BACK_LPR_TO_STORE only when storeRequisitionNo is present across Procurement, Ops Manager, and FAD', () => {
+    assert.throws(
+      () => assertLocalPurchaseActionAllowed(['procurement'], 'SEND_BACK_LPR_TO_STORE', ''),
+      /comment is required/i,
+    )
+    assert.equal(
+      assertLocalPurchaseActionAllowed(['operationsManager'], 'SEND_BACK_LPR_TO_STORE', 'Wrong spec on item'),
+      'SEND_BACK_LPR_TO_STORE',
+    )
+    assert.equal(
+      assertLocalPurchaseActionAllowed(['storeManager'], 'RESUBMIT_LPR_FROM_STORE'),
+      'RESUBMIT_LPR_FROM_STORE',
+    )
+
+    const draftWithStore: LocalPurchaseChain = {
+      storeRequisitionNo: 'ABH-SR000246',
+      lpr: { no: 'ABH-PQ000137', lprStatus: 'Draft', flowStage: 'LPR Draft' },
+    }
+    const draftActions = localPurchaseNextActions(draftWithStore, ['procurement'])
+    assert.equal(
+      draftActions.some((a) => a.actionCode === 'SEND_BACK_LPR_TO_STORE' && a.allowed && a.commentRequired),
+      true,
+    )
+
+    const draftWithoutStore: LocalPurchaseChain = {
+      lpr: { no: 'ABH-PQ000138', lprStatus: 'Draft', flowStage: 'LPR Draft' },
+    }
+    assert.equal(
+      localPurchaseNextActions(draftWithoutStore, ['procurement']).some((a) => a.actionCode === 'SEND_BACK_LPR_TO_STORE'),
+      false,
+    )
+
+    const opsChain: LocalPurchaseChain = {
+      storeRequisitionNo: 'ABH-SR000246',
+      lpr: { no: 'ABH-PQ000137', lprStatus: 'Pending Operations', flowStage: 'Pending Operations Manager' },
+    }
+    assert.equal(
+      localPurchaseNextActions(opsChain, ['operationsManager']).some(
+        (a) => a.actionCode === 'SEND_BACK_LPR_TO_STORE' && a.allowed,
+      ),
+      true,
+    )
+
+    const returnedChain: LocalPurchaseChain = {
+      storeRequisitionNo: 'ABH-SR000246',
+      lpr: { no: 'ABH-PQ000137', lprStatus: 'Returned to Store', flowStage: 'Returned to Store' },
+    }
+    const storeManagerActions = localPurchaseNextActions(returnedChain, ['storeManager'])
+    assert.equal(
+      storeManagerActions.some((a) => a.actionCode === 'RESUBMIT_LPR_FROM_STORE' && a.allowed),
+      true,
+    )
+    assert.equal(localPurchaseStepWaiting(storeManagerActions), true)
+    assert.equal(localPurchaseEditing(returnedChain, ['storeManager']).lpr, true)
+    assert.equal(localPurchaseEditing(returnedChain, ['procurement']).lpr, false)
+  })
+
+  it('allows attachment modification in Pending Approval before any approval, and locks once approved', () => {
+    const pendingZeroApprovals = [
+      { status: 'Pending Approval', actorName: 'Supervisor' },
+      { status: 'Pending', actorName: 'HR' },
+    ]
+    const pendingAfterStep1 = [
+      { status: 'Approved', actorName: 'Supervisor' },
+      { status: 'Pending Approval', actorName: 'HR' },
+    ]
+    assert.equal(requestHasReceivedAnyApproval(pendingZeroApprovals), false)
+    assert.equal(canModifyAttachmentsBeforeApproval('Pending Approval', pendingZeroApprovals), true)
+    assert.equal(requestHasReceivedAnyApproval(pendingAfterStep1), true)
+    assert.equal(canModifyAttachmentsBeforeApproval('Pending Approval', pendingAfterStep1), false)
+    assert.equal(canModifyAttachmentsBeforeApproval('Approved', pendingAfterStep1), false)
+    assert.equal(canModifyAttachmentsBeforeApproval('Draft', []), true)
+    assert.equal(canModifyAttachmentsBeforeApproval('Returned', pendingAfterStep1), true)
+  })
+
+  it('tracks attachment uploader Full Name (excluding GUIDs), audit log, and Store return lifecycle', () => {
+    assert.equal(isUuidLike('b989387f-e40e-4d1a-b2c9-9f25a619e98c'), true)
+    assert.equal(isUuidLike('Tsion Geremew'), false)
+
+    const testDoc = `TEST-PQ-${Date.now()}`
+    recordAttachmentAudit({
+      tableId: 38,
+      docNo: testDoc,
+      attachmentId: '99',
+      action: 'Uploaded',
+      fileName: 'spec.pdf',
+      description: 'Technical Spec',
+      actorEmployeeNo: 'ABH-100',
+      actorName: 'Tsion Geremew',
+      actorUserId: 'TSION_GEREMEW',
+    })
+    recordAttachmentAudit({
+      tableId: 38,
+      docNo: testDoc,
+      attachmentId: '100',
+      action: 'Replaced',
+      fileName: 'spec-v2.pdf',
+      replacedFileName: 'spec.pdf',
+      description: 'Technical Spec v2',
+      actorEmployeeNo: 'ABH-101',
+      actorName: 'Kalkidan Dejene',
+      actorUserId: 'KALKIDAN',
+    })
+    const uploader = lookupRecordedAttachmentUploader(38, testDoc, 0, '100', 'spec-v2.pdf')
+    assert.equal(uploader?.actorName, 'Kalkidan Dejene')
+    const trail = listAttachmentAudit(38, testDoc)
+    assert.equal(trail.length, 2)
+    assert.equal(trail[0].action, 'Replaced')
+    assert.equal(trail[1].action, 'Uploaded')
+
+    const testLpr = `TEST-LPR-${Date.now()}`
+    recordLprReturnToStore({
+      lprNo: testLpr,
+      storeRequisitionNo: 'ABH-SR-TEST',
+      returnedByUserId: 'KALKIDAN',
+      returnedByName: 'Kalkidan Dejene',
+      returnedByRole: 'operationsManager',
+      comment: 'Please clarify unit specification.',
+    })
+    assert.equal(getLprReturnOverlay(testLpr)?.active, true)
+    assert.equal(listActiveLprReturnsToStore().some((r) => r.lprNo === testLpr), true)
+
+    recordLprResubmitFromStore({
+      lprNo: testLpr,
+      actorUserId: 'STOREMGR',
+      actorName: 'Abebe Store Manager',
+      comment: 'Updated unit to PCS',
+    })
+    assert.equal(getLprReturnOverlay(testLpr)?.active, false)
+    assert.equal(getLprReturnOverlay(testLpr)?.history.length, 2)
+    assert.equal(listPendingLprReturnNotifications().some((r) => r.lprNo === testLpr), false)
+
+    const nativeLpr = `TEST-NATIVE-LPR-${Date.now()}`
+    recordLprReturnToStore({
+      lprNo: nativeLpr,
+      storeRequisitionNo: 'ABH-SR-NATIVE',
+      returnedByUserId: 'TESFAYE',
+      returnedByName: 'Tesfaye Abebe',
+      returnedByRole: 'fad',
+      comment: 'Check item specification with requester.',
+      bcNativeApplied: true,
+    })
+    assert.equal(getLprReturnOverlay(nativeLpr)?.active, false)
+    assert.equal(listPendingLprReturnNotifications().some((r) => r.lprNo === nativeLpr), true)
+    clearLprReturnNotification(nativeLpr)
+    assert.equal(listPendingLprReturnNotifications().some((r) => r.lprNo === nativeLpr), false)
+  })
+
+  it('offers DELETE_LPR before approval for unlinked drafts and CANCEL_* with required comment across stages', () => {
+    const unlinkedDraft: LocalPurchaseChain = {
+      lpr: { no: 'ABH-PQ-UNLINKED', lprStatus: 'Draft', flowStage: 'LPR Draft' },
+    }
+    const unlinkedActions = localPurchaseNextActions(unlinkedDraft, ['procurement'])
+    assert.equal(unlinkedActions.some((a) => a.actionCode === 'DELETE_LPR' && a.allowed), true)
+    assert.equal(unlinkedActions.some((a) => a.actionCode === 'CANCEL_LPR' && a.allowed && a.commentRequired), true)
+    assert.throws(
+      () => assertLocalPurchaseActionAllowed(['procurement'], 'CANCEL_LPR', ''),
+      /comment is required for CANCEL_LPR/i,
+    )
+    assert.equal(assertLocalPurchaseActionAllowed(['procurement'], 'CANCEL_LPR', 'Duplicate request'), 'CANCEL_LPR')
+    assert.equal(assertLocalPurchaseActionAllowed(['procurement'], 'DELETE_LPR', ''), 'DELETE_LPR')
   })
 })

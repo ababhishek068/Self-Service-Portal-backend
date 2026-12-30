@@ -262,6 +262,8 @@ export interface SubmitLeaveInput {
   isHalfDayLeave: '0' | '1' | '2'
   reliever?: string
   reason: string
+  fullReason?: string
+  flexibleSchedule?: unknown[]
   endDate?: string
   returnDate?: string
   /** Mourning Leave only — ERP "Family Member" option (e.g. "Father"). Drives BC's mourning-days calc. */

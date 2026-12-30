@@ -790,7 +790,9 @@ export function StoreOperationsPanel({ request }: { request: PortalRequest }) {
         </StatusNotice>
       ) : null}
       {atProcurement && localPurchase.enabled && lprProgress && !lprProgress.received ? (
-        <StatusNotice tone="waiting">
+        <StatusNotice
+          tone={lprProgress.lprStatus.toUpperCase() === 'RETURNED TO STORE' || lprProgress.flowStage.toUpperCase() === 'RETURNED TO STORE' ? 'warning' : 'waiting'}
+        >
           <p>
             Local Purchase {lprProgress.lprNo || lprNo}
             {lprProgress.lprStatus ? ` · LPR Status ${lprProgress.lprStatus}` : ''}

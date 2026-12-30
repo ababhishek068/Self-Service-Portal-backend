@@ -1,7 +1,7 @@
-import { Loader2, Paperclip } from 'lucide-react'
-import type { ReactNode } from 'react'
-import type { Attachment } from '@/types/erp.types'
-import { formatDate } from '@/utils/formatters'
+import { useState, type ReactNode } from 'react'
+import { ChevronDown, ChevronRight, History, Loader2, Paperclip } from 'lucide-react'
+import type { Attachment, AttachmentAuditEntry } from '@/types/erp.types'
+import { formatDate, formatDateTime } from '@/utils/formatters'
 import { AttachmentFileCard, formatFileSize } from './attachmentUi'
 
 export interface UploadingAttachment {
@@ -17,11 +17,14 @@ interface AttachmentPanelProps {
   uploading?: UploadingAttachment[]
   isUploading?: boolean
   canDelete?: boolean
+  canReplace?: boolean
   activeId?: string | null
   onDownload: (attachment: Attachment) => void
   /** View the file in the portal (PDF, image) without downloading it. */
   onView?: (attachment: Attachment) => void
+  onReplace?: (attachment: Attachment) => void
   onDelete?: (attachment: Attachment) => void
+  attachmentHistory?: AttachmentAuditEntry[]
   uploadSlot?: ReactNode
   title?: string
   emptyText?: string
@@ -32,14 +35,18 @@ export function AttachmentPanel({
   uploading = [],
   isUploading = false,
   canDelete = false,
+  canReplace = false,
   activeId = null,
   onDownload,
   onView,
+  onReplace,
   onDelete,
+  attachmentHistory = [],
   uploadSlot,
   title = 'Attachments',
   emptyText = 'No attachments yet',
 }: AttachmentPanelProps) {
+  const [historyOpen, setHistoryOpen] = useState(false)
   const totalCount = attachments.length + uploading.length
   const showEmpty = totalCount === 0 && !isUploading && !uploadSlot
 
@@ -107,6 +114,7 @@ export function AttachmentPanel({
                 }
                 meta={[
                   formatFileSize(attachment.size),
+                  attachment.attachedBy ? `By ${attachment.attachedBy}` : '',
                   attachment.uploadedAt ? formatDate(attachment.uploadedAt) : '',
                 ]
                   .filter(Boolean)
@@ -114,12 +122,50 @@ export function AttachmentPanel({
                 state="ready"
                 active={activeId === attachment.id}
                 canDelete={canDelete}
+                canReplace={canReplace}
                 onView={onView ? () => onView(attachment) : undefined}
                 onDownload={() => onDownload(attachment)}
+                onReplace={onReplace ? () => onReplace(attachment) : undefined}
                 onDelete={onDelete ? () => onDelete(attachment) : undefined}
               />
             </div>
           ))}
+        </div>
+      ) : null}
+
+      {attachmentHistory.length > 0 ? (
+        <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50/70">
+          <button
+            type="button"
+            onClick={() => setHistoryOpen((open) => !open)}
+            className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100/70"
+            aria-expanded={historyOpen}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <History className="h-3.5 w-3.5 text-slate-500" />
+              Attachment Audit Trail ({attachmentHistory.length})
+            </span>
+            {historyOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          </button>
+          {historyOpen ? (
+            <ul className="divide-y divide-slate-200 border-t border-slate-200 px-3 py-1 text-xs">
+              {attachmentHistory.map((entry) => (
+                <li key={entry.id} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                  <span className="text-slate-700">
+                    <strong className="font-semibold text-slate-900">{entry.action}</strong>{' '}
+                    {entry.replacedFileName ? (
+                      <>
+                        <span className="line-through text-slate-400">{entry.replacedFileName}</span> →{' '}
+                      </>
+                    ) : null}
+                    <span className="font-medium">{entry.fileName}</span>
+                    {entry.actorName ? ` · By ${entry.actorName}` : ''}
+                  </span>
+                  <span className="text-[11px] text-slate-500">{formatDateTime(entry.timestamp)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       ) : null}
     </section>

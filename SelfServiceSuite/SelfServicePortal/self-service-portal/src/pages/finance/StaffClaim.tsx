@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import { MultiStepRequestPage } from '@/components/shared/MultiStepRequestPage'
 import { FinanceEmployeeOrgBanner } from '@/components/finance/FinanceEmployeeOrgBanner'
+import { ExecPaymentGateCard } from '@/components/finance/ExecPaymentGateCard'
 import { getMedicalClaimDependants, getEmployeeProfileDetails } from '@/api/endpoints/profile'
 import type { LookupOption } from '@/api/endpoints/lookups'
 import {
@@ -273,7 +274,7 @@ function ExpenseClaimWorkspace() {
   }, [currentDoc])
 
   const isEditable = currentDoc ? isEditableRequestStatus(currentDoc.status) : false
-  const canDeleteDraft = currentDoc ? canDeleteDocumentDraft(currentDoc.status, 'claim') : false
+  const canDeleteDraft = currentDoc ? canDeleteDocumentDraft(currentDoc.status, module.module, currentDoc) : false
   const canSubmit = isEditable
   const canCancel = currentDoc ? (currentDoc.status === 'Draft' || currentDoc.status === 'Pending Approval') : false
 
@@ -541,27 +542,33 @@ function ExpenseClaimWorkspace() {
     }
   }
 
-  async function handleDeleteDraft() {
-    if (!currentDoc) return
+  async function handleDeleteClaimItem(claim: PortalRequest) {
     const confirmed = await confirm({
       title: 'Permanently Delete Draft',
-      message: `Delete draft ${currentDoc.requestNo}? This cannot be undone.`,
+      message: `Delete draft ${claim.requestNo}? This cannot be undone.`,
       confirmLabel: 'Delete Draft',
       tone: 'danger',
     })
     if (!confirmed) return
 
-    setBusyAction('delete')
+    setBusyAction(`delete:${claim.id}`)
     try {
-      await deleteModuleRequest(module, currentDoc.id)
-      toast.success('Draft permanently deleted')
-      backToList()
+      await deleteModuleRequest(module, claim.id)
+      toast.success(`Draft ${claim.requestNo} permanently deleted`)
+      if (currentDoc?.id === claim.id || selectedId === claim.id || selectedDocNo === claim.requestNo) {
+        backToList()
+      }
       await queryClient.invalidateQueries({ queryKey: ['finance', 'staff-claim'] })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed', 'Error')
     } finally {
       setBusyAction(null)
     }
+  }
+
+  async function handleDeleteDraft() {
+    if (!currentDoc) return
+    await handleDeleteClaimItem(currentDoc)
   }
 
   async function handleCreateNewClaim() {
@@ -774,15 +781,34 @@ function ExpenseClaimWorkspace() {
                       <StatusBadge status={claim.status} />
                     </td>
                     <td className="px-4 py-3 text-center">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => openClaimWorkspace(claim)}
-                        className="text-xs text-teal-700 hover:text-teal-900 hover:bg-teal-50"
-                      >
-                        Open Claim
-                      </Button>
+                      <div className="flex items-center justify-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => openClaimWorkspace(claim)}
+                          className="text-xs text-teal-700 hover:text-teal-900 hover:bg-teal-50"
+                        >
+                          Open Claim
+                        </Button>
+                        {canDeleteDocumentDraft(claim.status, module.module, claim) && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={busyAction === `delete:${claim.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void handleDeleteClaimItem(claim)
+                            }}
+                            className="text-xs border-red-200 text-red-600 hover:text-red-700 hover:bg-red-50 hover:border-red-300"
+                            title="Delete Draft"
+                          >
+                            <Trash2 className="h-3.5 w-3.5 mr-1" />
+                            Delete
+                          </Button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 )
@@ -827,6 +853,13 @@ function ExpenseClaimWorkspace() {
         lines={lines}
         payload={currentDoc.payload}
         approvalSteps={currentDoc.approvalSteps}
+      />
+
+      <ExecPaymentGateCard
+        moduleType="staffClaim"
+        docNo={currentDoc.requestNo}
+        amount={Number(currentDoc.amount || currentDoc.payload?.TotalNetAmount || 0)}
+        status={currentDoc.status}
       />
 
       {/* 2. Top Navigation & Action Banner (Back | Title Banner | Edit, Request Approval, Cancel, Delete Draft) */}
@@ -895,7 +928,7 @@ function ExpenseClaimWorkspace() {
           {canDeleteDraft && (
             <Button
               type="button"
-              disabled={busyAction === 'delete'}
+              disabled={Boolean(busyAction?.startsWith('delete'))}
               onClick={handleDeleteDraft}
               className="bg-red-600 hover:bg-red-700 text-white text-sm! font-medium px-3.5 py-2 rounded-md shadow-xs flex items-center gap-1.5"
             >
@@ -1533,6 +1566,14 @@ function MedicalClaimView() {
       submitButtonLabel="Submit"
       submitConfirmTitle="Submit medical claim"
       submitConfirmMessage="Submit this medical claim to HR?"
+      detailSupplement={({ request }) => (
+        <ExecPaymentGateCard
+          moduleType="staffClaim"
+          docNo={request.requestNo}
+          amount={Number(request.amount || request.payload?.TotalNetAmount || 0)}
+          status={request.status}
+        />
+      )}
       submitSuccessMessage="Medical claim submitted to HR"
       progressAfterApproval={() => MEDICAL_CLAIM_AFTER_APPROVAL}
       progressApprovers={MEDICAL_CLAIM_APPROVERS}

@@ -91,6 +91,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  const clearMustChangePassword = useCallback((updatedEmployee?: Employee | null) => {
+    setEmployee((prev) => {
+      if (updatedEmployee) {
+        return {
+          ...(prev ?? updatedEmployee),
+          ...updatedEmployee,
+          jobTitle: updatedEmployee.jobTitle || prev?.jobTitle || '',
+          mustChangePassword: false,
+        }
+      }
+      return prev ? { ...prev, mustChangePassword: false } : prev
+    })
+  }, [])
+
   const value = useMemo<AuthContextValue>(
     () => ({
       employee,
@@ -101,8 +115,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       login,
       register,
       logout,
+      clearMustChangePassword,
     }),
-    [employee, bootstrapped, submitting, error, login, register, logout],
+    [employee, bootstrapped, submitting, error, login, register, logout, clearMustChangePassword],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
