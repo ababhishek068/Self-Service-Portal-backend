@@ -35,6 +35,19 @@ function authHeaders(): Record<string, string> {
   return { Authorization: `Basic ${token}` }
 }
 
+export function usesWindowsCurlAuth(mode: string) {
+  return mode === 'ntlm' || mode === 'windows' || mode === 'negotiate'
+}
+
+export function formatWindowsAuthUsername(domain: string, user: string) {
+  const cleanUser = user.trim()
+  const cleanDomain = domain.trim()
+  if (!cleanDomain || cleanUser.includes('\\') || cleanUser.includes('@')) {
+    return cleanUser
+  }
+  return `${cleanDomain}\\${cleanUser}`
+}
+
 function requestWithCurlNtlm(options: {
   method: 'GET' | 'POST' | 'PATCH'
   url: string
@@ -44,17 +57,18 @@ function requestWithCurlNtlm(options: {
 }) {
   return new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
     if (!config.BC_NAV_USER || !config.BC_NAV_PASSWORD) {
-      reject(new Error('BC_NAV_USER and BC_NAV_PASSWORD are required for NTLM auth'))
+      reject(new Error('BC_NAV_USER and BC_NAV_PASSWORD are required for Windows/NTLM auth'))
       return
     }
 
-    const username = config.BC_DOMAIN ? `${config.BC_DOMAIN}\\${config.BC_NAV_USER}` : config.BC_NAV_USER
+    const username = formatWindowsAuthUsername(config.BC_DOMAIN, config.BC_NAV_USER)
+    const authFlag = config.BC_AUTH_MODE === 'negotiate' ? '--negotiate' : '--ntlm'
     const timeoutSeconds = Math.max(1, Math.ceil((options.timeoutMs ?? config.BC_REQUEST_TIMEOUT_MS) / 1000))
     const args = [
       '--silent',
       '--show-error',
       '--location',
-      '--ntlm',
+      authFlag,
       '--max-time',
       String(timeoutSeconds),
       '--user',
@@ -158,7 +172,7 @@ export async function fetchODataRaw(
   let statusCode: number | undefined
 
   try {
-    if (config.BC_AUTH_MODE === 'ntlm') {
+    if (usesWindowsCurlAuth(config.BC_AUTH_MODE)) {
       const response = await requestWithCurlNtlm({
         method: 'GET',
         url: url.toString(),
@@ -256,7 +270,7 @@ export async function patchODataRecord(
   let statusCode: number | undefined
 
   try {
-    if (config.BC_AUTH_MODE === 'ntlm') {
+    if (usesWindowsCurlAuth(config.BC_AUTH_MODE)) {
       const response = await requestWithCurlNtlm({
         method: 'PATCH',
         url,
@@ -307,7 +321,7 @@ export async function fetchODataMetadata(baseUrl: string) {
   let statusCode: number | undefined
 
   try {
-    if (config.BC_AUTH_MODE === 'ntlm') {
+    if (usesWindowsCurlAuth(config.BC_AUTH_MODE)) {
       const response = await requestWithCurlNtlm({
         method: 'GET',
         url,
@@ -361,7 +375,7 @@ export async function postOData(serviceName: string, payload: Record<string, unk
   let statusCode: number | undefined
 
   try {
-    if (config.BC_AUTH_MODE === 'ntlm') {
+    if (usesWindowsCurlAuth(config.BC_AUTH_MODE)) {
       const response = await requestWithCurlNtlm({
         method: 'POST',
         url: url.toString(),
@@ -565,7 +579,7 @@ export async function callSoapMethod(
   let statusCode: number | undefined
 
   try {
-    if (config.BC_AUTH_MODE === 'ntlm') {
+    if (usesWindowsCurlAuth(config.BC_AUTH_MODE)) {
       const response = await requestWithCurlNtlm({
         method: 'POST',
         url: endpoint.url,

@@ -1275,6 +1275,22 @@ describe('interBankSubmitValidationValues', () => {
   })
 })
 
+describe('Windows auth mode helpers', () => {
+  it('supports ntlm, windows, and negotiate and avoids double-domain prefixes', async () => {
+    const { formatWindowsAuthUsername, usesWindowsCurlAuth } = await import('./bcClient.js')
+    assert.equal(usesWindowsCurlAuth('ntlm'), true)
+    assert.equal(usesWindowsCurlAuth('windows'), true)
+    assert.equal(usesWindowsCurlAuth('negotiate'), true)
+    assert.equal(usesWindowsCurlAuth('basic'), false)
+    assert.equal(usesWindowsCurlAuth('none'), false)
+
+    assert.equal(formatWindowsAuthUsername('HIJRA', 'svc_portal'), 'HIJRA\\svc_portal')
+    assert.equal(formatWindowsAuthUsername('HIJRA', 'HIJRA\\svc_portal'), 'HIJRA\\svc_portal')
+    assert.equal(formatWindowsAuthUsername('HIJRA', 'svc_portal@hijrabank.com'), 'svc_portal@hijrabank.com')
+    assert.equal(formatWindowsAuthUsername('', 'HIJRA\\svc_portal'), 'HIJRA\\svc_portal')
+  })
+})
+
 describe('attendance late sign-out and overnight checkout mapping', () => {
   const userFixture = {
     employeeNo: 'EMP-001',

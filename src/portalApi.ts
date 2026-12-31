@@ -369,7 +369,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.333 — 2027-01-01 (Leave Entitlement fix, Transfer From/To organogram lists, Resignation tick-mark acknowledgement; HO Saturday half-day, Employment History)'
+  'v1.0.3.334 — 2027-01-01 (Windows auth modes: ntlm/windows/negotiate + double-domain guard; Leave Entitlement, Organogram Transfer, Resignation checkbox)'
 
 interface LookupSpec {
   service: string

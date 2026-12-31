@@ -103,8 +103,12 @@ const envSchema = z.object({
     (value) => (typeof value === 'string' && value.trim() ? value.trim() : undefined),
     z.string().optional(),
   ),
-  BC_AUTH_MODE: z.enum(['none', 'basic', 'ntlm']).default('ntlm'),
+  BC_AUTH_MODE: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : 'ntlm'),
+    z.enum(['none', 'basic', 'ntlm', 'windows', 'negotiate']),
+  ),
   BC_DOMAIN: z.string().optional().default(''),
+  /** Service account username (for Windows/NTLM/Negotiate, use DOMAIN\\user or set BC_DOMAIN + user). */
   BC_NAV_USER: z.string().optional().default(''),
   BC_NAV_PASSWORD: z.string().optional().default(''),
   /** IANA timezone for attendance clocks (HIJRA Ethiopia = Africa/Addis_Ababa, UTC+3). */
