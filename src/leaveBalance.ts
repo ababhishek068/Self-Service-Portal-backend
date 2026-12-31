@@ -102,10 +102,12 @@ export function resolveAnnualLeaveEntitlement(
   metrics: { annualLeaveBalance: number | null; earnedLeaveDays: number | null },
   leaveTypeDays: number,
 ) {
+  // Configured annual leave entitlement (e.g. from HR Leave Types setup / summary.setupDays)
+  // must NOT be overwritten by the remaining current balance.
+  if (leaveTypeDays > 0) return leaveTypeDays
   if (metrics.annualLeaveBalance !== null && metrics.annualLeaveBalance >= 0) {
     return metrics.annualLeaveBalance
   }
-  if (leaveTypeDays > 0) return leaveTypeDays
   if (metrics.earnedLeaveDays !== null && metrics.earnedLeaveDays > 0) {
     return metrics.earnedLeaveDays
   }

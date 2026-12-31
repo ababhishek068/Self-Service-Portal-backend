@@ -369,7 +369,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.332 — 2026-12-30 (Profile Employment History from Internal Employment History via CuPortalEmployeeData; Petty Cash Request fix)'
+  'v1.0.3.333 — 2027-01-01 (Leave Entitlement fix, Transfer From/To organogram lists, Resignation tick-mark acknowledgement; HO Saturday half-day, Employment History)'
 
 interface LookupSpec {
   service: string
@@ -603,6 +603,39 @@ const LOOKUP_SPECS: Record<string, LookupSpec> = {
     labelKeys: ['Name', 'Code'],
     match: { keys: ['AuxiliaryIndex1', 'Auxiliary_Index_1'], value: 'DIV/BRANCH' },
     plainLabel: true,
+  },
+  // Complete live organogram lists (used by Transfer Request "From" & "To" selectors).
+  'organogram-departments': {
+    service: 'PgDepartmentsList',
+    valueKeys: ['Department_Code', 'DepartmentCode', 'Code'],
+    labelKeys: ['Department_Name', 'DepartmentName', 'Name', 'Department_Code'],
+    meta: { level: ['Level', 'level'], sectorCode: ['Sector_Code', 'SectorCode'] },
+    plainLabel: true,
+    fallback: {
+      service: 'QyDimensionValues',
+      valueKeys: ['Code'],
+      labelKeys: ['Name', 'Code'],
+      match: { keys: ['AuxiliaryIndex1', 'Auxiliary_Index_1'], value: 'DEPART/DIST' },
+      plainLabel: true,
+    },
+  },
+  'organogram-branches': {
+    service: 'PgBranchesList',
+    valueKeys: ['Division_Branch_Code', 'DivisionBranchCode', 'Code'],
+    labelKeys: ['Division_Branch_Name', 'DivisionBranchName', 'Name', 'Division_Branch_Code'],
+    meta: {
+      level: ['Level', 'level'],
+      sectorCode: ['Sector_Code', 'SectorCode'],
+      departmentCode: ['Department_District_Code', 'DepartmentDistrictCode'],
+    },
+    plainLabel: true,
+    fallback: {
+      service: 'QyDimensionValues',
+      valueKeys: ['Code'],
+      labelKeys: ['Name', 'Code'],
+      match: { keys: ['AuxiliaryIndex1', 'Auxiliary_Index_1'], value: 'DIV/BRANCH' },
+      plainLabel: true,
+    },
   },
   departments: {
     // ERP parity: the Requesting Department field relates to the custom

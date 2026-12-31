@@ -50,12 +50,12 @@ export function isEmployeeExitRequestType(value: unknown): value is EmployeeExit
 export interface EmployeeExitFieldConfig {
   name: string
   label: string
-  type: 'text' | 'textarea' | 'date' | 'select' | 'email' | 'tel' | 'multiselect' | 'heading'
+  type: 'text' | 'textarea' | 'date' | 'select' | 'email' | 'tel' | 'multiselect' | 'checkbox' | 'heading'
   placeholder?: string
   required?: boolean
   options?: Array<{ label: string; value: string }>
-  /** When set, the form fills this select's options from a live source (employee directory). */
-  optionsSource?: 'employees' | 'departments' | 'divisions'
+  /** When set, the form fills this select's options from a live source (employee directory / organogram). */
+  optionsSource?: 'employees' | 'departments' | 'divisions' | 'organogram-departments' | 'organogram-branches'
   /**
    * equals   — visible when the other field equals value (default)
    * includes — visible when the other field's comma-joined multiselect contains value
@@ -109,8 +109,10 @@ export const EMPLOYEE_EXIT_FIELDS: Record<EmployeeExitRequestType, EmployeeExitF
         { label: 'Secondment', value: 'Secondment' },
       ],
     },
-    { name: 'desiredDepartment', label: 'Requested department / district', type: 'select', optionsSource: 'departments', placeholder: 'Select an existing Business Central department or district', required: true },
-    { name: 'desiredLocation', label: 'Requested division / branch', type: 'select', optionsSource: 'divisions', placeholder: 'Select an existing Business Central division or branch', required: true },
+    { name: 'fromDepartment', label: 'From — Department / District', type: 'select', optionsSource: 'organogram-departments', placeholder: 'Select current department or district', required: true },
+    { name: 'fromLocation', label: 'From — Division / Branch', type: 'select', optionsSource: 'organogram-branches', placeholder: 'Select current division or branch', required: true },
+    { name: 'desiredDepartment', label: 'To — Requested department / district', type: 'select', optionsSource: 'organogram-departments', placeholder: 'Select target department or district', required: true },
+    { name: 'desiredLocation', label: 'To — Requested division / branch', type: 'select', optionsSource: 'organogram-branches', placeholder: 'Select target division or branch', required: true },
     { name: 'requestedEffectiveDate', label: 'Requested effective date', type: 'date', required: true },
     { name: 'reason', label: 'Reason for transfer', type: 'textarea', placeholder: 'Provide the business or personal justification for the transfer', required: true },
     { name: 'handoverPlan', label: 'Proposed handover plan', type: 'textarea', placeholder: 'Explain how current duties and open work will be handed over', required: true },
@@ -122,10 +124,8 @@ export const EMPLOYEE_EXIT_FIELDS: Record<EmployeeExitRequestType, EmployeeExitF
     {
       name: 'noticePeriodAcknowledged',
       label: 'I acknowledge the contractual notice-period requirement',
-      type: 'select',
-      placeholder: 'Select Yes to confirm',
+      type: 'checkbox',
       required: true,
-      options: yesNoOptions,
     },
     { name: 'handoverPlan', label: 'Proposed handover plan', type: 'textarea', placeholder: 'Explain how duties, files, assets, and open work will be handed over', required: true },
     { name: 'personalEmail', label: 'Personal email after exit', type: 'email', placeholder: 'name@example.com', required: true },
@@ -145,7 +145,7 @@ export const EMPLOYEE_EXIT_FIELDS: Record<EmployeeExitRequestType, EmployeeExitF
     { name: 'mostSatisfying', label: 'What did you find most satisfying during your stay in Hijra Bank?', type: 'textarea', placeholder: 'Share what you valued most' },
     { name: 'mostFrustrating', label: 'What did you find most frustrating during your stay in Hijra Bank?', type: 'textarea', placeholder: 'Share what frustrated you most' },
     { name: 'additionalComments', label: 'Additional comments (optional)', type: 'textarea', placeholder: 'Any other feedback you would like HR to consider' },
-    { name: 'confidentialityAcknowledged', label: 'I confirm that the information provided is accurate and may be reviewed', type: 'select', placeholder: 'Select Yes to confirm', options: yesNoOptions },
+    { name: 'confidentialityAcknowledged', label: 'I confirm that the information provided is accurate and may be reviewed', type: 'checkbox' },
   ],
   // Matches Hijra Bank's 17-07-2026 Employee Exit SSP template exactly.
   'exit-interview': [
@@ -175,10 +175,8 @@ export const EMPLOYEE_EXIT_FIELDS: Record<EmployeeExitRequestType, EmployeeExitF
     {
       name: 'confidentialityAcknowledged',
       label: 'I confirm that the information provided is accurate and may be reviewed',
-      type: 'select',
-      placeholder: 'Select Yes to confirm',
+      type: 'checkbox',
       required: true,
-      options: yesNoOptions,
     },
   ],
 }

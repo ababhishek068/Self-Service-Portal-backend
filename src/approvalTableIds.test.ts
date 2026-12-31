@@ -1234,6 +1234,17 @@ describe('HO Saturday half-day leave dates and posted status', () => {
   it('maps Posted leave headers to Approved terminal status', () => {
     assert.equal(resolveLeaveStatus({ Status: 'Posted' }, []), 'Approved')
   })
+
+  it('prefers configured leave entitlement over remaining annual balance', () => {
+    assert.equal(
+      resolveAnnualLeaveEntitlement({ annualLeaveBalance: 22.5, earnedLeaveDays: 14.07 }, 26),
+      26,
+    )
+    assert.equal(
+      resolveAnnualLeaveEntitlement({ annualLeaveBalance: 22.5, earnedLeaveDays: 14.07 }, 0),
+      22.5,
+    )
+  })
 })
 
 describe('interBankSubmitValidationValues', () => {

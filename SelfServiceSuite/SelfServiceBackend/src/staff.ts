@@ -2060,8 +2060,12 @@ export function buildStaffRouter() {
           ledgerNetDays,
         }),
       )
+      const entitlementSourceDays =
+        summary?.setupDays && summary.setupDays > 0 ? summary.setupDays : leaveTypeDays
       const entitlement = roundLeaveValue(
-        isAnnual ? resolveAnnualLeaveEntitlement(metrics, leaveTypeDays) : leaveTypeDays,
+        isAnnual
+          ? resolveAnnualLeaveEntitlement(metrics, entitlementSourceDays)
+          : entitlementSourceDays,
       )
       const unlimitedDays = summary?.unlimitedDays ?? leaveTypeUnlimitedDays
       const maximumDays = summary?.maximumApplicationDays ?? maximumApplicationDays

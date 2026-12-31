@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { format, parseISO } from 'date-fns'
 import { ArrowLeft, CheckCircle2, FileText, RefreshCw, XCircle } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import {
   cancelEmployeeExitRequest,
@@ -31,6 +31,7 @@ import {
   type EmployeeExitRequestType,
 } from '@/data/employeeExit'
 import { fetchRelievers } from '@/api/endpoints/leave'
+import { useAuth } from '@/hooks/useAuth'
 import { useLookupOptions } from '@/hooks/useLookupOptions'
 import { cn } from '@/lib/utils'
 
@@ -202,6 +203,7 @@ export function EmployeeExit() {
 }
 
 function EmployeeExitPage({ initialRequestType }: { initialRequestType: EmployeeExitRequestType | '' }) {
+  const { employee } = useAuth()
   const toast = useToast()
   const confirm = useConfirm()
   const queryClient = useQueryClient()
@@ -221,6 +223,39 @@ function EmployeeExitPage({ initialRequestType }: { initialRequestType: Employee
   })
   const departments = useLookupOptions('departments')
   const divisions = useLookupOptions('divisions')
+  const organogramDepartments = useLookupOptions('organogram-departments', departments.options)
+  const organogramBranches = useLookupOptions('organogram-branches', divisions.options)
+
+  // Pre-fill "From" fields on Transfer Request from the employee's current organogram org.
+  useEffect(() => {
+    if (requestType !== 'transfer' || !employee) return
+    setDetails((current) => {
+      let next = current
+      if (!current.fromDepartment) {
+        const matchDept =
+          employee.departmentCode ||
+          organogramDepartments.options.find(
+            (opt) =>
+              opt.value.toLowerCase() === (employee.departmentCode || '').toLowerCase() ||
+              opt.label.toLowerCase() === (employee.departmentName || '').toLowerCase(),
+          )?.value ||
+          ''
+        if (matchDept) next = { ...next, fromDepartment: matchDept }
+      }
+      if (!current.fromLocation) {
+        const matchBranch =
+          employee.branchCode ||
+          organogramBranches.options.find(
+            (opt) =>
+              opt.value.toLowerCase() === (employee.branchCode || '').toLowerCase() ||
+              opt.label.toLowerCase() === (employee.branchName || '').toLowerCase(),
+          )?.value ||
+          ''
+        if (matchBranch) next = { ...next, fromLocation: matchBranch }
+      }
+      return next
+    })
+  }, [requestType, employee, organogramDepartments.options, organogramBranches.options])
 
   const listQuery = useQuery({
     queryKey: QUERY_KEY,
@@ -404,17 +439,48 @@ function EmployeeExitPage({ initialRequestType }: { initialRequestType: Employee
     const selectOptions =
       field.optionsSource === 'employees'
         ? employeesQuery.data ?? []
-        : field.optionsSource === 'departments'
-          ? departments.options
-          : field.optionsSource === 'divisions'
-            ? divisions.options
-            : field.options ?? []
+        : field.optionsSource === 'organogram-departments'
+          ? organogramDepartments.options
+          : field.optionsSource === 'organogram-branches'
+            ? organogramBranches.options
+            : field.optionsSource === 'departments'
+              ? departments.options
+              : field.optionsSource === 'divisions'
+                ? divisions.options
+                : field.options ?? []
     if (field.type === 'heading') {
       return (
         <div key={field.name} className="pt-3 sm:col-span-2">
           <h3 className="text-sm font-semibold text-[var(--portal-navy)]">{field.label}</h3>
           <div className="mt-1 h-px bg-slate-200" />
         </div>
+      )
+    }
+    if (field.type === 'checkbox') {
+      const checked = value === 'Yes'
+      return (
+        <label
+          key={field.name}
+          htmlFor={field.name}
+          className={cn(
+            'flex cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 text-sm transition',
+            checked
+              ? 'border-[var(--portal-orange)] bg-orange-50 font-medium text-slate-900'
+              : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300',
+          )}
+        >
+          <input
+            id={field.name}
+            type="checkbox"
+            className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--portal-orange)]"
+            checked={checked}
+            onChange={(event) => updateDetail(field.name, event.target.checked ? 'Yes' : '')}
+          />
+          <span>
+            {field.label}
+            {field.required ? <span className="text-red-500"> *</span> : null}
+          </span>
+        </label>
       )
     }
     return (
@@ -626,7 +692,10 @@ function EmployeeExitPage({ initialRequestType }: { initialRequestType: Employee
                     <div
                       key={field.name}
                       className={
-                        field.type === 'textarea' || field.type === 'multiselect' || field.type === 'heading'
+                        field.type === 'textarea' ||
+                        field.type === 'multiselect' ||
+                        field.type === 'checkbox' ||
+                        field.type === 'heading'
                           ? 'sm:col-span-2'
                           : undefined
                       }

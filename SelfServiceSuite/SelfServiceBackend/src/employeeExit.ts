@@ -144,8 +144,10 @@ const REQUIRED_DETAILS: Record<EmployeeExitRequestType, string[]> = {
 }
 
 const FIELD_LABELS: Record<string, string> = {
-  desiredDepartment: 'Requested department',
-  desiredLocation: 'Requested branch or duty station',
+  fromDepartment: 'Current department / district',
+  fromLocation: 'Current division / branch',
+  desiredDepartment: 'Requested department / district',
+  desiredLocation: 'Requested division / branch',
   transferType: 'Transfer type',
   typeOfTransfer: 'Type of transfer',
   requestedEffectiveDate: 'Requested effective date',
