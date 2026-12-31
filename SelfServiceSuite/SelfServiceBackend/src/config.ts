@@ -114,6 +114,22 @@ const envSchema = z.object({
   /** IANA timezone for attendance clocks (HIJRA Ethiopia = Africa/Addis_Ababa, UTC+3). */
   BC_COMPANY_TIMEZONE: z.string().optional().default('Africa/Addis_Ababa'),
 
+  /** Active Directory / OpenLDAP user sign-in (disabled by default until AD_LDAP_URL is set). */
+  AD_AUTH_ENABLED: z
+    .string()
+    .optional()
+    .default('false')
+    .transform((value) => value.toLowerCase() === 'true'),
+  AD_LDAP_URL: z.string().optional().default(''),
+  AD_DOMAIN: z.string().optional().default(''),
+  AD_UPN_SUFFIX: z.string().optional().default(''),
+  AD_TLS_REJECT_UNAUTHORIZED: z
+    .string()
+    .optional()
+    .default('true')
+    .transform((value) => value.toLowerCase() !== 'false'),
+  AD_BIND_TIMEOUT_MS: z.coerce.number().int().positive().default(8000),
+
   SESSION_SECRET: z.string().min(1).default('hijra-self-service-dev-secret-change-me'),
   JWT_SECRET: z.string().min(32).default('hijra-self-service-jwt-dev-secret-change-me'),
   // 2-hour hard token expiry; the portal also enforces 10-min idle auto-logout.

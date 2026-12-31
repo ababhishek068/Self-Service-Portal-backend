@@ -92,7 +92,7 @@ function toEmployee(user: AuthUser): Employee {
   }
 }
 
-export type AuthProvider = 'application' | 'bc365'
+export type AuthProvider = 'application' | 'bc365' | 'ad'
 
 export async function loginRequest(
   staffNo: string,
@@ -103,7 +103,7 @@ export async function loginRequest(
   setApiBaseUrl(baseUrl)
   const { token, user } = await authPost<{ token: string; user: AuthUser }>(
     '/api/auth/login',
-    { staffNo, password },
+    { staffNo, password, provider },
     { silent: true } as Parameters<typeof authPost>[2],
   )
   setToken(token)

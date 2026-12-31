@@ -63,13 +63,8 @@ export function Login() {
     setLocalError(null)
     setPasswordResetNotice(null)
 
-    if (mode === 'ad') {
-      setLocalError('Active Directory sign-in is not configured yet. Choose Application User or BC365 User.')
-      return
-    }
-
     try {
-      await login(staffNo.trim(), password, mode === 'bc365' ? 'bc365' : 'application')
+      await login(staffNo.trim(), password, mode)
     } catch {
       /* auth context displays the error */
     }
@@ -138,7 +133,9 @@ export function Login() {
             ) : null}
 
             <div className="space-y-1.5">
-              <Label htmlFor="staffNo">Staff No.</Label>
+              <Label htmlFor="staffNo">
+                {selectedMode === 'ad' ? 'AD Username / Staff No.' : 'Staff No.'}
+              </Label>
               <Input
                 id="staffNo"
                 autoComplete="username"

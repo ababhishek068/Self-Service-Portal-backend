@@ -4,6 +4,7 @@ import { randomBytes, randomInt } from 'node:crypto'
 import { callSoapMethod, fetchOData, odataString, type ODataRecord } from './bcClient.js'
 import { employeeAnnualLeaveBalance } from './leaveBalance.js'
 import { config } from './config.js'
+import { isAdAuthConfigured, verifyAdCredentials, type NormalizedAdIdentity } from './adAuth.js'
 import { signAuthToken, verifyAuthToken } from './jwt.js'
 import { isPortalAdmin, withPortalAdminRole } from './portalModules.js'
 
@@ -171,7 +172,9 @@ interface BcEmployee {
   IsHOD?: boolean | string | number
   Is_HOD?: boolean | string | number
   EMail?: string
+  CompanyEMail?: string
   Email?: string
+  UserID?: string
   LeaveBalance?: number
   ResetToken?: string | number
   TokenExpired?: boolean | string | number
@@ -767,6 +770,105 @@ export async function authenticateBcUser(staffNo: string, password: string) {
   return user
 }
 
+async function fetchEmployeeByAdIdentity(
+  rawUsername: string,
+  identity: NormalizedAdIdentity,
+): Promise<BcEmployee | null> {
+  // 1. Direct employee number match (if the employee typed HB0125 / staff no).
+  const byNo = await fetchEmployee(rawUsername).catch(() => null)
+  if (byNo) return byNo
+
+  // 2. Match HR-Employee."User ID" against AD sAMAccountName or DOMAIN\sAMAccountName.
+  const idFilters = identity.userIdCandidates.flatMap((candidate) => [
+    `UserID eq '${odataString(candidate.toUpperCase())}'`,
+    `UserID eq '${odataString(candidate)}'`,
+  ])
+  for (const filter of [...new Set(idFilters)]) {
+    const rows = (await fetchOData('QyHREmployee', { $filter: filter, $top: 1 }).catch(
+      () => [],
+    )) as BcEmployee[] | null
+    if (Array.isArray(rows) && rows[0]) return rows[0]
+  }
+
+  // 3. Fallback: match by work email / company email.
+  const emailCandidates = [
+    rawUsername.includes('@') ? rawUsername.trim() : '',
+    identity.emailCandidate,
+  ].filter(Boolean)
+  for (const email of [...new Set(emailCandidates)]) {
+    const escaped = odataString(email)
+    const rows = (await fetchOData('QyHREmployee', {
+      $filter: `CompanyEMail eq '${escaped}' or EMail eq '${escaped}'`,
+      $top: 1,
+    }).catch(() => [])) as BcEmployee[] | null
+    if (Array.isArray(rows) && rows[0]) return rows[0]
+  }
+
+  // 4. Case-insensitive fallback over active employees matching UserID/email.
+  const allRows = (await fetchOData('QyHREmployee', {
+    $filter: `Status eq 'Active'`,
+    $top: 2000,
+  }).catch(() => [])) as BcEmployee[] | null
+  if (Array.isArray(allRows) && allRows.length > 0) {
+    const targetIds = new Set(identity.userIdCandidates.map((id) => id.trim().toUpperCase()))
+    const targetEmails = new Set(emailCandidates.map((e) => e.trim().toLowerCase()))
+    const targetSam = identity.sAMAccountName.trim().toUpperCase()
+    const matched = allRows.find((emp) => {
+      const uid = String(emp.UserID ?? '').trim().toUpperCase()
+      const bareUid = uid.includes('\\') ? uid.split('\\').pop() ?? '' : uid
+      const email = String(emp.CompanyEMail ?? emp.EMail ?? '').trim().toLowerCase()
+      return (
+        (uid && targetIds.has(uid)) ||
+        (bareUid && bareUid === targetSam) ||
+        (email && targetEmails.has(email))
+      )
+    })
+    if (matched) return matched
+  }
+
+  return null
+}
+
+export async function authenticateAdUser(username: string, password: string) {
+  const { identity } = await verifyAdCredentials(username, password)
+
+  const employee = await fetchEmployeeByAdIdentity(username, identity)
+  if (!employee || !employee.No) {
+    throw Object.assign(
+      new Error(
+        `Active Directory login succeeded, but no matching HR-Employee record was found in Business Central for "${identity.sAMAccountName}". Check User ID or Company E-Mail on the employee card.`,
+      ),
+      { status: 403, code: 'AD_EMPLOYEE_NOT_LINKED' },
+    )
+  }
+
+  if (employee.Status && employee.Status !== 'Active') {
+    throw Object.assign(
+      new Error('Your account is currently blocked or inactive. Please contact the IT team for help.'),
+      { status: 403 },
+    )
+  }
+
+  const userSetup = await fetchUserSetup(employee.No)
+  if (!userSetup) {
+    throw Object.assign(
+      new Error(
+        `Employee ${employee.No} was matched from Active Directory, but is missing from Business Central User Setup.`,
+      ),
+      { status: 403 },
+    )
+  }
+
+  const user = await buildAuthUser(employee, userSetup)
+  if (!user.imprestNo) {
+    const accountNumber = await fetchEmployeeCustomerAccountNo(user.employeeNo)
+    if (accountNumber) {
+      return { ...user, accountNumber, imprestNo: accountNumber }
+    }
+  }
+  return user
+}
+
 export function buildAuthRouter() {
   const router = Router()
 
@@ -775,11 +877,24 @@ export function buildAuthRouter() {
     res.json({ token })
   })
 
+  router.get('/auth/providers', (_req, res) => {
+    res.json({
+      application: true,
+      bc365: true,
+      ad: isAdAuthConfigured(),
+    })
+  })
+
   router.post('/login', async (req, res, next) => {
     try {
       const staffNo = typeof req.body?.staffNo === 'string' ? req.body.staffNo.trim() : ''
       const password = typeof req.body?.password === 'string' ? req.body.password : ''
-      const authUser = await authenticateBcUser(staffNo, password)
+      const provider =
+        typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'application'
+      const authUser =
+        provider === 'ad'
+          ? await authenticateAdUser(staffNo, password)
+          : await authenticateBcUser(staffNo, password)
       req.session.regenerate((regenErr) => {
         if (regenErr) {
           next(regenErr)
@@ -804,7 +919,12 @@ export function buildAuthRouter() {
     try {
       const staffNo = typeof req.body?.staffNo === 'string' ? req.body.staffNo.trim() : ''
       const password = typeof req.body?.password === 'string' ? req.body.password : ''
-      const user = await authenticateBcUser(staffNo, password)
+      const provider =
+        typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'application'
+      const user =
+        provider === 'ad'
+          ? await authenticateAdUser(staffNo, password)
+          : await authenticateBcUser(staffNo, password)
       res.json({ token: signAuthToken(user), user })
     } catch (error) {
       next(error)
