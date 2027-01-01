@@ -425,6 +425,37 @@ async function fetchEmployee(staffNo: string): Promise<BcEmployee | null> {
   return Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
 }
 
+const USER_SETUP_CACHE_TTL_MS = 5 * 60_000
+let userSetupAllCache: { rows: Array<Record<string, unknown>>; at: number } | null = null
+let userSetupAllInFlight: Promise<Array<Record<string, unknown>>> | null = null
+
+/**
+ * Shared cached fetch of BC User Setup (`QyUserSetup`).
+ * Eliminates redundant full-table `$top=1000/2000` NTLM curl scans across
+ * login, `/me`, supervisor/HOD lookups, and approver ID resolution.
+ */
+export async function fetchAllUserSetupCached(): Promise<Array<Record<string, unknown>>> {
+  if (userSetupAllCache && Date.now() - userSetupAllCache.at < USER_SETUP_CACHE_TTL_MS) {
+    return userSetupAllCache.rows
+  }
+  if (userSetupAllInFlight) return userSetupAllInFlight
+  userSetupAllInFlight = (async () => {
+    try {
+      const rows = (await fetchOData('QyUserSetup', { $top: 2000 }).catch(() => [])) as Array<
+        Record<string, unknown>
+      >
+      const normalized = Array.isArray(rows) ? rows : []
+      if (normalized.length > 0) {
+        userSetupAllCache = { rows: normalized, at: Date.now() }
+      }
+      return normalized
+    } finally {
+      userSetupAllInFlight = null
+    }
+  })()
+  return userSetupAllInFlight
+}
+
 async function fetchUserSetup(staffNo: string): Promise<BcUserSetup | null> {
   const rows = (await fetchOData('QyUserSetup', {
     $filter: `EmployeeNo eq '${odataString(staffNo)}'`,
@@ -500,10 +531,8 @@ async function resolveUserSetupForEmployee(
     String(employee.CompanyEMail ?? employee.EMail ?? employee.Email ?? '').trim(),
   )
   if (hasUid || hasEmail) {
-    const allSetup = (await fetchOData('QyUserSetup', { $top: 2000 }).catch(() => [])) as Array<
-      Record<string, unknown>
-    >
-    if (Array.isArray(allSetup) && allSetup.length > 0) {
+    const allSetup = await fetchAllUserSetupCached()
+    if (allSetup.length > 0) {
       const matched = matchUserSetupFallbackRow(employee, allSetup)
       if (matched) {
         console.warn(
@@ -564,15 +593,15 @@ function isTruthyFlag(value: unknown): boolean {
 
 async function hasHodAssignedStaff(userID: string, employeeNo: string): Promise<boolean> {
   const candidates = [...new Set([userID, employeeNo].map((v) => v.trim()).filter(Boolean))]
-  for (const candidate of candidates) {
-    const empRows = (await fetchOData('QyHREmployee', {
-      $filter: `Status ne 'InActive' and HODUserID eq '${odataString(candidate)}'`,
-      $top: 5,
-    }).catch(() => [])) as Array<Record<string, unknown>>
-    for (const row of Array.isArray(empRows) ? empRows : []) {
-      const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
-      if (reportEmpNo && reportEmpNo !== employeeNo) return true
-    }
+  if (candidates.length === 0) return false
+  const hodFilter = candidates.map((c) => `HODUserID eq '${odataString(c)}'`).join(' or ')
+  const empRows = (await fetchOData('QyHREmployee', {
+    $filter: `Status ne 'InActive' and (${hodFilter})`,
+    $top: 5,
+  }).catch(() => [])) as Array<Record<string, unknown>>
+  for (const row of Array.isArray(empRows) ? empRows : []) {
+    const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
+    if (reportEmpNo && reportEmpNo !== employeeNo) return true
   }
   return false
 }
@@ -582,45 +611,27 @@ async function hasSupervisorDirectReports(userID: string, employeeNo: string): P
   const normalizedCandidates = new Set(candidates.map(stripDomainPrefix).filter(Boolean))
   if (candidates.length === 0) return false
 
-  // Primary BC filter: HR-Employee."Supervisor No." = current employeeNo.
+  // Run SupervisorNo + SupervisorUserID checks in 2 parallel queries instead of sequential loops.
+  const empFilters: string[] = []
   if (employeeNo.trim()) {
-    const bySupervisorNo = (await fetchOData('QyHREmployee', {
-      $filter: `Status ne 'InActive' and SupervisorNo eq '${odataString(employeeNo.trim())}'`,
-      $top: 5,
-    }).catch(() => [])) as Array<Record<string, unknown>>
-    for (const row of Array.isArray(bySupervisorNo) ? bySupervisorNo : []) {
-      const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
-      if (reportEmpNo && reportEmpNo !== employeeNo) return true
-    }
+    empFilters.push(`SupervisorNo eq '${odataString(employeeNo.trim())}'`)
   }
-
   for (const candidate of candidates) {
-    const [setupRows, empRows] = await Promise.all([
-      fetchOData('QyUserSetup', {
-        $filter: `ApproverID eq '${odataString(candidate)}'`,
-        $top: 20,
-      }).catch(() => []),
-      fetchOData('QyHREmployee', {
-        $filter: `Status ne 'InActive' and SupervisorUserID eq '${odataString(candidate)}'`,
-        $top: 5,
-      }).catch(() => []),
-    ])
-    for (const row of Array.isArray(setupRows) ? (setupRows as Array<Record<string, unknown>>) : []) {
-      const reportEmpNo = String(row.EmployeeNo ?? '').trim()
-      const reportUserId = String(row.UserID ?? '').trim()
-      if ((reportEmpNo && reportEmpNo !== employeeNo) || (reportUserId && reportUserId !== userID)) {
-        return true
-      }
-    }
-    for (const row of Array.isArray(empRows) ? (empRows as Array<Record<string, unknown>>) : []) {
-      const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
-      if (reportEmpNo && reportEmpNo !== employeeNo) return true
-    }
+    empFilters.push(`SupervisorUserID eq '${odataString(candidate)}'`)
+  }
+  const [empRows, allSetup] = await Promise.all([
+    fetchOData('QyHREmployee', {
+      $filter: `Status ne 'InActive' and (${[...new Set(empFilters)].join(' or ')})`,
+      $top: 5,
+    }).catch(() => []) as Promise<Array<Record<string, unknown>>>,
+    fetchAllUserSetupCached(),
+  ])
+  for (const row of Array.isArray(empRows) ? empRows : []) {
+    const reportEmpNo = String(row.No ?? row.EmployeeNo ?? '').trim()
+    if (reportEmpNo && reportEmpNo !== employeeNo) return true
   }
 
-  // Case/domain-insensitive fallback on User Setup (e.g. HIJRA\user vs user).
-  const allSetup = (await fetchOData('QyUserSetup', { $top: 1000 }).catch(() => [])) as Array<Record<string, unknown>>
-  for (const row of Array.isArray(allSetup) ? allSetup : []) {
+  for (const row of allSetup) {
     const approver = stripDomainPrefix(String(row.ApproverID ?? row.Approver_ID ?? ''))
     if (!approver || !normalizedCandidates.has(approver)) continue
     const reportEmpNo = String(row.EmployeeNo ?? '').trim()
@@ -1159,7 +1170,8 @@ export function buildAuthRouter() {
   })
 
   const liveProfileRefreshCache = new Map<string, { user: AuthUser; at: number }>()
-  const LIVE_PROFILE_REFRESH_TTL_MS = 15_000
+  const liveProfileRefreshInFlight = new Map<string, Promise<AuthUser>>()
+  const LIVE_PROFILE_REFRESH_TTL_MS = 120_000
 
   const currentUser = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -1171,34 +1183,45 @@ export function buildAuthRouter() {
       if (!forceRefresh && cached && Date.now() - cached.at < LIVE_PROFILE_REFRESH_TTL_MS) {
         refreshed = cached.user
       } else {
-        try {
-          const freshEmployee = await fetchEmployee(existing.employeeNo)
-          if (freshEmployee) {
-            const { userSetup: freshUserSetup } = await resolveUserSetupForEmployee(freshEmployee)
-            const rebuilt = await buildAuthUser(
-              freshEmployee,
-              freshUserSetup ?? { UserID: existing.userID, EmployeeNo: existing.employeeNo },
-            )
-            refreshed = {
-              ...existing,
-              ...rebuilt,
-              isNotified: existing.isNotified,
+        let pending = !forceRefresh ? liveProfileRefreshInFlight.get(existing.employeeNo) : undefined
+        if (!pending) {
+          pending = (async () => {
+            let nextUser: AuthUser = existing
+            try {
+              const freshEmployee = await fetchEmployee(existing.employeeNo)
+              if (freshEmployee) {
+                const { userSetup: freshUserSetup } = await resolveUserSetupForEmployee(freshEmployee)
+                const rebuilt = await buildAuthUser(
+                  freshEmployee,
+                  freshUserSetup ?? { UserID: existing.userID, EmployeeNo: existing.employeeNo },
+                )
+                nextUser = {
+                  ...existing,
+                  ...rebuilt,
+                  isNotified: existing.isNotified,
+                }
+              }
+            } catch {
+              // If BC is transiently unreachable, keep existing session user and try lightweight enrichment.
             }
-          }
-        } catch {
-          // If BC is transiently unreachable, keep existing session user and try lightweight enrichment.
-        }
-        if (jobTitleNeedsRefresh(refreshed.jobTitle)) {
-          refreshed = await refreshAuthUserProfile(refreshed, 'full')
-        }
-        if (!(Number(refreshed.monthlySalaryBase) > 0)) {
-          const monthlySalaryBase = await fetchEmployeeSalaryBaseFast(refreshed.employeeNo, {
-            customerNo: refreshed.imprestNo || refreshed.accountNumber,
+            if (jobTitleNeedsRefresh(nextUser.jobTitle)) {
+              nextUser = await refreshAuthUserProfile(nextUser, 'full')
+            }
+            if (!(Number(nextUser.monthlySalaryBase) > 0)) {
+              const monthlySalaryBase = await fetchEmployeeSalaryBaseFast(nextUser.employeeNo, {
+                customerNo: nextUser.imprestNo || nextUser.accountNumber,
+              })
+              if (monthlySalaryBase > 0) nextUser = { ...nextUser, monthlySalaryBase }
+            }
+            nextUser = withPortalAdminRole(nextUser)
+            liveProfileRefreshCache.set(existing.employeeNo, { user: nextUser, at: Date.now() })
+            return nextUser
+          })().finally(() => {
+            liveProfileRefreshInFlight.delete(existing.employeeNo)
           })
-          if (monthlySalaryBase > 0) refreshed = { ...refreshed, monthlySalaryBase }
+          liveProfileRefreshInFlight.set(existing.employeeNo, pending)
         }
-        refreshed = withPortalAdminRole(refreshed)
-        liveProfileRefreshCache.set(existing.employeeNo, { user: refreshed, at: Date.now() })
+        refreshed = await pending
       }
 
       refreshed = withPortalAdminRole(refreshed)

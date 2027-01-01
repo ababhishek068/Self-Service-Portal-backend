@@ -18,7 +18,12 @@ import {
   odataString,
   type ODataRecord,
 } from './bcClient.js'
-import { requireAuth, resolveEmployeeJobTitle, type AuthUser } from './auth.js'
+import {
+  fetchAllUserSetupCached,
+  requireAuth,
+  resolveEmployeeJobTitle,
+  type AuthUser,
+} from './auth.js'
 import { config } from './config.js'
 import {
   fetchEmployeeRecordFast,
@@ -369,7 +374,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.337 — 2027-01-01 (Fallback login for unlinked/missing BC User Setup; fix Windows DOMAIN\\user > 20 chars OData 400)'
+  'v1.0.3.338 — 2027-01-01 (Major speed fix: shared QyUserSetup & team caches, fast Dashboard/Attendance/me queries; User Setup login fallback)'
 
 interface LookupSpec {
   service: string
@@ -1201,8 +1206,8 @@ async function approverIdCandidates(authUser: AuthUser): Promise<string[]> {
   const baseTokens = new Set([...ids].map(stripDomain).filter(Boolean))
   for (const token of baseTokens) add(token)
   if (baseTokens.size > 0) {
-    const setupRows = (await fetchOData('QyUserSetup', { $top: 500 }).catch(() => [])) as ODataRecord[] | null
-    for (const row of Array.isArray(setupRows) ? setupRows : []) {
+    const setupRows = await fetchAllUserSetupCached()
+    for (const row of setupRows) {
       const uid = text(row, ['UserID', 'User_ID']).trim()
       const emp = text(row, ['EmployeeNo', 'Employee_No']).trim()
       const sp = text(row, ['SalespersonCode', 'Salespers_Purch_Code', 'SalespersPurchCode']).trim()
@@ -1538,17 +1543,13 @@ async function filterApprovalEntriesWithExistingSource(rows: ODataRecord[]) {
   }
 
   const existingByModule = new Map<string, Set<string>>()
-  await Promise.all(
-    [...grouped.entries()].map(async ([module, documentNos]) => {
-      if (module === 'leave') {
-        existingByModule.set(module, await fetchExistingLeaveApplicationNos(documentNos))
-        return
-      }
-      if (!isSupportedModule(module)) return
-      const existing = await fetchExistingModuleDocumentNos(module, documentNos)
-      if (existing) existingByModule.set(module, existing)
-    }),
-  )
+  const leaveNos = grouped.get('leave')
+  if (leaveNos && leaveNos.length > 0) {
+    // Only LEAVE has a reliable 1:1 source header check in approvalSourceDocumentExists().
+    // Skipping non-leave modules eliminates dozens of wasted NTLM OData calls whose
+    // result was always discarded by failing open.
+    existingByModule.set('leave', await fetchExistingLeaveApplicationNos(leaveNos))
+  }
 
   return rows.filter((row) => {
     const item = approvalQueueItem(row)
@@ -2338,7 +2339,7 @@ async function enrichGatePassRowsWithEmployeeDimensions(
 async function mappedModuleRows(
   module: SupportedFrontendModule,
   authUser: AuthUser,
-  options: { gatePassSource?: ReturnType<typeof gatePassSourceFromQuery> } = {},
+  options: { gatePassSource?: ReturnType<typeof gatePassSourceFromQuery>; summaryOnly?: boolean } = {},
 ) {
   const spec = findFrontendModuleSpec(module)
   if (!spec) throw portalError(`${module} is not implemented in the Business Central codeunit`, 501)
@@ -2418,7 +2419,7 @@ async function mappedModuleRows(
         // BC turns some rejected Finance headers into Cancelled. Only fetch
         // approval history for those ambiguous rows so large requester lists
         // stay fast while genuine requester cancellations remain Cancelled.
-        if (status === 'Cancelled' && mapped.requestNo) {
+        if (!options.summaryOnly && status === 'Cancelled' && mapped.requestNo) {
           const approvalEntries = await fetchPortalApprovalEntries(
             spec,
             mapped.requestNo,
@@ -2443,6 +2444,18 @@ async function mappedModuleRows(
     module === 'purchaseRequisition' ||
     module === 'transferOrder'
   ) {
+    if (options.summaryOnly) {
+      return rows.map((row) => {
+        const mapped = mapRequest(row, module as PortalModuleKey)
+        const summary = facilityListSummary(module, row, [])
+        return {
+          ...mapped,
+          ...(summary.amount !== undefined ? { amount: summary.amount } : {}),
+          status: resolveModuleRequestStatus(row, module as PortalModuleKey),
+          payload: { ...row, ...summary },
+        }
+      })
+    }
     return mapInBatches(rows, 6, async (row) => {
       const mapped = mapRequest(row, module as PortalModuleKey)
       const rawLines = mapped.requestNo
@@ -3377,22 +3390,21 @@ async function fetchHodAssignedStaff(authUser: AuthUser): Promise<ODataRecord[]>
   const hodIds = await approverIdCandidates(authUser)
   if (hodIds.length === 0) return []
   const merged = new Map<string, ODataRecord>()
-  for (const id of hodIds) {
-    try {
-      const rows = (await fetchOData('QyHREmployee', {
-        $filter: `Status ne 'InActive' and HODUserID eq '${odataString(id)}'`,
-        $top: 200,
-      })) as ODataRecord[] | null
-      for (const row of Array.isArray(rows) ? rows : []) {
-        const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
-        if (no && no !== authUser.employeeNo) merged.set(no, row)
-      }
-    } catch (error) {
-      console.warn(
-        `[team-filter] QyHREmployee HODUserID filter failed for "${id}":`,
-        error instanceof Error ? error.message : String(error),
-      )
+  const hodFilter = hodIds.map((id) => `HODUserID eq '${odataString(id)}'`).join(' or ')
+  try {
+    const rows = (await fetchOData('QyHREmployee', {
+      $filter: `Status ne 'InActive' and (${hodFilter})`,
+      $top: 200,
+    })) as ODataRecord[] | null
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+      if (no && no !== authUser.employeeNo) merged.set(no, row)
     }
+  } catch (error) {
+    console.warn(
+      `[team-filter] QyHREmployee HODUserID filter failed:`,
+      error instanceof Error ? error.message : String(error),
+    )
   }
   return [...merged.values()]
 }
@@ -3438,23 +3450,24 @@ async function fetchSupervisorDirectReportStaff(authUser: AuthUser): Promise<ODa
   const supervisorIds = await approverIdCandidates(authUser)
   if (supervisorIds.length === 0) return []
 
-  // Priority 2: HR-Employee."Supervisor User ID" = current user's ID/candidates.
-  for (const id of supervisorIds) {
-    try {
-      const empCardReports = (await fetchOData('QyHREmployee', {
-        $filter: `Status ne 'InActive' and SupervisorUserID eq '${odataString(id)}'`,
-        $top: 200,
-      })) as ODataRecord[] | null
-      for (const row of Array.isArray(empCardReports) ? empCardReports : []) {
-        const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
-        if (no && no !== authUser.employeeNo) merged.set(no, row)
-      }
-    } catch (error) {
-      console.warn(
-        `[team-filter] QyHREmployee SupervisorUserID filter failed for "${id}":`,
-        error instanceof Error ? error.message : String(error),
-      )
+  // Priority 2: HR-Employee."Supervisor User ID" = current user's ID/candidates (single OR query).
+  const supervisorFilter = supervisorIds
+    .map((id) => `SupervisorUserID eq '${odataString(id)}'`)
+    .join(' or ')
+  try {
+    const empCardReports = (await fetchOData('QyHREmployee', {
+      $filter: `Status ne 'InActive' and (${supervisorFilter})`,
+      $top: 200,
+    })) as ODataRecord[] | null
+    for (const row of Array.isArray(empCardReports) ? empCardReports : []) {
+      const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+      if (no && no !== authUser.employeeNo) merged.set(no, row)
     }
+  } catch (error) {
+    console.warn(
+      `[team-filter] QyHREmployee SupervisorUserID filter failed:`,
+      error instanceof Error ? error.message : String(error),
+    )
   }
   if (merged.size > 0) {
     console.info(
@@ -3463,23 +3476,13 @@ async function fetchSupervisorDirectReportStaff(authUser: AuthUser): Promise<ODa
     return [...merged.values()]
   }
 
-  // Priority 3 fallback: User Setup.ApproverID only when both HR-Employee supervisor fields are empty.
+  // Priority 3 fallback: cached User Setup.ApproverID only when both HR-Employee supervisor fields are empty.
   const normalizedIds = new Set(supervisorIds.map(stripDomainForMatch).filter(Boolean))
-  const setupClause = supervisorIds
-    .map((id) => `ApproverID eq '${odataString(id)}'`)
-    .join(' or ')
-  let setupRows = (await fetchOData('QyUserSetup', {
-    $filter: `(${setupClause})`,
-    $top: 500,
-  }).catch(() => [])) as ODataRecord[] | null
-
-  if (!Array.isArray(setupRows) || setupRows.length === 0) {
-    const allSetup = (await fetchOData('QyUserSetup', { $top: 1000 }).catch(() => [])) as ODataRecord[] | null
-    setupRows = (Array.isArray(allSetup) ? allSetup : []).filter((row) => {
-      const approver = stripDomainForMatch(text(row, ['ApproverID', 'Approver_ID']))
-      return Boolean(approver && normalizedIds.has(approver))
-    })
-  }
+  const allSetup = await fetchAllUserSetupCached()
+  const setupRows = allSetup.filter((row) => {
+    const approver = stripDomainForMatch(text(row, ['ApproverID', 'Approver_ID']))
+    return Boolean(approver && normalizedIds.has(approver))
+  })
 
   const empNos = new Set<string>()
   const userIds = new Set<string>()
@@ -3563,29 +3566,47 @@ async function resolveAuthorizedTeamMember(
   return { employeeNo: text(match, ['No', 'EmployeeNo', 'Employee_No'], target), record: match }
 }
 
+const TEAM_STAFF_CACHE_TTL_MS = 60_000
+const teamStaffCache = new Map<string, { rows: ODataRecord[]; at: number }>()
+const teamStaffInFlight = new Map<string, Promise<ODataRecord[]>>()
+
 async function fetchSupervisorTeamStaff(authUser: AuthUser): Promise<ODataRecord[]> {
   const isHod = Boolean(authUser.HOD || authUser.roles?.includes('hod'))
-  const [directReports, hodAssigned] = await Promise.all([
-    fetchSupervisorDirectReportStaff(authUser),
-    isHod ? fetchHodAssignedStaff(authUser) : Promise.resolve([] as ODataRecord[]),
-  ])
-  const merged = new Map<string, ODataRecord>()
-  for (const row of [...directReports, ...hodAssigned]) {
-    const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
-    if (no && no !== authUser.employeeNo) merged.set(no, row)
-  }
-  // Never dump unrelated department employees unless explicitly opted in via ALLOW_HOD_DEPT_FALLBACK=true.
-  if (merged.size === 0 && isHod && allowHodDepartmentFallback()) {
-    const hodDeptStaff = await fetchHodDepartmentStaff(authUser)
-    for (const row of hodDeptStaff) {
+  const cacheKey = `${authUser.employeeNo}|${authUser.userID}|${isHod ? '1' : '0'}`
+  const cached = teamStaffCache.get(cacheKey)
+  if (cached && Date.now() - cached.at < TEAM_STAFF_CACHE_TTL_MS) return cached.rows
+  const existingInFlight = teamStaffInFlight.get(cacheKey)
+  if (existingInFlight) return existingInFlight
+
+  const task = (async () => {
+    const [directReports, hodAssigned] = await Promise.all([
+      fetchSupervisorDirectReportStaff(authUser),
+      isHod ? fetchHodAssignedStaff(authUser) : Promise.resolve([] as ODataRecord[]),
+    ])
+    const merged = new Map<string, ODataRecord>()
+    for (const row of [...directReports, ...hodAssigned]) {
       const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
       if (no && no !== authUser.employeeNo) merged.set(no, row)
     }
-  }
-  console.info(
-    `[team-filter] user=${authUser.employeeNo} userID=${authUser.userID} isHod=${isHod} isSupervisor=${Boolean(authUser.isSupervisor)} direct=${directReports.length} hodAssigned=${hodAssigned.length} total=${merged.size}`,
-  )
-  return [...merged.values()]
+    // Never dump unrelated department employees unless explicitly opted in via ALLOW_HOD_DEPT_FALLBACK=true.
+    if (merged.size === 0 && isHod && allowHodDepartmentFallback()) {
+      const hodDeptStaff = await fetchHodDepartmentStaff(authUser)
+      for (const row of hodDeptStaff) {
+        const no = text(row, ['No', 'EmployeeNo', 'Employee_No'])
+        if (no && no !== authUser.employeeNo) merged.set(no, row)
+      }
+    }
+    const result = [...merged.values()]
+    teamStaffCache.set(cacheKey, { rows: result, at: Date.now() })
+    console.info(
+      `[team-filter] user=${authUser.employeeNo} userID=${authUser.userID} isHod=${isHod} isSupervisor=${Boolean(authUser.isSupervisor)} direct=${directReports.length} hodAssigned=${hodAssigned.length} total=${result.length}`,
+    )
+    return result
+  })().finally(() => {
+    teamStaffInFlight.delete(cacheKey)
+  })
+  teamStaffInFlight.set(cacheKey, task)
+  return task
 }
 
 async function fetchTodayAttendanceLedger(today: string, teamEmpNos: string[]): Promise<ODataRecord[]> {
@@ -3598,8 +3619,11 @@ async function fetchTodayAttendanceLedger(today: string, teamEmpNos: string[]): 
         $filter: filter,
         $top: 1000,
       })) as ODataRecord[] | null
-      const filtered = (Array.isArray(rows) ? rows : []).filter(isTodayRow)
-      if (filtered.length > 0) return filtered
+      // A successful OData response (even empty) means the filter syntax is valid;
+      // do not waste another NTLM roundtrip on the incompatible date literal format.
+      if (Array.isArray(rows)) {
+        return rows.filter(isTodayRow)
+      }
     } catch (error) {
       console.warn(
         `[attendance/team] QyAttendanceLedger bulk filter "${filter}" failed:`,
@@ -3608,9 +3632,10 @@ async function fetchTodayAttendanceLedger(today: string, teamEmpNos: string[]): 
     }
   }
 
-  // Fallback: query per team employee when bulk date filtering fails or returns empty.
+  // Fallback: query per team employee only when bulk date filtering throws.
   const collected: ODataRecord[] = []
   const uniqueEmpNos = [...new Set(teamEmpNos.map((no) => no.trim()).filter(Boolean))]
+  if (uniqueEmpNos.length === 0) return collected
   for (let offset = 0; offset < uniqueEmpNos.length; offset += 10) {
     const chunk = uniqueEmpNos.slice(offset, offset + 10)
     const filter = chunk.map((no) => `StaffNo eq '${odataString(no)}'`).join(' or ')
@@ -4960,7 +4985,11 @@ export function buildPortalApiRouter() {
           $filter: approvalFilter(status),
           $top: 1000,
         })) as ODataRecord[] | null
-        const liveRows = await filterApprovalEntriesWithExistingSource(Array.isArray(rows) ? rows : [])
+        const list = Array.isArray(rows) ? rows : []
+        if (status !== 'Open') {
+          return list.filter((row) => Boolean(approvalQueueItem(row).requestNo)).length
+        }
+        const liveRows = await filterApprovalEntriesWithExistingSource(list)
         return liveRows.length
       }
       const listModules: SupportedFrontendModule[] = [
@@ -4983,7 +5012,11 @@ export function buildPortalApiRouter() {
         fetchODataCount('QyHRLeaveApplications', {
           $filter: `UserID eq '${odataString(authUser.userID)}'`,
         }),
-        Promise.all(listModules.map((module) => mappedModuleRows(module, authUser))),
+        Promise.all(
+          listModules.map((module) =>
+            mappedModuleRows(module, authUser, { summaryOnly: true }),
+          ),
+        ),
       ])
       const [imprest, surrender, claims, purchase, store] = moduleRows
       const recentActivity = moduleRows
