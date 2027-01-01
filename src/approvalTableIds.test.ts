@@ -64,6 +64,7 @@ import {
   employeeResetTokenIsExpired,
   employeeResetTokenMatches,
   jobTitleNeedsRefresh,
+  matchUserSetupFallbackRow,
   resetTokenIsExpired,
   type AuthUser,
 } from './auth.js'
@@ -1394,5 +1395,35 @@ describe('safeOwnerFilterValues', () => {
     const values = safeOwnerFilterValues('HIJRABANK\\ALEHEGN.ABETIE', 'HB1289', 30)
     assert.deepEqual(values, ['HIJRABANK\\ALEHEGN.ABETIE', 'ALEHEGN.ABETIE'])
     assert.equal(ownerFilterClause('UserID', ['ALEHEGN.ABETIE']), "UserID eq 'ALEHEGN.ABETIE'")
+  })
+})
+
+describe('matchUserSetupFallbackRow', () => {
+  it('matches blank-EmployeeNo User Setup rows by domain-stripped UserID', () => {
+    const matched = matchUserSetupFallbackRow(
+      { No: 'HB1904', UserID: 'hayat.mohammed' },
+      [
+        { UserID: 'HIJRABANK\\HAYAT.MOHAMMED', EmployeeNo: '', ApproverID: 'HIJRABANK\\MGR' },
+        { UserID: 'HIJRABANK\\OTHER', EmployeeNo: 'HB9999', ApproverID: 'HIJRABANK\\MGR' },
+      ],
+    )
+    assert.equal(matched?.UserID, 'HIJRABANK\\HAYAT.MOHAMMED')
+    assert.equal(matched?.ApproverID, 'HIJRABANK\\MGR')
+  })
+
+  it('never steals a User Setup row linked to a different employee number', () => {
+    const matched = matchUserSetupFallbackRow(
+      { No: 'HB1904', UserID: 'HIJRABANK\\HAYAT' },
+      [{ UserID: 'HIJRABANK\\HAYAT', EmployeeNo: 'HB0001' }],
+    )
+    assert.equal(matched, null)
+  })
+
+  it('matches blank-EmployeeNo User Setup rows by email when UserID is empty', () => {
+    const matched = matchUserSetupFallbackRow(
+      { No: 'HB2000', UserID: '', CompanyEMail: 'habib@hijrabank.com' },
+      [{ UserID: 'HIJRABANK\\HABIB', EmployeeNo: '', EMail: 'HABIB@HIJRABANK.COM' }],
+    )
+    assert.equal(matched?.UserID, 'HIJRABANK\\HABIB')
   })
 })

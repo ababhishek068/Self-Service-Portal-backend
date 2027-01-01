@@ -369,7 +369,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.336 — 2027-01-01 (Fix Windows DOMAIN\\user > 20 chars OData 400 on Imprest Surrender & Dashboard; AD/LDAP login)'
+  'v1.0.3.337 — 2027-01-01 (Fallback login for unlinked/missing BC User Setup; fix Windows DOMAIN\\user > 20 chars OData 400)'
 
 interface LookupSpec {
   service: string

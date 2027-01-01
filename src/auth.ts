@@ -433,6 +433,105 @@ async function fetchUserSetup(staffNo: string): Promise<BcUserSetup | null> {
   return Array.isArray(rows) && rows.length > 0 ? rows[0]! : null
 }
 
+/**
+ * Matches a BC User Setup row when `EmployeeNo` is blank on User Setup.
+ * Never steals a row already linked to a different employee number.
+ */
+export function matchUserSetupFallbackRow(
+  employee: BcEmployee,
+  setupRows: Array<Record<string, unknown>>,
+): BcUserSetup | null {
+  const empNo = String(employee.No ?? '').trim().toUpperCase()
+  const empUidRaw = String(employee.UserID ?? '').trim().toUpperCase()
+  const empUidBare = stripDomainPrefix(empUidRaw)
+  const empEmails = new Set(
+    [employee.CompanyEMail, employee.EMail, employee.Email]
+      .map((e) => String(e ?? '').trim().toLowerCase())
+      .filter(Boolean),
+  )
+
+  const candidates = setupRows.filter((row) => {
+    const rowEmpNo = String(row.EmployeeNo ?? row.Employee_No ?? '').trim().toUpperCase()
+    return !rowEmpNo || (empNo && rowEmpNo === empNo)
+  })
+
+  if (empUidRaw) {
+    const exactUid = candidates.filter((row) => {
+      const rowUid = String(row.UserID ?? row.User_ID ?? '').trim().toUpperCase()
+      return rowUid && rowUid === empUidRaw
+    })
+    if (exactUid.length === 1) return exactUid[0] as BcUserSetup
+
+    if (empUidBare) {
+      const bareUid = candidates.filter((row) => {
+        const rowUid = stripDomainPrefix(String(row.UserID ?? row.User_ID ?? ''))
+        return rowUid && rowUid === empUidBare
+      })
+      if (bareUid.length === 1) return bareUid[0] as BcUserSetup
+    }
+  }
+
+  if (empEmails.size > 0) {
+    const byEmail = candidates.filter((row) => {
+      const email = String(
+        row.EMail ?? row.E_Mail ?? row.Email ?? row['E-Mail'] ?? '',
+      )
+        .trim()
+        .toLowerCase()
+      return Boolean(email && empEmails.has(email))
+    })
+    if (byEmail.length === 1) return byEmail[0] as BcUserSetup
+  }
+
+  return null
+}
+
+async function resolveUserSetupForEmployee(
+  employee: BcEmployee,
+): Promise<{ userSetup: BcUserSetup | null; source: 'employeeNo' | 'userIdOrEmail' | 'fallback' | 'missing' }> {
+  const employeeNo = String(employee.No ?? '').trim()
+  if (employeeNo) {
+    const exact = await fetchUserSetup(employeeNo)
+    if (exact) return { userSetup: exact, source: 'employeeNo' }
+  }
+
+  const hasUid = Boolean(String(employee.UserID ?? '').trim())
+  const hasEmail = Boolean(
+    String(employee.CompanyEMail ?? employee.EMail ?? employee.Email ?? '').trim(),
+  )
+  if (hasUid || hasEmail) {
+    const allSetup = (await fetchOData('QyUserSetup', { $top: 2000 }).catch(() => [])) as Array<
+      Record<string, unknown>
+    >
+    if (Array.isArray(allSetup) && allSetup.length > 0) {
+      const matched = matchUserSetupFallbackRow(employee, allSetup)
+      if (matched) {
+        console.warn(
+          `[auth] Employee ${employeeNo} matched BC User Setup via UserID/Email fallback ("${matched.UserID ?? ''}"). Fill Employee No. in BC User Setup.`,
+        )
+        return { userSetup: matched, source: 'userIdOrEmail' }
+      }
+    }
+  }
+
+  if (config.ALLOW_LOGIN_WITHOUT_USER_SETUP && employeeNo) {
+    const fallbackUserId = String(employee.UserID ?? '').trim() || employeeNo
+    console.warn(
+      `[auth] Employee ${employeeNo} has no BC User Setup row; allowing login with fallback UserID="${fallbackUserId}". Link Employee No. in BC User Setup for approval workflows.`,
+    )
+    return {
+      userSetup: {
+        UserID: fallbackUserId,
+        EmployeeNo: employeeNo,
+        ApproverID: '',
+      },
+      source: 'fallback',
+    }
+  }
+
+  return { userSetup: null, source: 'missing' }
+}
+
 async function fetchHodDimensionCodes(employeeNo: string): Promise<string[]> {
   const filters = [
     `Staff_No eq '${odataString(employeeNo)}'`,
@@ -753,7 +852,7 @@ export async function authenticateBcUser(staffNo: string, password: string) {
     throw Object.assign(new Error('Staff No or password is incorrect'), { status: 401 })
   }
 
-  const userSetup = await fetchUserSetup(staffNo)
+  const { userSetup } = await resolveUserSetupForEmployee(employee)
   if (!userSetup) {
     throw Object.assign(new Error('User with that employee no not found in the user setup'), {
       status: 403,
@@ -849,7 +948,7 @@ export async function authenticateAdUser(username: string, password: string) {
     )
   }
 
-  const userSetup = await fetchUserSetup(employee.No)
+  const { userSetup } = await resolveUserSetupForEmployee(employee)
   if (!userSetup) {
     throw Object.assign(
       new Error(
@@ -1073,12 +1172,13 @@ export function buildAuthRouter() {
         refreshed = cached.user
       } else {
         try {
-          const [freshEmployee, freshUserSetup] = await Promise.all([
-            fetchEmployee(existing.employeeNo),
-            fetchUserSetup(existing.employeeNo),
-          ])
+          const freshEmployee = await fetchEmployee(existing.employeeNo)
           if (freshEmployee) {
-            const rebuilt = await buildAuthUser(freshEmployee, freshUserSetup ?? {})
+            const { userSetup: freshUserSetup } = await resolveUserSetupForEmployee(freshEmployee)
+            const rebuilt = await buildAuthUser(
+              freshEmployee,
+              freshUserSetup ?? { UserID: existing.userID, EmployeeNo: existing.employeeNo },
+            )
             refreshed = {
               ...existing,
               ...rebuilt,

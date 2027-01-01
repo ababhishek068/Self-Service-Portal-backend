@@ -200,6 +200,15 @@ const envSchema = z.object({
     .optional()
     .default('false')
     .transform((value) => value.toLowerCase() === 'true'),
+  /**
+   * Allow verified Active employees to sign in even when BC User Setup is missing
+   * or has a blank Employee No. Disable with ALLOW_LOGIN_WITHOUT_USER_SETUP=false.
+   */
+  ALLOW_LOGIN_WITHOUT_USER_SETUP: z
+    .string()
+    .optional()
+    .default('true')
+    .transform((value) => value.toLowerCase() !== 'false'),
 })
 
 export const config = envSchema.parse(process.env)
