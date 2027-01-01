@@ -17,7 +17,10 @@ import {
   passengerTypeCode,
   transportRequestTypeCode,
   approvalDocumentNoCandidates,
+  fitUserIdForBcField,
+  ownerFilterClause,
   portalApprovalEntryFilter,
+  safeOwnerFilterValues,
 } from './staffModules.js'
 import {
   codeunitSoapNamespace,
@@ -1357,5 +1360,39 @@ describe('attendance late sign-out and overnight checkout mapping', () => {
     assert.equal(mapped.earlyDepartureMin, 30)
     assert.equal(mapped.lateDeparture, false)
     assert.equal(mapped.lateDepartureMin, 0)
+  })
+})
+
+describe('safeOwnerFilterValues', () => {
+  it('keeps all filter candidates within BC Code[20] for long Windows DOMAIN\\user IDs', () => {
+    const values = safeOwnerFilterValues('HIJRABANK\\ALEHEGN.ABETIE', 'HB1289', 20)
+    assert.ok(values.length >= 2)
+    assert.ok(values.every((v) => v.length <= 20))
+    assert.equal(values.includes('HIJRABANK\\ALEHEGN.ABETIE'), false)
+    assert.equal(values.includes('ALEHEGN.ABETIE'), true)
+    assert.equal(values.includes('HB1289'), true)
+    assert.equal(
+      ownerFilterClause('UserID', values),
+      "(UserID eq 'ALEHEGN.ABETIE' or UserID eq 'HIJRABANK\\ALEHEGN.AB' or UserID eq 'HB1289')",
+    )
+    assert.equal(fitUserIdForBcField('HIJRABANK\\ALEHEGN.ABETIE', 20), 'ALEHEGN.ABETIE')
+  })
+
+  it('truncates long usernames even after stripping the domain', () => {
+    const values = safeOwnerFilterValues(
+      'HIJRABANK\\VERYLONGFIRSTNAME.VERYLONGSECONDNAME',
+      'HB1289',
+      20,
+    )
+    assert.ok(values.every((v) => v.length <= 20))
+    assert.equal(values.includes('VERYLONGFIRSTNAME.VE'), true)
+    assert.equal(values.includes('HB1289'), true)
+    assert.equal(fitUserIdForBcField('HIJRABANK\\VERYLONGFIRSTNAME.VERYLONGSECONDNAME', 20), 'VERYLONGFIRSTNAME.VE')
+  })
+
+  it('preserves full DOMAIN\\user when it fits within maxLen', () => {
+    const values = safeOwnerFilterValues('HIJRABANK\\ALEHEGN.ABETIE', 'HB1289', 30)
+    assert.deepEqual(values, ['HIJRABANK\\ALEHEGN.ABETIE', 'ALEHEGN.ABETIE'])
+    assert.equal(ownerFilterClause('UserID', ['ALEHEGN.ABETIE']), "UserID eq 'ALEHEGN.ABETIE'")
   })
 })

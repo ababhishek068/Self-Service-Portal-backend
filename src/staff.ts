@@ -12,6 +12,8 @@ import {
   findFrontendModuleSpec,
   getPortalModuleDocument,
   listPortalModuleLines,
+  ownerFilterClause,
+  safeOwnerFilterValues,
   uploadPortalAttachment,
 } from './staffModules.js'
 import {
@@ -1571,13 +1573,13 @@ export function buildStaffRouter() {
           $filter: `EmployeeNo eq '${odataString(user.employeeNo)}' and (Date gt ${start} and Date lt ${end})`,
         }),
         fetchODataCount('QyImprestSurrenderHeader', {
-          $filter: `UserID eq '${odataString(user.userID)}' and (SurrenderDate gt ${start} and SurrenderDate lt ${end})`,
+          $filter: `${ownerFilterClause('UserID', safeOwnerFilterValues(user.userID, user.employeeNo, 20))} and (SurrenderDate gt ${start} and SurrenderDate lt ${end})`,
         }),
         fetchODataCount('QyPurchaseHeader', {
           $filter: `AssignedUserID eq '${odataString(user.userID)}' and (DocumentDate gt ${start} and DocumentDate lt ${end})`,
         }),
         fetchODataCount('QyStoreRequisitionHeader', {
-          $filter: `UserID eq '${odataString(user.userID)}' and (Requestdate gt ${start} and Requestdate lt ${end})`,
+          $filter: `${ownerFilterClause('UserID', safeOwnerFilterValues(user.userID, user.employeeNo, 30))} and (Requestdate gt ${start} and Requestdate lt ${end})`,
         }),
         fetchODataCount('QyStaffClaimHeader', {
           $filter: `EmployeeNo eq '${odataString(user.employeeNo)}' and (Date gt ${start} and Date lt ${end})`,

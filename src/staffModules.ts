@@ -98,6 +98,8 @@ export interface ModuleSpec {
     | 'RaisedBy'
   /** Which session field feeds `ownerField` — defaults match Laravel. */
   ownerSource: 'employeeNo' | 'userID' | 'imprestNo'
+  /** Maximum BC Code[N] length for `ownerField` (prevents OData 400 with DOMAIN\\user IDs). */
+  maxOwnerLength?: number
   /** ESS intentionally lists these rows without an employee filter. */
   unscopedList?: boolean
   /** Primary key field on the header row (defaults to `No`). */
@@ -707,6 +709,7 @@ const imprestSurrender: ModuleSpec = {
   supportsAttachments: true,
   ownerField: 'UserID',
   ownerSource: 'userID',
+  maxOwnerLength: 20,
   lineService: 'QyImprestSurrenderLines',
   lineHeaderField: 'SurrenderDocNo',
   soap: {
@@ -731,7 +734,7 @@ const imprestSurrender: ModuleSpec = {
       return {
         docNo: no,
         imprestIssueDocNo: req.body?.imprestIssueDocNo ?? req.body?.imprest ?? '',
-        myUserID: user.userID,
+        myUserID: fitUserIdForBcField(user.userID, 20),
         employeeNo: user.employeeNo,
         imprestNo: user.imprestNo ?? '',
         myAction: no ? 'update' : 'create',
@@ -1005,6 +1008,7 @@ const storeRequisition: ModuleSpec = {
   supportsAttachments: true,
   ownerField: 'UserID',
   ownerSource: 'userID',
+  maxOwnerLength: 30,
   lineService: 'QyStoreRequisitionLines',
   lineHeaderField: 'RequistionNo',
   soap: {
@@ -1355,7 +1359,12 @@ function portalOwnerFieldKeys(spec: ModuleSpec) {
 
 function rowOwnedByUser(row: ODataRecord, spec: ModuleSpec, user: AuthUser) {
   const wanted = new Set(
-    [ownerValue(spec, user), user.userID, user.employeeNo]
+    [
+      ownerValue(spec, user),
+      user.userID,
+      user.employeeNo,
+      ...safeOwnerFilterValues(user.userID, user.employeeNo, spec.maxOwnerLength),
+    ]
       .map((value) => String(value ?? '').trim().toUpperCase())
       .filter(Boolean),
   )
@@ -1907,7 +1916,12 @@ function buildModuleRouter(spec: ModuleSpec): Router {
           ? gatePassListFilterParts(gatePassSourceFromQuery(req.query.source), user)
           : spec.unscopedList
             ? []
-            : [`${spec.ownerField} eq '${odataString(currentOwner)}'`]
+            : [
+                ownerFilterClause(
+                  spec.ownerField,
+                  safeOwnerFilterValues(currentOwner, user.employeeNo, spec.maxOwnerLength),
+                ),
+              ]
       if (spec.extraListFilter && spec.module !== 'gate-pass') filterParts.push(spec.extraListFilter)
       const fetched = await fetchOData(spec.headerService, {
         ...(filterParts.length ? { $filter: filterParts.join(' and ') } : {}),
@@ -2333,6 +2347,60 @@ export async function fetchPortalApprovalEntries(
   return [] as ODataRecord[]
 }
 
+export function fitUserIdForBcField(rawOwner: string, maxLen?: number): string {
+  const raw = String(rawOwner ?? '').trim()
+  if (!raw) return ''
+  if (!maxLen || raw.length <= maxLen) return raw
+  const slashIdx = raw.lastIndexOf('\\')
+  if (slashIdx >= 0 && slashIdx < raw.length - 1) {
+    const stripped = raw.slice(slashIdx + 1).trim()
+    if (stripped) return stripped.slice(0, maxLen)
+  }
+  return raw.slice(0, maxLen)
+}
+
+export function safeOwnerFilterValues(
+  rawOwner: string,
+  employeeNo: string,
+  maxLen?: number,
+): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (value: string) => {
+    const trimmed = String(value ?? '').trim()
+    if (!trimmed) return
+    if (maxLen && trimmed.length > maxLen) return
+    const key = trimmed.toUpperCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(trimmed)
+  }
+
+  const raw = String(rawOwner ?? '').trim()
+  add(raw)
+
+  const slashIdx = raw.lastIndexOf('\\')
+  if (slashIdx >= 0 && slashIdx < raw.length - 1) {
+    const stripped = raw.slice(slashIdx + 1).trim()
+    add(stripped)
+    if (maxLen && stripped.length > maxLen) add(stripped.slice(0, maxLen))
+  }
+
+  if (maxLen && raw.length > maxLen) {
+    add(raw.slice(0, maxLen))
+    add(employeeNo)
+  }
+
+  return out
+}
+
+export function ownerFilterClause(field: string, values: string[]): string {
+  const clean = values.map((v) => String(v ?? '').trim()).filter(Boolean)
+  if (clean.length === 0) return `${field} eq ''`
+  if (clean.length === 1) return `${field} eq '${odataString(clean[0]!)}'`
+  return `(${clean.map((v) => `${field} eq '${odataString(v)}'`).join(' or ')})`
+}
+
 function ownerValue(spec: ModuleSpec, user: AuthUser) {
   if (spec.ownerSource === 'employeeNo') return user.employeeNo
   if (spec.ownerSource === 'imprestNo') return user.imprestNo ?? ''
@@ -2368,7 +2436,12 @@ export async function listPortalModuleRows(
       ? gatePassListFilterParts(options.gatePassSource ?? 'storeIssue', user)
       : spec.unscopedList
         ? []
-        : [`${spec.ownerField} eq '${odataString(ownerValue(spec, user))}'`]
+        : [
+            ownerFilterClause(
+              spec.ownerField,
+              safeOwnerFilterValues(ownerValue(spec, user), user.employeeNo, spec.maxOwnerLength),
+            ),
+          ]
   if (spec.extraListFilter && spec.module !== 'gate-pass') filterParts.push(spec.extraListFilter)
   const fetched = await fetchOData(spec.headerService, {
     ...(filterParts.length ? { $filter: filterParts.join(' and ') } : {}),
@@ -2384,10 +2457,13 @@ export async function getPortalModuleDocument(
   enforceOwner = true,
 ) {
   const headerKey = spec.headerKey ?? 'No'
-  const ownerFilter = enforceOwner
-    && !spec.unscopedList
-    ? ` and ${spec.ownerField} eq '${odataString(ownerValue(spec, user))}'`
-    : ''
+  const ownerFilter =
+    enforceOwner && !spec.unscopedList
+      ? ` and ${ownerFilterClause(
+          spec.ownerField,
+          safeOwnerFilterValues(ownerValue(spec, user), user.employeeNo, spec.maxOwnerLength),
+        )}`
+      : ''
 
   if (spec.module === 'gate-pass') {
     for (const key of ['GatePassNo', 'Gate_Pass_No']) {
