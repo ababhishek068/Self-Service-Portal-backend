@@ -374,7 +374,7 @@ function workTicketFlight(row: ODataRecord | undefined) {
  * dist/portalApi.js is stale.
  */
 export const PORTAL_API_BUILD =
-  'v1.0.3.338 — 2027-01-01 (Major speed fix: shared QyUserSetup & team caches, fast Dashboard/Attendance/me queries; User Setup login fallback)'
+  'v1.0.3.339 — 2027-01-02 (Async forgot-password email: return immediately to token page; speed & User Setup fallback fixes)'
 
 interface LookupSpec {
   service: string

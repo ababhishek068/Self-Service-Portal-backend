@@ -1079,20 +1079,35 @@ export function buildAuthRouter() {
         return
       }
 
-      const emailResult = await callSoapMethod('SendEmail', {
+      // Cache before dispatching email so the token is valid even if SMTP finishes slowly.
+      cachePasswordResetToken(staffNo, resetToken)
+
+      // Fire-and-forget BC SendEmail: BC's SMTP call can block 30s+ even after the email
+      // is already sent. Return immediately so the user lands on the Reset Password page.
+      void callSoapMethod('SendEmail', {
         receiver: email,
         subject: 'Password Reset Token',
         message: `Your new password reset token is ${resetToken}`,
       })
-      if (!soapSucceeded(emailResult.returnValue)) {
-        res.status(502).json({ message: 'The reset token was created, but the email could not be sent.' })
-        return
-      }
-
-      cachePasswordResetToken(staffNo, resetToken)
+        .then((emailResult) => {
+          if (!soapSucceeded(emailResult.returnValue)) {
+            console.error(
+              `[auth/forgot-password] BC SendEmail returned non-success for ${staffNo}: ${String(emailResult.returnValue ?? '')}`,
+            )
+          } else {
+            console.info(`[auth/forgot-password] Reset token email dispatched for ${staffNo}`)
+          }
+        })
+        .catch((err) => {
+          console.error(
+            `[auth/forgot-password] Background SendEmail failed or timed out for ${staffNo}:`,
+            err instanceof Error ? err.message : String(err),
+          )
+        })
 
       res.json({
-        message: 'A password reset token has been sent to the email address in your employee profile.',
+        message:
+          'A password reset token is being sent to the email address in your employee profile. Please check your inbox and enter the token below.',
       })
     } catch (error) {
       next(error)
